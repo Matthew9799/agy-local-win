@@ -1,0 +1,11 @@
+PROPRIETARY LICENSE — ALL RIGHTS RESERVED
+
+Copyright (c) 2026 Antigravity Local Contributors.
+
+This software and its compiled binary artifacts ("agy-local-win.exe") are
+proprietary and confidential. Unauthorized copying, reverse engineering,
+redistribution, or commercial resale of the source code or compiled executable
+without express written permission from the copyright holder is prohibited.
+
+Third-party open-source dependencies (including llama.cpp, Axum, Tokio, SQLite)
+retain their respective licenses.

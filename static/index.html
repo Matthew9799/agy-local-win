@@ -1,0 +1,898 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0e14" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black" />
+  <link rel="manifest" href="/static/manifest.json?v=22" />
+  <link rel="icon" href="/static/icon-192.svg?v=13" type="image/svg+xml" />
+  <link rel="icon" href="/favicon.ico?v=13" sizes="any" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=13" />
+  <title>Antigravity Local</title>
+  <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=44" />
+</head>
+<body>
+  <!-- Login Screen -->
+  <div id="login-view" class="login-view hidden">
+    <div class="login-card">
+      <div class="brand-row">
+        <div class="brand-orb"></div>
+        <div>
+          <h1>Antigravity Local</h1>
+          <p class="muted">Remote Agent Console</p>
+        </div>
+      </div>
+      <form id="login-form" autocomplete="on">
+        <label>
+          <span>Username</span>
+          <input id="login-user" type="text" name="username" placeholder="admin" required autocomplete="username" />
+        </label>
+        <label>
+          <span>Password</span>
+          <input id="login-pass" type="password" name="password" required autocomplete="current-password" placeholder="Enter password" />
+        </label>
+        <label id="login-totp-wrap" class="hidden">
+          <span>Authenticator 2FA Code</span>
+          <input id="login-totp" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="6-digit code" autocomplete="one-time-code" />
+        </label>
+        <div id="login-error" class="error-banner hidden"></div>
+        <button type="submit" class="btn btn-primary btn-full">Sign in</button>
+        <button id="btn-passkey-login" type="button" class="btn btn-ghost btn-full hidden">🔐 Sign in with Face ID / Passkey</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Main App Shell -->
+  <div id="app-view" class="app-shell hidden">
+    <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+
+    <!-- Sidebar -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-header">
+        <div class="sidebar-header-left">
+          <span class="agy-logo-mark" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+              <defs>
+                <linearGradient id="agy-a-grad" x1="3" y1="21" x2="21" y2="3" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#3b82f6"/>
+                  <stop offset="45%" stop-color="#22c55e"/>
+                  <stop offset="72%" stop-color="#eab308"/>
+                  <stop offset="100%" stop-color="#ef4444"/>
+                </linearGradient>
+              </defs>
+              <path d="M5.2 19.5C7.6 13.4 9.9 5.5 12 5.5C14.1 5.5 16.4 13.4 18.8 19.5" stroke="url(#agy-a-grad)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M7.8 15.2C10.2 13.8 13.8 13.8 16.2 15.2" stroke="url(#agy-a-grad)" stroke-width="2.2" stroke-linecap="round"/>
+            </svg>
+          </span>
+          <div class="sidebar-host-pill" title="Active LLM / Workspace">
+            <span id="sidebar-status-dot" class="status-dot offline"></span>
+            <span id="provider-badge" class="sidebar-host-name">LLM</span>
+          </div>
+        </div>
+        <div class="sidebar-header-icons">
+          <button id="btn-security" class="icon-btn agy-icon-btn" title="Settings, LLM Connection &amp; Security" aria-label="Settings">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          </button>
+          <button id="btn-close-sidebar" class="icon-btn agy-icon-btn mobile-only" title="Close menu" aria-label="Close menu">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <details class="sidebar-config-fold">
+        <summary class="sidebar-fold-summary">
+          <span class="sidebar-fold-label">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+            <span>Workspace &amp; Options</span>
+          </span>
+          <span class="sidebar-fold-chev">⌄</span>
+        </summary>
+        <div class="sidebar-scroll-config">
+        <div class="sidebar-section">
+          <label class="field-label" for="workspace-select">Workspace</label>
+          <select id="workspace-select" class="input-select"></select>
+          <input id="workspace-custom" class="input-text hidden" type="text" placeholder="/custom/path" />
+        </div>
+
+        <div class="sidebar-section settings-grid">
+          <div class="two-col">
+            <div>
+              <label class="field-label" for="backend-select">Backend</label>
+              <select id="backend-select" class="input-select">
+                <option value="primary">Primary LLM</option>
+                <option value="gemini">Gemini Cloud</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="persona-select">Persona</label>
+              <select id="persona-select" class="input-select"></select>
+            </div>
+          </div>
+          <div id="strata-controls-row" class="two-col">
+            <div>
+              <label class="field-label" for="proxy-select">Proxy</label>
+              <select id="proxy-select" class="input-select">
+                <option value="direct">Direct</option>
+                <option value="lms2-proxy">lms2 (:1236)</option>
+                <option value="lms-proxy">lms (:1235)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="idle-unload-select">Idle Unload</label>
+              <select id="idle-unload-select" class="input-select" title="Auto-unload Strata VRAM after inactivity">
+                <option value="0">Off</option>
+                <option value="15">15 min</option>
+                <option value="30" selected>30 min</option>
+                <option value="60">60 min</option>
+              </select>
+            </div>
+          </div>
+          <div class="toggles-col">
+            <label class="toggle-item" title="Trim prompt overhead for local models">
+              <input id="toggle-lightweight" type="checkbox" checked />
+              <span>Lightweight</span>
+            </label>
+            <label class="toggle-item" title="Auto-approve read & command tools">
+              <input id="toggle-allow-all" type="checkbox" checked />
+              <span>Auto-approve</span>
+            </label>
+            <label class="toggle-item" title="Allow reading files outside the active workspace">
+              <input id="toggle-outside-reads" type="checkbox" checked />
+              <span>Read outside</span>
+            </label>
+            <label class="toggle-item" title="Always require inline Allow/Deny review before saving or modifying files (even when Auto-approve is ON)">
+              <input id="toggle-review-edits" type="checkbox" checked />
+              <span>Review file edits</span>
+            </label>
+          </div>
+          <div id="mcp-section" class="mcp-section">
+            <button id="btn-open-mcp-settings" type="button" class="btn btn-ghost btn-sm btn-full mcp-sidebar-btn">
+              <span>🔌 MCP Servers</span>
+              <span id="mcp-enabled-badge" class="badge">0 enabled</span>
+            </button>
+          </div>
+        </div>
+      </details>
+
+      <div class="sidebar-list-header">
+        <div class="sec-head">
+          <span class="sidebar-sec-title">Conversations <span class="sidebar-sec-chev">⌄</span></span>
+          <div class="sidebar-sec-actions">
+            <label class="sidebar-group-toggle" title="Group conversations by workspace folder">
+              <input id="toggle-group-ws" type="checkbox" />
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 6h18M6 12h12M10 18h4"/></svg>
+            </label>
+            <button id="btn-new-chat" class="icon-btn agy-icon-btn sm" title="New conversation" aria-label="New conversation">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="sidebar-search-wrap">
+          <svg class="sidebar-search-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+          <input id="conv-search" class="input-text input-sm sidebar-search-input" type="search" placeholder="Search conversations…" />
+        </div>
+      </div>
+      <div id="conv-list" class="conv-list"></div>
+
+      <div class="sidebar-footer">
+        <span id="user-label" class="muted small truncate">user</span>
+        <div class="footer-btns">
+          <button id="btn-logout" class="btn btn-ghost btn-xs">Sign out</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main-col">
+      <!-- Top Bar (Antigravity minimal obsidian header) -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btn-open-sidebar" class="icon-btn agy-icon-btn mobile-only" title="Open conversations" aria-label="Open menu">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>
+          </button>
+          <div id="topbar-conv-title" class="topbar-conv-title truncate">New conversation</div>
+          <div class="status-cluster">
+            <span id="status-dot" class="status-dot offline"></span>
+            <div class="status-text">
+              <div id="status-primary" class="status-primary">Checking LLM…</div>
+              <div id="status-secondary" class="status-secondary muted">Connecting…</div>
+            </div>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <select id="profile-switcher" class="input-select profile-switcher hidden" title="Quick-switch saved LLM connection profile"></select>
+          <button id="btn-live-agents" class="live-agents-chip hidden" title="Inspect active subagents">
+            <span class="live-agents-dot"></span>
+            <span id="live-agents-label">1 agent</span>
+          </button>
+          <button id="btn-wake" class="btn btn-ghost btn-sm hidden" title="Send Wake-on-LAN">⚡<span class="desktop-only"> Wake</span></button>
+          <button id="btn-load" class="btn btn-ghost btn-sm hidden" title="Load model into VRAM">⬆<span class="desktop-only"> Load</span></button>
+          <button id="btn-unload" class="btn btn-ghost btn-sm hidden" title="Unload model from VRAM">⬇<span class="desktop-only"> Unload</span></button>
+          <button id="btn-cmd-palette" class="icon-btn agy-icon-btn desktop-only" title="Command Palette (Ctrl+K)" aria-label="Command Palette">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+          </button>
+          <button id="btn-terminal" class="icon-btn agy-icon-btn" title="Toggle Tools Drawer" aria-label="Toggle Tools Drawer">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 10h18"/></svg>
+          </button>
+          <button id="btn-notify" class="icon-btn agy-icon-btn" title="Toggle turn completion alerts" aria-label="Toggle alerts">🔕</button>
+          <button id="btn-refresh-status" class="icon-btn agy-icon-btn" title="Refresh status" aria-label="Refresh status">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Workspace Content + Optional Drawer -->
+      <div class="content-split">
+        <section class="chat-pane" id="chat-drop-zone">
+          <div id="child-parent-banner" class="child-parent-banner hidden">
+            <span id="child-parent-label" class="small truncate">⚡ Viewing subagent conversation</span>
+            <button id="btn-back-to-parent" type="button" class="btn btn-ghost btn-xs">← Back to parent</button>
+          </div>
+          <div id="messages" class="messages">
+            <div id="empty-state" class="empty-state">
+              <div class="brand-orb lg"></div>
+              <h2>Antigravity Local</h2>
+              <p id="empty-state-subtitle" class="muted">Agentic workspace with live reconnection, PTY terminal, MCP, Docker &amp; Artifacts. Configure any local or remote LLM in Settings (⚙️).</p>
+              <div class="quick-chips">
+                <button class="chip" data-prompt="Check the status of my Docker containers and show a summary table highlighting any unhealthy or recently restarted services.">Docker health table</button>
+                <button class="chip" data-prompt="Inspect the active workspace directory structure and summarize key files and dependencies.">Workspace overview</button>
+                <button class="chip" data-prompt="Show disk usage, memory usage, and CPU load on this system in a clean table.">System resources</button>
+                <button class="chip" data-prompt="/status">Engine status</button>
+              </div>
+            </div>
+          </div>
+
+          <button id="btn-jump-bottom" type="button" class="jump-bottom hidden">↓ Jump to bottom</button>
+
+          <div id="queue-banner" class="queue-banner hidden">
+            <span id="queue-banner-text">1 follow-up queued</span>
+            <button id="btn-clear-queue" class="btn btn-ghost btn-xs">Clear</button>
+          </div>
+
+          <div id="compaction-banner" class="compaction-banner hidden">
+            <div class="stream-banner-top">
+              <div class="stream-banner-left">
+                <span class="pulse-dot amber"></span>
+                <span id="compaction-banner-text" class="truncate">Compacting conversation context…</span>
+              </div>
+              <span id="compaction-eta" class="stream-eta">0s</span>
+            </div>
+            <div class="stream-progress-track compaction-progress-track">
+              <div id="compaction-progress-fill" class="stream-progress-fill compaction-progress-fill" style="width: 8%"></div>
+            </div>
+          </div>
+
+          <div id="approval-dock" class="approval-dock hidden"></div>
+
+          <div id="stream-banner" class="stream-banner hidden">
+            <div class="stream-banner-top">
+              <div class="stream-banner-left">
+                <span class="pulse-dot subtle"></span>
+                <span id="stream-banner-text" class="truncate">Connecting…</span>
+              </div>
+              <div class="stream-banner-right">
+                <button id="btn-toggle-live-thought" type="button" class="btn btn-ghost btn-xs hidden" title="Toggle thinking preview">Thoughts</button>
+                <span id="stream-eta" class="stream-eta hidden"></span>
+              </div>
+            </div>
+            <pre id="stream-thought-peek" class="stream-thought-peek hidden"></pre>
+            <div id="stream-progress-track" class="stream-progress-track hidden">
+              <div id="stream-progress-fill" class="stream-progress-fill" style="width: 0%"></div>
+            </div>
+          </div>
+
+          <!-- Slash Command Autocomplete Popover (Terminal-style) -->
+          <div id="slash-popover" class="slash-popover hidden"></div>
+
+          <!-- Templates Popover -->
+          <div id="templates-popover" class="templates-popover hidden">
+            <div class="pop-header">
+              <strong>Prompt Templates</strong>
+              <button id="btn-add-template" class="btn btn-ghost btn-xs">+ New</button>
+            </div>
+            <div id="templates-list" class="templates-list"></div>
+          </div>
+
+          <form id="composer" class="composer">
+            <div id="attach-chips" class="attach-chips hidden"></div>
+            <div class="composer-box">
+              <input id="file-upload-input" type="file" multiple class="hidden" />
+              <button id="btn-attach" type="button" class="icon-btn btn-flat" title="Attach file (or drag & drop)">📎</button>
+              <button id="btn-templates" type="button" class="icon-btn btn-flat" title="Prompt templates">✦</button>
+              <textarea
+                id="prompt-input"
+                rows="1"
+                placeholder="Ask Antigravity anything… (or drop files, /status, !cmd)"
+                autocomplete="off"
+              ></textarea>
+              <div class="composer-buttons">
+                <button id="btn-stop" type="button" class="btn btn-danger btn-sm hidden">■ Stop</button>
+                <button id="btn-send" type="submit" class="btn btn-primary btn-sm">Send ↑</button>
+              </div>
+            </div>
+            <div class="composer-meta">
+              <div class="meta-left">
+                <span id="active-workspace-pill" class="meta-pill">/workspace</span>
+                <div id="context-meter" class="ctx-meter" title="Context window usage">
+                  <div class="ctx-track">
+                    <div id="context-bar-fill" class="ctx-fill ctx-green" style="width: 0%"></div>
+                  </div>
+                  <span id="context-label" class="ctx-label">0 / 256k (0%)</span>
+                </div>
+              </div>
+              <span class="muted small desktop-only">Enter send · Shift+Enter newline · Ctrl+K palette</span>
+            </div>
+          </form>
+        </section>
+
+        <!-- Right-side Tools Drawer: Terminal | Docker | Files | Diff | Logs | Artifacts -->
+        <aside id="tools-drawer" class="tools-drawer hidden">
+          <div class="drawer-tabs">
+            <button class="tab-btn active" data-tab="terminal">PTY</button>
+            <button class="tab-btn" data-tab="docker">Docker</button>
+            <button class="tab-btn" data-tab="ops">Ops</button>
+            <button class="tab-btn" data-tab="files">Files</button>
+            <button class="tab-btn" data-tab="diff">Diff</button>
+            <button class="tab-btn" data-tab="logs">Logs</button>
+            <button class="tab-btn" data-tab="artifacts">Art</button>
+            <button class="tab-btn" data-tab="subagents">Agents</button>
+            <button id="btn-close-tools" class="icon-btn" title="Close drawer">✕</button>
+          </div>
+
+          <!-- Real WebSocket PTY Terminal Tab -->
+          <div id="tab-terminal" class="tab-panel">
+            <div class="files-bar">
+              <div class="pty-keys">
+                <button type="button" class="btn btn-ghost btn-xs pty-key" data-seq="\x03">Ctrl+C</button>
+                <button type="button" class="btn btn-ghost btn-xs pty-key" data-seq="\t">Tab</button>
+                <button type="button" class="btn btn-ghost btn-xs pty-key" data-seq="\x1b[A">↑</button>
+                <button type="button" class="btn btn-ghost btn-xs pty-key" data-seq="\x1b[B">↓</button>
+                <button type="button" class="btn btn-ghost btn-xs pty-key" data-seq="\x0c">Clear</button>
+              </div>
+              <button id="btn-pty-reconnect" class="btn btn-ghost btn-xs">↻ Reconnect</button>
+            </div>
+            <div id="xterm-container" class="xterm-container"></div>
+          </div>
+
+          <!-- Docker Containers Quick-Panel -->
+          <div id="tab-docker" class="tab-panel hidden">
+            <div class="files-bar">
+              <span class="small muted">Docker Containers</span>
+              <button id="btn-refresh-docker" class="btn btn-ghost btn-xs">↻ Refresh</button>
+            </div>
+            <div id="docker-list" class="docker-list"></div>
+          </div>
+
+          <!-- Homelab Ops, Fail2Ban & Scheduled Prompts Tab -->
+          <div id="tab-ops" class="tab-panel hidden">
+            <div class="files-bar">
+              <span class="small muted">Homelab Ops, Fail2Ban &amp; Schedules</span>
+              <button id="btn-refresh-ops" class="btn btn-ghost btn-xs">↻ Refresh</button>
+            </div>
+            <div id="ops-body" class="ops-body">
+              <div id="ops-metrics" class="ops-section"></div>
+              <div id="ops-scripts" class="ops-section"></div>
+              <div id="ops-f2b" class="ops-section"></div>
+              <div id="ops-schedules" class="ops-section"></div>
+            </div>
+          </div>
+
+          <!-- Files Tab + Inline Preview -->
+          <div id="tab-files" class="tab-panel hidden">
+            <div class="files-bar">
+              <button id="btn-files-up" class="btn btn-ghost btn-xs">↑ Up</button>
+              <span id="files-path" class="mono small muted truncate">/workspace</span>
+            </div>
+            <div id="files-list" class="files-list"></div>
+            <div id="file-preview" class="file-preview hidden">
+              <div class="preview-header">
+                <span id="preview-name" class="mono small truncate"></span>
+                <div class="preview-actions">
+                  <button id="btn-preview-edit" class="btn btn-ghost btn-xs">Edit</button>
+                  <button id="btn-preview-save" class="btn btn-primary btn-xs hidden">Save</button>
+                  <button id="btn-preview-cancel" class="btn btn-ghost btn-xs hidden">Cancel</button>
+                  <button id="btn-preview-ask" class="btn btn-ghost btn-xs">Ask</button>
+                  <button id="btn-preview-close" class="icon-btn">✕</button>
+                </div>
+              </div>
+              <pre id="preview-content" class="preview-content"></pre>
+              <textarea id="preview-editor" class="preview-editor hidden" spellcheck="false"></textarea>
+            </div>
+          </div>
+
+          <!-- Git Diff Tab -->
+          <div id="tab-diff" class="tab-panel hidden">
+            <div class="files-bar">
+              <span id="diff-path" class="mono small muted truncate">/workspace</span>
+              <button id="btn-refresh-diff" class="btn btn-ghost btn-xs">↻ Refresh</button>
+            </div>
+            <div id="diff-view" class="diff-view"></div>
+          </div>
+
+          <!-- Live Log Tailer Tab -->
+          <div id="tab-logs" class="tab-panel hidden">
+            <div class="files-bar">
+              <select id="log-source-select" class="input-select"></select>
+              <button id="btn-log-toggle" class="btn btn-primary btn-xs">Stream</button>
+            </div>
+            <pre id="log-output" class="log-output">Select a log source and click Stream.</pre>
+          </div>
+
+          <!-- Artifacts Tab -->
+          <div id="tab-artifacts" class="tab-panel hidden">
+            <div class="files-bar">
+              <span class="small muted">Saved Artifacts</span>
+              <button id="btn-refresh-artifacts" class="btn btn-ghost btn-xs">↻ Refresh</button>
+            </div>
+            <div id="artifacts-list" class="artifacts-list"></div>
+            <div id="artifact-viewer" class="file-preview hidden">
+              <div class="preview-header">
+                <span id="artifact-title" class="small truncate"></span>
+                <div class="preview-actions">
+                  <button id="btn-artifact-copy" class="btn btn-ghost btn-xs">Copy</button>
+                  <button id="btn-artifact-dl" class="btn btn-ghost btn-xs">⤓ .md</button>
+                  <button id="btn-artifact-close" class="icon-btn">✕</button>
+                </div>
+              </div>
+              <div id="artifact-body" class="preview-content md-body"></div>
+            </div>
+          </div>
+
+          <!-- Subagent Live Inspector Tab -->
+          <div id="tab-subagents" class="tab-panel hidden">
+            <div class="sub-insp-header">
+              <div class="sub-insp-title-row">
+                <span id="sub-insp-role-pill" class="agent-role-pill hidden">researcher</span>
+                <strong id="sub-insp-title" class="sub-insp-title truncate">Agent Inspector</strong>
+                <span id="sub-insp-status" class="agent-status-pill idle">Idle</span>
+              </div>
+              <div class="sub-insp-actions">
+                <button id="btn-sub-insp-open" type="button" class="btn btn-ghost btn-xs hidden" title="Open full conversation">↗ Open</button>
+                <button id="btn-sub-insp-synth" type="button" class="btn btn-ghost btn-xs hidden" title="Send result to parent chat">↙ Use</button>
+                <button id="btn-sub-insp-retry" type="button" class="btn btn-ghost btn-xs hidden" title="Retry subagent">↻ Retry</button>
+                <button id="btn-sub-insp-cancel" type="button" class="btn btn-ghost btn-xs hidden" title="Stop subagent">✕ Stop</button>
+              </div>
+            </div>
+            <div id="sub-insp-meta" class="sub-insp-meta">
+              <span class="muted tiny">Click any subagent card in chat to inspect its live progress and report.</span>
+            </div>
+            <div id="sub-insp-prompt" class="sub-insp-prompt hidden"></div>
+            <div id="sub-insp-body" class="sub-insp-body md-body"></div>
+            <div id="sub-insp-thread" class="orch-msg-thread hidden"></div>
+            <form id="sub-insp-steer-form" class="sub-insp-steer-form hidden">
+              <input id="sub-insp-steer-input" type="text" class="input-text" placeholder="Send guidance to running agent…" autocomplete="off" />
+              <button type="submit" class="btn btn-primary btn-xs">Send</button>
+            </form>
+          </div>
+        </aside>
+      </div>
+    </main>
+  </div>
+
+  <!-- Command Palette (Ctrl+K) -->
+  <div id="cmd-palette" class="modal-overlay hidden">
+    <div class="palette-card">
+      <input id="palette-input" class="palette-input" type="text" placeholder="Type a command, conversation, workspace, or tool…" autocomplete="off" />
+      <div id="palette-list" class="palette-list"></div>
+    </div>
+  </div>
+
+  <!-- Settings & Security Modal -->
+  <div id="security-modal" class="modal-overlay hidden">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <h3>Settings</h3>
+        <button id="btn-close-security" class="icon-btn">✕</button>
+      </div>
+      <div class="settings-tabs">
+        <button class="settings-tab active" data-stab="conn" type="button">🔌 LLM Connection</button>
+        <button class="settings-tab" data-stab="mcp" type="button">🧩 MCP Servers</button>
+        <button class="settings-tab" data-stab="subagents" type="button">⚡ Subagents</button>
+        <button class="settings-tab" data-stab="security" type="button">🔒 Security</button>
+        <button class="settings-tab" data-stab="general" type="button">✨ Personas &amp; Backup</button>
+      </div>
+      <div class="modal-body">
+        <!-- TAB 1: LLM Connection -->
+        <div id="stab-conn" class="settings-pane">
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>Primary LLM Endpoint</h4>
+              <span id="conn-active-badge" class="badge badge-indigo">llama.cpp</span>
+            </div>
+            <p class="muted small">Connect to <code>llama.cpp</code> (<code>llama-server</code>), Ollama, LM Studio, vLLM, OpenRouter, OpenAI, Strata, or Google Gemini.</p>
+
+            <div class="stack-sm">
+              <label class="field-group">
+                <span class="field-label">Connection Type</span>
+                <select id="conn-type" class="input-select">
+                  <option value="llama_cpp">llama.cpp (llama-server)</option>
+                  <option value="ollama">Ollama</option>
+                  <option value="lm_studio">LM Studio</option>
+                  <option value="openai_compat">OpenAI-Compatible (vLLM / OpenAI / OpenRouter / Custom)</option>
+                  <option value="strata">Strata Engine (Desktop / Proxy / WoL)</option>
+                  <option value="gemini">Google Gemini Cloud</option>
+                </select>
+              </label>
+
+              <div id="conn-base-url-group" class="field-group">
+                <label class="field-label" for="conn-base-url">Base URL (OpenAI-compatible <code>/v1</code>) <span class="req">*</span></label>
+                <input id="conn-base-url" class="input-text mono" type="text" placeholder="http://host.docker.internal:8080/v1" />
+                <div id="conn-base-url-hint" class="muted tiny">Use <code>host.docker.internal</code> instead of <code>localhost</code> when running inside Docker.</div>
+              </div>
+
+              <div id="conn-strata-group" class="stack-sm hidden">
+                <div class="two-col">
+                  <div class="field-group">
+                    <label class="field-label" for="conn-strata-host">Strata Host / IP <span class="req">*</span></label>
+                    <input id="conn-strata-host" class="input-text mono" type="text" placeholder="192.168.1.50" />
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="conn-strata-port">Port <span class="req">*</span></label>
+                    <input id="conn-strata-port" class="input-text mono" type="number" value="1234" min="1" max="65535" />
+                  </div>
+                </div>
+                <div class="two-col">
+                  <div class="field-group">
+                    <label class="field-label" for="conn-strata-proxy-mode">Proxy Mode</label>
+                    <select id="conn-strata-proxy-mode" class="input-select">
+                      <option value="direct">Direct (built-in auth)</option>
+                      <option value="lms2-proxy">lms2-proxy</option>
+                      <option value="lms-proxy">lms-proxy</option>
+                    </select>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="conn-strata-mac">MAC Address (WoL)</label>
+                    <input id="conn-strata-mac" class="input-text mono" type="text" placeholder="AA:BB:CC:DD:EE:FF" />
+                  </div>
+                </div>
+                <div class="two-col">
+                  <div class="field-group">
+                    <label class="field-label" for="conn-lms2-url">lms2-proxy URL</label>
+                    <input id="conn-lms2-url" class="input-text mono" type="text" placeholder="http://host.docker.internal:1236/v1" />
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="conn-lms-url">lms-proxy URL</label>
+                    <input id="conn-lms-url" class="input-text mono" type="text" placeholder="http://host.docker.internal:1235/v1" />
+                  </div>
+                </div>
+                <div class="two-col">
+                  <label class="toggle-item">
+                    <input id="conn-wol-enabled" type="checkbox" />
+                    <span>Enable Wake-on-LAN</span>
+                  </label>
+                  <div class="field-group">
+                    <label class="field-label" for="conn-wol-broadcasts">WoL Broadcasts (comma-sep)</label>
+                    <input id="conn-wol-broadcasts" class="input-text mono" type="text" placeholder="255.255.255.255" />
+                  </div>
+                </div>
+              </div>
+
+              <div id="conn-api-key-group" class="field-group">
+                <div class="sec-head">
+                  <label class="field-label" for="conn-api-key" id="conn-api-key-label">API Key (optional)</label>
+                  <span id="conn-key-badge" class="badge">Not set</span>
+                </div>
+                <input id="conn-api-key" class="input-text mono" type="password" placeholder="Leave blank to keep existing key" autocomplete="off" />
+                <label class="toggle-item tiny muted">
+                  <input id="conn-clear-key" type="checkbox" />
+                  <span>Clear stored API key on save</span>
+                </label>
+              </div>
+
+              <div id="conn-model-group" class="field-group">
+                <label class="field-label" for="conn-model">Model ID</label>
+                <div class="inline-row">
+                  <input id="conn-model" class="input-text mono" list="conn-model-datalist" type="text" placeholder="auto (or enter / fetch model ID)" />
+                  <datalist id="conn-model-datalist"></datalist>
+                  <button id="btn-conn-fetch" type="button" class="btn btn-ghost btn-sm" title="Query /v1/models">↻ Fetch</button>
+                </div>
+              </div>
+
+              <div class="two-col">
+                <div class="field-group">
+                  <label class="field-label" for="conn-compaction">Compaction Limit (tokens)</label>
+                  <input id="conn-compaction" class="input-text mono" type="number" value="96000" min="4000" max="2000000" step="1000" />
+                </div>
+                <div id="conn-headers-group" class="field-group">
+                  <label class="field-label" for="conn-extra-headers">Extra Headers (JSON, optional)</label>
+                  <input id="conn-extra-headers" class="input-text mono" type="text" placeholder='{"X-Title": "Antigravity"}' />
+                </div>
+              </div>
+
+              <div id="conn-test-result" class="conn-test-result hidden"></div>
+
+              <div class="inline-row" style="justify-content: space-between; gap: 8px; margin-top: 4px; flex-wrap: wrap;">
+                <button id="btn-conn-save-profile" type="button" class="btn btn-ghost btn-sm">+ Save as Profile</button>
+                <div class="inline-row" style="gap: 8px;">
+                  <button id="btn-conn-test" type="button" class="btn btn-ghost btn-sm">⚡ Test Connection</button>
+                  <button id="btn-conn-save" type="button" class="btn btn-primary btn-sm">Save Connection</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section id="conn-profiles-block" class="sec-block hidden">
+            <div class="sec-head">
+              <h4>Saved Connection Profiles</h4>
+              <span class="muted tiny">1-click switch in topbar</span>
+            </div>
+            <div id="conn-profiles-list" class="sessions-list"></div>
+          </section>
+        </div>
+
+        <!-- TAB 2: MCP Servers -->
+        <div id="stab-mcp" class="settings-pane hidden">
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>MCP Server Registry</h4>
+              <div class="inline-row" style="gap: 6px;">
+                <button id="btn-mcp-scan" type="button" class="btn btn-ghost btn-sm">🔍 Scan Now</button>
+                <button id="btn-mcp-add-toggle" type="button" class="btn btn-primary btn-sm">+ Add / Import</button>
+              </div>
+            </div>
+            <p class="muted small">Enable, disable, search, or auto-import MCP servers (<code>mcp.json</code> or Python/Node MCP scripts). Enabled servers attach automatically on the next turn.</p>
+
+            <div class="inline-row" style="gap: 8px;">
+              <input id="mcp-search" class="input-text input-sm" type="search" placeholder="Search MCP servers by name, command, URL, or path…" />
+              <select id="mcp-filter" class="input-select" style="width: 120px; flex-shrink: 0;">
+                <option value="all">All</option>
+                <option value="enabled">Enabled</option>
+                <option value="disabled">Disabled</option>
+              </select>
+            </div>
+
+            <div class="mcp-table-wrap">
+              <table class="mcp-table">
+                <thead>
+                  <tr>
+                    <th style="width: 54px;">On</th>
+                    <th>Server</th>
+                    <th style="width: 68px;">Type</th>
+                    <th>Command / Endpoint</th>
+                    <th style="width: 72px;">Source</th>
+                    <th style="width: 44px;"></th>
+                  </tr>
+                </thead>
+                <tbody id="mcp-table-body"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- Collapsible Add / Import MCP Form -->
+          <section id="mcp-add-panel" class="sec-block hidden">
+            <div class="sec-head">
+              <h4>Add or Import MCP Server</h4>
+              <button id="btn-mcp-add-close" type="button" class="icon-btn">✕</button>
+            </div>
+            <form id="mcp-add-form" class="stack-sm">
+              <div class="two-col">
+                <input id="mcp-new-name" class="input-text" type="text" placeholder="Server Name (e.g. GitHub MCP)" required />
+                <select id="mcp-new-transport" class="input-select">
+                  <option value="stdio">stdio (local command)</option>
+                  <option value="http">http (Streamable HTTP URL)</option>
+                </select>
+              </div>
+              <div id="mcp-new-stdio-fields" class="two-col">
+                <input id="mcp-new-cmd" class="input-text mono" type="text" placeholder="Command (e.g. python3 or npx)" />
+                <input id="mcp-new-args" class="input-text mono" type="text" placeholder="Args (space-separated, e.g. /path/server.py)" />
+              </div>
+              <div id="mcp-new-http-fields" class="hidden">
+                <input id="mcp-new-url" class="input-text mono" type="text" placeholder="http://host.docker.internal:8085/mcp" />
+              </div>
+              <input id="mcp-new-desc" class="input-text" type="text" placeholder="Short description (optional)" />
+              <div class="inline-row" style="justify-content: space-between;">
+                <label class="toggle-item"><input id="mcp-new-enabled" type="checkbox" checked /><span>Enable immediately</span></label>
+                <button type="submit" class="btn btn-primary btn-sm">Save MCP Server</button>
+              </div>
+            </form>
+            <div class="stack-sm" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border);">
+              <span class="field-label">Or paste standard <code>mcp.json</code></span>
+              <textarea id="mcp-import-json" class="input-text mono" rows="3" placeholder='{"mcpServers": {"my-tool": {"command": "python3", "args": ["/workspace/my_mcp.py"]}}}'></textarea>
+              <div class="inline-row" style="justify-content: flex-end;">
+                <button id="btn-mcp-import-json" type="button" class="btn btn-ghost btn-sm">Import JSON</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- Selectable Auto-Scan Directories -->
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>Auto-Scan Directories</h4>
+              <span id="mcp-scan-status" class="muted tiny">Auto-scans when files are created</span>
+            </div>
+            <p class="muted tiny">Directories scanned for <code>mcp.json</code> and Python/Node MCP scripts (automatically re-scanned whenever the agent creates or edits files in this session).</p>
+            <div id="mcp-scan-dirs-list" class="mcp-dir-chips"></div>
+            <div class="inline-row">
+              <input id="mcp-scan-dir-input" class="input-text mono input-sm" type="text" placeholder="/path/to/scan/for/mcps" />
+              <button id="btn-mcp-add-dir" type="button" class="btn btn-ghost btn-sm">+ Add Dir</button>
+            </div>
+          </section>
+        </div>
+
+        <!-- TAB: Autonomous Subagents -->
+        <div id="stab-subagents" class="settings-pane hidden">
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>Autonomous Subagents</h4>
+              <span id="subagents-badge" class="badge">Disabled</span>
+            </div>
+            <p class="muted small">
+              Allow the main model to automatically delegate parallel research, implementation, review, and planning
+              tasks to isolated subagents right inside the conversation timeline.
+            </p>
+            <div class="stack-sm">
+              <label class="toggle-item">
+                <input id="subagents-native" type="checkbox" />
+                <span><strong>Automatic model-spawned subagents</strong> <span class="muted tiny">(enables <code>invoke_subagent</code> &amp; parallel fan-out)</span></span>
+              </label>
+              <label class="toggle-item">
+                <input id="subagents-orchestrator-only" type="checkbox" checked />
+                <span><strong>Orchestrator-only root model</strong> <span class="muted tiny">(root model delegates all file/shell work to subagents &amp; only coalesces results)</span></span>
+              </label>
+              <label class="toggle-item">
+                <input id="subagents-enabled" type="checkbox" />
+                <span>Enable background orchestrator API &amp; run telemetry</span>
+              </label>
+              <div class="field-group">
+                <label class="field-label" for="subagents-max-parallel">Max parallel slots</label>
+                <input id="subagents-max-parallel" class="input-text mono" type="number" value="4" min="0" max="8" />
+                <p class="muted tiny">Set to <code>0</code> to disable all subagent launches. Otherwise match your inference engine's concurrency slot count (e.g. 1 for single-slot Strata).</p>
+              </div>
+              <div class="inline-row">
+                <button id="btn-subagents-save" type="button" class="btn btn-primary btn-sm">Save Subagent Settings</button>
+                <span id="subagents-save-status" class="muted tiny"></span>
+              </div>
+            </div>
+          </section>
+
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>Built-in Agent Roles</h4>
+              <span class="muted tiny">Auto-selected by the main model</span>
+            </div>
+            <div class="role-grid">
+              <div class="role-tile">
+                <span class="agent-role-pill role-researcher">researcher</span>
+                <div class="muted tiny">Read-only codebase exploration, search &amp; file inspection.</div>
+              </div>
+              <div class="role-tile">
+                <span class="agent-role-pill role-implementer">implementer</span>
+                <div class="muted tiny">Scoped code edits, refactors &amp; command verification.</div>
+              </div>
+              <div class="role-tile">
+                <span class="agent-role-pill role-reviewer">reviewer</span>
+                <div class="muted tiny">Read-only code review, git diff &amp; test execution.</div>
+              </div>
+              <div class="role-tile">
+                <span class="agent-role-pill role-planner">planner</span>
+                <div class="muted tiny">Read-only architecture &amp; step-by-step planning.</div>
+              </div>
+            </div>
+          </section>
+
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>Recent Agent Runs</h4>
+              <button id="btn-subagents-refresh" type="button" class="btn btn-ghost btn-sm">↻ Refresh</button>
+            </div>
+            <div id="subagents-runs-list" class="sessions-list">
+              <p class="muted small">No subagent runs yet.</p>
+            </div>
+          </section>
+        </div>
+
+        <!-- TAB 3: Security -->
+        <div id="stab-security" class="settings-pane hidden">
+          <!-- Passkeys (Face ID / Touch ID) -->
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>Passkeys (Face ID / Touch ID)</h4>
+              <button id="btn-passkey-register" class="btn btn-primary btn-sm">+ Register this device</button>
+            </div>
+            <p class="muted small">Enable one-tap biometric login on iPhone, Mac, Android, or security keys.</p>
+            <div id="passkeys-list" class="sessions-list"></div>
+          </section>
+
+          <!-- 2FA Section -->
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>Two-Factor Authentication (TOTP)</h4>
+              <span id="totp-badge" class="badge">Off</span>
+            </div>
+            <div id="totp-off-panel">
+              <button id="btn-totp-setup" class="btn btn-primary btn-sm">Set up 2FA</button>
+              <div id="totp-setup-box" class="totp-setup-box hidden">
+                <div id="totp-qr" class="totp-qr"></div>
+                <div class="small muted">Secret: <code id="totp-secret-text"></code></div>
+                <div class="inline-row">
+                  <input id="totp-verify-input" class="input-text mono" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit code" />
+                  <button id="btn-totp-confirm" class="btn btn-primary btn-sm">Verify &amp; Enable</button>
+                </div>
+              </div>
+            </div>
+            <div id="totp-on-panel" class="hidden">
+              <div class="inline-row">
+                <input id="totp-disable-pw" class="input-text" type="password" placeholder="Current password to disable" />
+                <button id="btn-totp-disable" class="btn btn-danger btn-sm">Disable 2FA</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- Change Password -->
+          <section class="sec-block">
+            <h4>Change Password</h4>
+            <form id="pw-form" class="stack-sm">
+              <input id="pw-current" class="input-text" type="password" placeholder="Current password" required />
+              <input id="pw-new" class="input-text" type="password" placeholder="New password (min 8 chars)" minlength="8" required />
+              <button type="submit" class="btn btn-primary btn-sm">Update Password</button>
+            </form>
+          </section>
+
+          <!-- Active Sessions -->
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>Active Sessions</h4>
+              <button id="btn-revoke-others" class="btn btn-danger btn-sm">Revoke all others</button>
+            </div>
+            <div id="sessions-list" class="sessions-list"></div>
+          </section>
+        </div>
+
+        <!-- TAB 3: Personas, Cloud Fallback & Backup -->
+        <div id="stab-general" class="settings-pane hidden">
+          <!-- Cloud Fallback (Gemini API Key) -->
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>Gemini Cloud Fallback</h4>
+              <span id="gemini-badge" class="badge">Not configured</span>
+            </div>
+            <p class="muted small">Optional secondary cloud backend. Switch Backend to "Gemini Cloud" in the sidebar anytime.</p>
+            <div class="inline-row">
+              <input id="gemini-key-input" class="input-text mono" type="password" placeholder="GEMINI_API_KEY (leave blank to clear)" />
+              <button id="btn-save-gemini-key" class="btn btn-primary btn-sm">Save</button>
+            </div>
+          </section>
+
+          <!-- Custom Personas -->
+          <section class="sec-block">
+            <h4>Custom Personas</h4>
+            <form id="persona-form" class="stack-sm">
+              <input id="persona-name" class="input-text" type="text" placeholder="Persona name (e.g. Python Architect)" required />
+              <textarea id="persona-instr" class="input-text" rows="2" placeholder="System instructions…"></textarea>
+              <button type="submit" class="btn btn-primary btn-sm">Add Persona</button>
+            </form>
+          </section>
+
+          <!-- Push Notifications -->
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>Push Notifications</h4>
+              <span id="push-status-badge" class="badge">Off</span>
+            </div>
+            <p class="muted small">Receive background push alerts on desktop, Android, or iOS (Add to Home Screen PWA) when a turn finishes or a file approval is needed.</p>
+            <div class="inline-row" style="gap: 8px;">
+              <button id="btn-push-toggle" type="button" class="btn btn-primary btn-sm">🔔 Enable Push</button>
+              <button id="btn-push-test" type="button" class="btn btn-ghost btn-sm">Send Test</button>
+            </div>
+          </section>
+
+          <!-- One-Click Backup -->
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>Data Backup</h4>
+              <button id="btn-download-backup" class="btn btn-ghost btn-sm">⤓ Download Backup (.zip)</button>
+            </div>
+            <p class="muted small">Exports a consistent snapshot of all conversations, personas, templates, schedules, and artifacts.</p>
+          </section>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js?v=44" defer></script>
+</body>
+</html>

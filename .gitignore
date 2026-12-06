@@ -1,0 +1,10 @@
+/target/
+*.db
+*.db-wal
+*.db-shm
+*.gguf
+*.log
+.env
+data/
+models/
+engines/
