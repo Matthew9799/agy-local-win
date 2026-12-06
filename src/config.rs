@@ -182,17 +182,36 @@ impl AppConfig {
 }
 
 pub fn ensure_within_workspace(path: &Path, workspace: &Path, allow_outside: bool) -> Result<PathBuf> {
+    let ws = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
     let full = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        workspace.join(path)
+        ws.join(path)
     };
-    let resolved = full.canonicalize().unwrap_or(full);
-    if !allow_outside {
-        let ws = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
-        if !resolved.starts_with(&ws) {
-            anyhow::bail!("Path {:?} is outside active workspace {:?}", resolved, ws);
+    let resolved = if let Ok(canon) = full.canonicalize() {
+        canon
+    } else {
+        // For non-existent files (e.g. create_file on Windows with 8.3 short paths / \\?\ prefixes),
+        // canonicalize the nearest existing ancestor directory and re-append the remaining components.
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut cur = full.as_path();
+        while !cur.exists() {
+            if let Some(name) = cur.file_name() {
+                tail.push(name.to_os_string());
+            }
+            match cur.parent() {
+                Some(p) if p != cur => cur = p,
+                _ => break,
+            }
         }
+        let mut base = cur.canonicalize().unwrap_or_else(|_| cur.to_path_buf());
+        for comp in tail.into_iter().rev() {
+            base.push(comp);
+        }
+        base
+    };
+    if !allow_outside && !resolved.starts_with(&ws) {
+        anyhow::bail!("Path {:?} is outside active workspace {:?}", resolved, ws);
     }
     Ok(resolved)
 }
