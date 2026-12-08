@@ -522,6 +522,7 @@ impl ShellPool {
             c.args(["/C", &cmd]);
             #[cfg(windows)]
             {
+                use std::os::windows::process::CommandExt;
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 c.creation_flags(CREATE_NO_WINDOW);
             }
@@ -902,6 +903,7 @@ pub async fn run_shell_command(command: &str, cwd: &Path) -> Result<String, Stri
         c.args(["/C", command]);
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             c.creation_flags(CREATE_NO_WINDOW);
         }
