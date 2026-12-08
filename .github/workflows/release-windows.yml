@@ -69,7 +69,8 @@ jobs:
             & $iscc.Source installer/agy-local-win.iss
           }
 
-          Get-FileHash dist/* -Algorithm SHA256 | Out-File -Encoding utf8 dist/SHA256SUMS.txt
+          ($hashes = Get-FileHash dist/*.exe, dist/*.zip -Algorithm SHA256) | Out-Null
+          $hashes | Out-File -Encoding utf8 dist/SHA256SUMS.txt
           Get-ChildItem dist
 
       - name: Upload Windows Portable, ZIP & Installer artifacts
