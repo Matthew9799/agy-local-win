@@ -6,13 +6,13 @@
   <meta name="theme-color" content="#0b0e14" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black" />
-  <link rel="manifest" href="/static/manifest.json?v=22" />
-  <link rel="icon" href="/static/icon-192.svg?v=13" type="image/svg+xml" />
-  <link rel="icon" href="/favicon.ico?v=13" sizes="any" />
-  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=13" />
+  <link rel="manifest" href="/static/manifest.json?v=23" />
+  <link rel="icon" href="/static/icon-192.svg?v=23" type="image/svg+xml" />
+  <link rel="icon" href="/favicon.ico?v=23" sizes="any" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=23" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=44" />
+  <link rel="stylesheet" href="/static/styles.css?v=69" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -40,7 +40,7 @@
         </label>
         <div id="login-error" class="error-banner hidden"></div>
         <button type="submit" class="btn btn-primary btn-full">Sign in</button>
-        <button id="btn-passkey-login" type="button" class="btn btn-ghost btn-full hidden">🔐 Sign in with Face ID / Passkey</button>
+        <button id="btn-passkey-login" type="button" class="btn btn-ghost btn-full hidden"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>Sign in with Face ID / Passkey</button>
       </form>
     </div>
   </div>
@@ -150,7 +150,7 @@
           </div>
           <div id="mcp-section" class="mcp-section">
             <button id="btn-open-mcp-settings" type="button" class="btn btn-ghost btn-sm btn-full mcp-sidebar-btn">
-              <span>🔌 MCP Servers</span>
+              <span><svg class="agy-ic agy-ic-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg> MCP Servers</span>
               <span id="mcp-enabled-badge" class="badge">0 enabled</span>
             </button>
           </div>
@@ -183,6 +183,7 @@
           <button id="btn-logout" class="btn btn-ghost btn-xs">Sign out</button>
         </div>
       </div>
+      <div id="sidebar-resizer" class="sidebar-resizer" title="Drag to resize sidebar" aria-label="Resize sidebar" role="separator"></div>
     </aside>
 
     <!-- Main Workspace -->
@@ -208,16 +209,18 @@
             <span class="live-agents-dot"></span>
             <span id="live-agents-label">1 agent</span>
           </button>
-          <button id="btn-wake" class="btn btn-ghost btn-sm hidden" title="Send Wake-on-LAN">⚡<span class="desktop-only"> Wake</span></button>
-          <button id="btn-load" class="btn btn-ghost btn-sm hidden" title="Load model into VRAM">⬆<span class="desktop-only"> Load</span></button>
-          <button id="btn-unload" class="btn btn-ghost btn-sm hidden" title="Unload model from VRAM">⬇<span class="desktop-only"> Unload</span></button>
+          <button id="btn-workflows" class="live-agents-chip hidden" title="Active workflows">
+            <span class="live-agents-dot wf"></span>
+            <span id="workflows-label">0 workflows</span>
+          </button>
+          <button id="btn-workflow-new" class="btn btn-ghost btn-sm hidden desktop-only" title="New workflow (1–n agents)">⧉ Workflow</button>
           <button id="btn-cmd-palette" class="icon-btn agy-icon-btn desktop-only" title="Command Palette (Ctrl+K)" aria-label="Command Palette">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
           </button>
           <button id="btn-terminal" class="icon-btn agy-icon-btn" title="Toggle Tools Drawer" aria-label="Toggle Tools Drawer">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 10h18"/></svg>
           </button>
-          <button id="btn-notify" class="icon-btn agy-icon-btn" title="Toggle turn completion alerts" aria-label="Toggle alerts">🔕</button>
+          <button id="btn-notify" class="icon-btn agy-icon-btn" title="Toggle turn completion alerts" aria-label="Toggle alerts" data-notify-state="off"><svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5"/><path d="M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/><line x1="2" y1="2" x2="22" y2="22"/></svg></button>
           <button id="btn-refresh-status" class="icon-btn agy-icon-btn" title="Refresh status" aria-label="Refresh status">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
           </button>
@@ -228,24 +231,26 @@
       <div class="content-split">
         <section class="chat-pane" id="chat-drop-zone">
           <div id="child-parent-banner" class="child-parent-banner hidden">
-            <span id="child-parent-label" class="small truncate">⚡ Viewing subagent conversation</span>
+            <span id="child-parent-label" class="small truncate"><svg class="agy-ic agy-ic-sm agy-ic-accent" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg> Viewing subagent conversation</span>
             <button id="btn-back-to-parent" type="button" class="btn btn-ghost btn-xs">← Back to parent</button>
           </div>
-          <div id="messages" class="messages">
-            <div id="empty-state" class="empty-state">
-              <div class="brand-orb lg"></div>
-              <h2>Antigravity Local</h2>
-              <p id="empty-state-subtitle" class="muted">Agentic workspace with live reconnection, PTY terminal, MCP, Docker &amp; Artifacts. Configure any local or remote LLM in Settings (⚙️).</p>
-              <div class="quick-chips">
-                <button class="chip" data-prompt="Check the status of my Docker containers and show a summary table highlighting any unhealthy or recently restarted services.">Docker health table</button>
-                <button class="chip" data-prompt="Inspect the active workspace directory structure and summarize key files and dependencies.">Workspace overview</button>
-                <button class="chip" data-prompt="Show disk usage, memory usage, and CPU load on this system in a clean table.">System resources</button>
-                <button class="chip" data-prompt="/status">Engine status</button>
+          <div class="messages-stage">
+            <div id="messages" class="messages">
+              <div id="empty-state" class="empty-state">
+                <div class="brand-orb lg"></div>
+                <h2>Antigravity Local</h2>
+                <p id="empty-state-subtitle" class="muted">Agentic workspace with live reconnection, PTY terminal, MCP, Docker &amp; Artifacts. Configure any local or remote LLM in Settings.</p>
+                <div class="quick-chips">
+                  <button class="chip" data-prompt="Check the status of my Docker containers and show a summary table highlighting any unhealthy or recently restarted services.">Docker health table</button>
+                  <button class="chip" data-prompt="Inspect the active workspace directory structure and summarize key files and dependencies.">Workspace overview</button>
+                  <button class="chip" data-prompt="Show disk usage, memory usage, and CPU load on this system in a clean table.">System resources</button>
+                  <button class="chip" data-prompt="/status">Engine status</button>
+                </div>
               </div>
             </div>
-          </div>
 
-          <button id="btn-jump-bottom" type="button" class="jump-bottom hidden">↓ Jump to bottom</button>
+            <button id="btn-jump-bottom" type="button" class="jump-bottom hidden">↓ Jump to bottom</button>
+          </div>
 
           <div id="queue-banner" class="queue-banner hidden">
             <span id="queue-banner-text">1 follow-up queued</span>
@@ -297,33 +302,31 @@
           </div>
 
           <form id="composer" class="composer">
-            <div id="attach-chips" class="attach-chips hidden"></div>
-            <div class="composer-box">
+            <div class="composer-box composer-card">
+              <div id="attach-chips" class="attach-chips hidden"></div>
               <input id="file-upload-input" type="file" multiple class="hidden" />
-              <button id="btn-attach" type="button" class="icon-btn btn-flat" title="Attach file (or drag & drop)">📎</button>
-              <button id="btn-templates" type="button" class="icon-btn btn-flat" title="Prompt templates">✦</button>
               <textarea
                 id="prompt-input"
                 rows="1"
-                placeholder="Ask Antigravity anything… (or drop files, /status, !cmd)"
+                placeholder="Ask Antigravity anything…"
                 autocomplete="off"
               ></textarea>
-              <div class="composer-buttons">
-                <button id="btn-stop" type="button" class="btn btn-danger btn-sm hidden">■ Stop</button>
-                <button id="btn-send" type="submit" class="btn btn-primary btn-sm">Send ↑</button>
-              </div>
-            </div>
-            <div class="composer-meta">
-              <div class="meta-left">
-                <span id="active-workspace-pill" class="meta-pill">/workspace</span>
-                <div id="context-meter" class="ctx-meter" title="Context window usage">
-                  <div class="ctx-track">
-                    <div id="context-bar-fill" class="ctx-fill ctx-green" style="width: 0%"></div>
-                  </div>
-                  <span id="context-label" class="ctx-label">0 / 256k (0%)</span>
+              <div class="composer-toolbar">
+                <div class="composer-toolbar-left">
+                  <button id="btn-attach" type="button" class="icon-btn composer-plus-btn" title="Attach file (or drag & drop)" aria-label="Attach file"><svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
+                  <button id="btn-model-picker" type="button" class="composer-model-btn" title="Choose model, reasoning level &amp; context usage" aria-label="Select model">
+                    <img id="composer-model-icon" class="model-brand-ic" src="/static/models/default.svg" alt="" />
+                    <span id="composer-model-name" class="composer-model-name truncate">Model</span>
+                    <span id="composer-reasoning-label" class="composer-reasoning-label">Medium</span>
+                    <svg class="agy-ic agy-ic-xs composer-chev" viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+                  </button>
+                </div>
+                <div class="composer-toolbar-right">
+                  <button id="btn-templates" type="button" class="icon-btn btn-flat" title="Prompt templates" aria-label="Prompt templates"><svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg></button>
+                  <button id="btn-stop" type="button" class="btn btn-danger btn-sm hidden">■ Stop</button>
+                  <button id="btn-send" type="submit" class="composer-send-circle" title="Send message" aria-label="Send message"><svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg></button>
                 </div>
               </div>
-              <span class="muted small desktop-only">Enter send · Shift+Enter newline · Ctrl+K palette</span>
             </div>
           </form>
         </section>
@@ -334,12 +337,16 @@
             <button class="tab-btn active" data-tab="terminal">PTY</button>
             <button class="tab-btn" data-tab="docker">Docker</button>
             <button class="tab-btn" data-tab="ops">Ops</button>
+            <button class="tab-btn" data-tab="automations">Auto</button>
             <button class="tab-btn" data-tab="files">Files</button>
             <button class="tab-btn" data-tab="diff">Diff</button>
             <button class="tab-btn" data-tab="logs">Logs</button>
             <button class="tab-btn" data-tab="artifacts">Art</button>
             <button class="tab-btn" data-tab="subagents">Agents</button>
-            <button id="btn-close-tools" class="icon-btn" title="Close drawer">✕</button>
+            <div class="drawer-head-actions">
+              <button id="btn-drawer-maximize" type="button" class="icon-btn" title="Maximize side panel" aria-label="Maximize side panel"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg></button>
+              <button id="btn-close-tools" class="icon-btn" title="Close drawer">✕</button>
+            </div>
           </div>
 
           <!-- Real WebSocket PTY Terminal Tab -->
@@ -380,6 +387,16 @@
             </div>
           </div>
 
+          <!-- Automations Hub Tab (All automation runs grouped in one place) -->
+          <div id="tab-automations" class="tab-panel hidden">
+            <div class="files-bar">
+              <span class="small muted">Automations &amp; Run History</span>
+              <button id="btn-refresh-automations" type="button" class="btn btn-ghost btn-xs">↻ Refresh</button>
+            </div>
+            <div id="automations-summary" class="auto-summary-bar"></div>
+            <div id="automations-body" class="auto-body"></div>
+          </div>
+
           <!-- Files Tab + Inline Preview -->
           <div id="tab-files" class="tab-panel hidden">
             <div class="files-bar">
@@ -397,6 +414,10 @@
                   <button id="btn-preview-ask" class="btn btn-ghost btn-xs">Ask</button>
                   <button id="btn-preview-close" class="icon-btn">✕</button>
                 </div>
+              </div>
+              <div id="file-chunk-bar" class="file-chunk-bar hidden">
+                <span id="file-chunk-info" class="muted tiny mono"></span>
+                <button id="btn-file-load-more" type="button" class="btn btn-ghost btn-xs">Load next 400 lines</button>
               </div>
               <pre id="preview-content" class="preview-content"></pre>
               <textarea id="preview-editor" class="preview-editor hidden" spellcheck="false"></textarea>
@@ -484,15 +505,15 @@
   <div id="security-modal" class="modal-overlay hidden">
     <div class="modal-card modal-card-wide">
       <div class="modal-header">
-        <h3>Settings</h3>
+        <h3>Settings <span id="settings-build-badge" class="badge badge-indigo" title="Running build">…</span></h3>
         <button id="btn-close-security" class="icon-btn">✕</button>
       </div>
       <div class="settings-tabs">
-        <button class="settings-tab active" data-stab="conn" type="button">🔌 LLM Connection</button>
-        <button class="settings-tab" data-stab="mcp" type="button">🧩 MCP Servers</button>
-        <button class="settings-tab" data-stab="subagents" type="button">⚡ Subagents</button>
-        <button class="settings-tab" data-stab="security" type="button">🔒 Security</button>
-        <button class="settings-tab" data-stab="general" type="button">✨ Personas &amp; Backup</button>
+        <button class="settings-tab active" data-stab="conn" type="button"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>LLM Connection</button>
+        <button class="settings-tab" data-stab="mcp" type="button"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/></svg>MCP Servers</button>
+        <button class="settings-tab" data-stab="subagents" type="button"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>Subagents</button>
+        <button class="settings-tab" data-stab="security" type="button"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>Security</button>
+        <button class="settings-tab" data-stab="general" type="button"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>Personas &amp; Backup</button>
       </div>
       <div class="modal-body">
         <!-- TAB 1: LLM Connection -->
@@ -607,7 +628,7 @@
               <div class="inline-row" style="justify-content: space-between; gap: 8px; margin-top: 4px; flex-wrap: wrap;">
                 <button id="btn-conn-save-profile" type="button" class="btn btn-ghost btn-sm">+ Save as Profile</button>
                 <div class="inline-row" style="gap: 8px;">
-                  <button id="btn-conn-test" type="button" class="btn btn-ghost btn-sm">⚡ Test Connection</button>
+                  <button id="btn-conn-test" type="button" class="btn btn-ghost btn-sm"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>Test Connection</button>
                   <button id="btn-conn-save" type="button" class="btn btn-primary btn-sm">Save Connection</button>
                 </div>
               </div>
@@ -621,6 +642,46 @@
             </div>
             <div id="conn-profiles-list" class="sessions-list"></div>
           </section>
+
+          <section id="desktop-engine-block" class="sec-block hidden">
+            <div class="sec-head">
+              <h4>Built-in Local Engine (llama.cpp / ROCm / Vulkan)</h4>
+              <span id="eng-status-badge" class="pill-badge">Checking…</span>
+            </div>
+            <p id="eng-dir-info" class="muted tiny"></p>
+            <div class="conn-grid">
+              <div class="field-group">
+                <label class="field-label" for="eng-backend-select">GPU Backend</label>
+                <select id="eng-backend-select" class="input-field">
+                  <option value="auto">Auto (ROCm / Vulkan)</option>
+                  <option value="vulkan">Vulkan (AMD Adrenalin / Cross-GPU)</option>
+                  <option value="rocm">ROCm / HIP (hipBLASLt)</option>
+                  <option value="cpu">CPU Only</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="eng-idle-unload">Idle Unload (minutes, 0 = never)</label>
+                <input id="eng-idle-unload" type="number" class="input-field" value="30" min="0" max="1440" />
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="eng-ctx-size">Context Window</label>
+                <input id="eng-ctx-size" type="number" class="input-field" value="65536" step="1024" min="2048" />
+              </div>
+              <div class="field-group" style="display:flex;align-items:flex-end;gap:8px;">
+                <label class="inline-row tiny" style="gap:6px;margin-bottom:8px;">
+                  <input id="eng-lazy-load" type="checkbox" checked /> Lazy-load on first chat
+                </label>
+              </div>
+            </div>
+            <div class="inline-row" style="gap: 8px; flex-wrap: wrap; margin-top: 8px;">
+              <button id="btn-eng-install" type="button" class="btn btn-ghost btn-sm">Install / Update llama.cpp</button>
+              <button id="btn-eng-optimize" type="button" class="btn btn-ghost btn-sm">Auto-Optimize Hardware</button>
+              <button id="btn-eng-restart" type="button" class="btn btn-ghost btn-sm">Restart Engine</button>
+              <button id="btn-eng-stop" type="button" class="btn btn-ghost btn-sm">Unload Now</button>
+              <button id="btn-eng-save" type="button" class="btn btn-primary btn-sm">Save config.json</button>
+            </div>
+            <div id="eng-msg-box" class="conn-test-result hidden"></div>
+          </section>
         </div>
 
         <!-- TAB 2: MCP Servers -->
@@ -629,7 +690,7 @@
             <div class="sec-head">
               <h4>MCP Server Registry</h4>
               <div class="inline-row" style="gap: 6px;">
-                <button id="btn-mcp-scan" type="button" class="btn btn-ghost btn-sm">🔍 Scan Now</button>
+                <button id="btn-mcp-scan" type="button" class="btn btn-ghost btn-sm"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>Scan Now</button>
                 <button id="btn-mcp-add-toggle" type="button" class="btn btn-primary btn-sm">+ Add / Import</button>
               </div>
             </div>
@@ -866,6 +927,39 @@
             </form>
           </section>
 
+          <!-- Auto Resume -->
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>Auto Resume</h4>
+              <span id="auto-resume-badge" class="badge">On</span>
+            </div>
+            <p class="muted small">Automatically pick up interrupted tasks where they left off if Antigravity restarts or crashes mid-turn.</p>
+            <label class="toggle-item">
+              <input id="toggle-auto-resume" type="checkbox" checked />
+              <span>Resume interrupted conversations automatically on startup</span>
+            </label>
+          </section>
+
+          <!-- Shared Skills (Global across all projects) -->
+          <section class="sec-block">
+            <div class="sec-head">
+              <h4>Shared Skills (All Projects)</h4>
+              <span id="shared-skills-dir" class="muted tiny mono truncate"></span>
+            </div>
+            <p class="muted small">One shared skills folder automatically injected across every workspace and project.</p>
+            <div id="shared-skills-list" class="sessions-list"></div>
+            <form id="skill-form" class="stack-sm" style="margin-top: 8px;">
+              <div class="two-col">
+                <input id="skill-name" class="input-text mono" type="text" placeholder="Skill name (e.g. code-review)" required />
+                <input id="skill-desc" class="input-text" type="text" placeholder="Short description" />
+              </div>
+              <textarea id="skill-content" class="input-text mono" rows="3" placeholder="Skill instructions (Markdown)…"></textarea>
+              <div class="inline-row" style="justify-content: flex-end;">
+                <button id="btn-skill-save" type="submit" class="btn btn-primary btn-sm">Save Shared Skill</button>
+              </div>
+            </form>
+          </section>
+
           <!-- Push Notifications -->
           <section class="sec-block">
             <div class="sec-head">
@@ -874,7 +968,7 @@
             </div>
             <p class="muted small">Receive background push alerts on desktop, Android, or iOS (Add to Home Screen PWA) when a turn finishes or a file approval is needed.</p>
             <div class="inline-row" style="gap: 8px;">
-              <button id="btn-push-toggle" type="button" class="btn btn-primary btn-sm">🔔 Enable Push</button>
+              <button id="btn-push-toggle" type="button" class="btn btn-primary btn-sm"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>Enable Push</button>
               <button id="btn-push-test" type="button" class="btn btn-ghost btn-sm">Send Test</button>
             </div>
           </section>
@@ -892,7 +986,203 @@
     </div>
   </div>
 
+  <!-- Workflow builder modal: deterministic 1..n agent plans -->
+  <div id="workflow-modal" class="modal-overlay hidden">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <h3>⧉ New Workflow</h3>
+        <button id="btn-close-workflow" class="icon-btn">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted small">Deterministic multi-step plan. Steps in the same level run in parallel; a level waits for the previous one. Use <code>{{prev}}</code> in a prompt to inject the previous step's result. Steps marked with subagent enabled run as subagents when the Subagents feature is on — otherwise they run directly, so 1-agent and n-agent plans share one path.</p>
+        <div class="field-group">
+          <label class="field-label" for="wf-title">Title</label>
+          <input id="wf-title" class="input-text" type="text" placeholder="e.g. Repo audit pipeline" maxlength="120" />
+        </div>
+        <div class="field-group wf-tpl-bar">
+          <label class="field-label" for="wf-template-select">Templates</label>
+          <div class="row-gap-sm" style="display:flex; gap:8px; align-items:center;">
+            <select id="wf-template-select" class="input-select" style="flex:1;"></select>
+            <button id="btn-wf-tpl-load" type="button" class="btn btn-ghost btn-xs" title="Load the selected template into these rows">Load</button>
+            <button id="btn-wf-tpl-save" type="button" class="btn btn-ghost btn-xs" title="Save these rows as a reusable template">Save as template</button>
+            <button id="btn-wf-tpl-schedule" type="button" class="btn btn-ghost btn-xs" title="Run these steps on a cron schedule">Schedule…</button>
+            <button id="btn-wf-tpl-del" type="button" class="btn btn-ghost btn-xs" title="Delete the selected template">Delete</button>
+          </div>
+        </div>
+        <div id="wf-rows" class="orch-batch-rows"></div>
+        <div class="row-gap-sm">
+          <button id="btn-wf-add" type="button" class="btn btn-ghost btn-xs">+ Add step</button>
+          <span class="muted tiny">Max 16 steps</span>
+        </div>
+        <div id="wf-error" class="error-text hidden"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-wf-cancel" type="button" class="btn btn-ghost btn-sm">Cancel</button>
+        <button id="btn-wf-launch" type="button" class="btn btn-primary btn-sm"><svg class="agy-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/></svg>Launch workflow</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Workflow list panel (slides over the tools drawer area) -->
+  <div id="workflow-list-pop" class="orch-batch-pop hidden" style="position:fixed; top:56px; right:16px; z-index:60; width:min(420px, calc(100vw - 32px));">
+    <div class="orch-batch-head">
+      <strong>⧉ Workflows</strong>
+      <button id="btn-wf-list-close" type="button" class="btn btn-ghost btn-xs">✕</button>
+    </div>
+    <div id="wf-list-body" class="orch-batch-rows" style="max-height:60vh; overflow:auto;"></div>
+    <div class="orch-batch-head" style="border-top:1px solid var(--border); padding-top:8px;">
+      <strong>Saved templates</strong>
+      <button id="btn-wf-tpl-new" type="button" class="btn btn-ghost btn-xs">+ New</button>
+    </div>
+    <div id="wf-tpl-list" class="orch-batch-rows" style="max-height:30vh; overflow:auto;"></div>
+  </div>
+
+  <!-- Turn Diff Review Sheet (Antigravity-style code diff viewer) -->
+  <div id="diff-review-modal" class="modal-overlay dr-overlay hidden" role="dialog" aria-modal="true" aria-label="Review code changes">
+    <div class="dr-sheet">
+      <div class="dr-grabber"></div>
+      <div class="dr-topbar">
+        <div class="dr-tab-pill">
+          <span class="dr-tab-icon" aria-hidden="true"><svg class="agy-ic" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M9 13h6"/><path d="M12 10v6"/><path d="M9 19h6"/></svg></span>
+          <span>Review</span>
+          <button id="btn-close-diff-review" type="button" class="dr-tab-close" title="Close Review" aria-label="Close Review">✕</button>
+        </div>
+        <div class="dr-topbar-actions">
+          <span id="diff-review-totals" class="dr-totals"></span>
+          <button id="btn-diff-review-toggle-all" type="button" class="icon-btn dr-toggle-all" title="Collapse / Expand all files" aria-label="Toggle all files"><svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg></button>
+        </div>
+      </div>
+      <div class="dr-turn-bar">
+        <span class="dr-turn-badge">For Turn</span>
+        <span id="diff-review-prompt" class="dr-turn-prompt truncate"></span>
+      </div>
+      <div id="diff-review-body" class="dr-body"></div>
+    </div>
+  </div>
+
+  <!-- Premium Model Selector & Context Usage Bottom Sheet -->
+  <div id="model-sheet-modal" class="modal-overlay ms-overlay hidden" role="dialog" aria-modal="true" aria-label="Model and usage">
+    <div class="ms-sheet">
+      <div class="ms-grabber"></div>
+
+      <!-- View 1: Model & Reasoning Level -->
+      <div id="model-sheet-main">
+        <div class="ms-head">
+          <span class="ms-title">Model</span>
+          <button id="btn-close-model-sheet" type="button" class="icon-btn" title="Close" aria-label="Close">✕</button>
+        </div>
+
+        <div class="ms-reasoning-row">
+          <span class="ms-reasoning-caption">Reasoning level</span>
+          <div id="model-sheet-reasoning-seg" class="reasoning-seg" role="group" aria-label="Reasoning level">
+            <button type="button" class="reasoning-opt" data-reasoning="low">Low</button>
+            <button type="button" class="reasoning-opt active" data-reasoning="medium">Medium</button>
+            <button type="button" class="reasoning-opt" data-reasoning="high">High</button>
+          </div>
+        </div>
+
+        <div id="model-sheet-list" class="ms-list"></div>
+
+        <div class="ms-divider"></div>
+        <button id="btn-open-usage-view" type="button" class="ms-usage-trigger">
+          <span class="ms-usage-trigger-left">
+            <svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z"/><path d="M13.4 10.6 17 7"/><path d="M4.93 19.07a10 10 0 1 1 14.14 0"/></svg>
+            <span>View Usage</span>
+          </span>
+          <span class="ms-usage-trigger-right">
+            <span id="usage-mini-pct" class="muted small">100% left</span>
+            <svg class="usage-ring-svg usage-ring-sm" viewBox="0 0 24 24" aria-hidden="true">
+              <circle class="usage-ring-bg" cx="12" cy="12" r="9"/>
+              <circle id="usage-mini-ring" class="usage-ring-fg ctx-ring-green" cx="12" cy="12" r="9" stroke-dasharray="56.55" stroke-dashoffset="0"/>
+            </svg>
+            <svg class="agy-ic agy-ic-xs muted" viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+          </span>
+        </button>
+      </div>
+
+      <!-- View 2: Premium Context Usage Sheet -->
+      <div id="model-sheet-usage" class="hidden">
+        <div class="ms-head">
+          <button id="btn-usage-back" type="button" class="ms-back-btn">
+            <svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+            <span>Usage</span>
+          </button>
+          <button id="btn-usage-compact" type="button" class="btn btn-ghost btn-xs">Compact Context</button>
+        </div>
+
+        <div class="usage-hero">
+          <div class="usage-hero-ring">
+            <svg class="usage-ring-svg usage-ring-lg" viewBox="0 0 80 80" aria-hidden="true">
+              <circle class="usage-ring-bg" cx="40" cy="40" r="33"/>
+              <circle id="usage-hero-ring-fg" class="usage-ring-fg ctx-ring-green" cx="40" cy="40" r="33" stroke-dasharray="207.35" stroke-dashoffset="0"/>
+            </svg>
+            <div class="usage-hero-center">
+              <strong id="usage-hero-pct">100%</strong>
+              <span class="muted tiny">left</span>
+            </div>
+          </div>
+          <div class="usage-hero-meta">
+            <div class="usage-hero-model-row">
+              <img id="usage-model-icon" class="model-brand-ic" src="/static/models/default.svg" alt="" />
+              <strong id="usage-model-title" class="truncate">Active Model</strong>
+            </div>
+            <div id="context-meter" class="ctx-meter ctx-meter-premium" title="Context window usage">
+              <div class="ctx-track ctx-track-premium">
+                <div id="context-bar-fill" class="ctx-fill ctx-green" style="width: 0%"></div>
+              </div>
+              <span id="context-label" class="ctx-label">0 / 256k (0%)</span>
+            </div>
+            <div id="usage-kv-label" class="muted tiny">Live context occupancy</div>
+          </div>
+        </div>
+
+        <div class="usage-rows">
+          <div class="usage-row">
+            <div>
+              <div class="usage-row-title">Active Workspace</div>
+              <div id="active-workspace-pill" class="muted tiny mono">/workspace</div>
+            </div>
+          </div>
+          <div class="usage-row">
+            <div>
+              <div class="usage-row-title">Reasoning Effort</div>
+              <div id="usage-reasoning-val" class="muted tiny">Medium</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Uploaded File Viewer Modal (PDF, Office, Code, Images) -->
+  <div id="upload-viewer-modal" class="modal-overlay uv-overlay hidden" role="dialog" aria-modal="true" aria-label="Uploaded file preview">
+    <div class="uv-card">
+      <div class="uv-head">
+        <div class="uv-head-left">
+          <span id="uv-badge" class="upload-badge ub-default">FILE</span>
+          <div style="min-width:0;">
+            <div id="uv-title" class="uv-title truncate">File</div>
+            <div id="uv-meta" class="muted tiny"></div>
+          </div>
+        </div>
+        <div class="uv-head-actions">
+          <button id="btn-uv-download" type="button" class="btn btn-ghost btn-xs">⤓ Download</button>
+          <button id="btn-close-upload-viewer" type="button" class="icon-btn" title="Close preview" aria-label="Close preview">✕</button>
+        </div>
+      </div>
+      <div id="uv-body" class="uv-body"></div>
+    </div>
+  </div>
+
+  <!-- Floating Agent Pill (visible when side panel is maximized) -->
+  <div id="floating-agent-pill" class="floating-pill hidden" role="region" aria-label="Floating agent status">
+    <span id="pill-status-dot" class="pill-dot"></span>
+    <span id="pill-status-text" class="pill-text truncate">Agent ready</span>
+    <button id="btn-pill-stop" type="button" class="btn btn-danger btn-xs hidden" title="Stop current turn">Stop</button>
+    <button id="btn-pill-return-chat" type="button" class="btn btn-primary btn-xs" title="Return to chat">Chat</button>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=44" defer></script>
+  <script src="/static/app.js?v=69" defer></script>
 </body>
 </html>

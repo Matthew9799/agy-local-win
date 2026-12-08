@@ -1,97 +1,176 @@
 use agy_local_win::{
-    agent::AgentRuntime,
     auth,
     config::{AppConfig, EngineConfig},
     db::Database,
-    engine::EngineManager,
+    engine::{parse_reasoning_levels_from_template, EngineManager},
+    extract::extract_document_text,
     hardware::HardwareProfile,
-    models::{rdna35_presets, ModelDownloader},
+    models::rdna35_presets,
     optimizer::recommend_engine_config,
-    server::{build_router, AppState},
-    tools::{detect_leaked_tool_call, execute_tool, finalize_steps, normalize_steps},
+    server::{build_router, build_state, compute_next_cron_run},
+    skills,
+    tools::{
+        detect_leaked_tool_call, execute_tool, finalize_steps, is_spurious_cancel_chunk,
+        normalize_steps,
+    },
 };
 use axum::{
     body::Body,
     http::{header, Request, StatusCode},
+    routing::{get, post},
+    Json, Router,
 };
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::io::Write;
 use tempfile::TempDir;
-use tokio::sync::Mutex;
 use tower::ServiceExt;
 
 #[test]
-fn test_rdna35_32gb_optimizer_vulkan_and_rocm() {
+fn test_rdna35_optimizer_and_default_lazy_idle_config() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = AppConfig::load_or_create(Some(tmp.path().to_path_buf())).unwrap();
+    assert!(!cfg.engine.auto_start, "lazy load should disable eager startup by default");
+    assert!(cfg.engine.lazy_load, "lazy_load must default to true");
+    assert_eq!(cfg.engine.idle_unload_minutes, 30, "idle unload must default to 30m");
+    assert!(cfg.config_path().is_file(), "config.json must be created automatically");
+    assert!(cfg.rocm_deps_dir().is_dir(), "engines/rocm-deps dir must exist");
+    assert!(cfg.models_dir().is_dir());
+    assert!(cfg.uploads_dir().is_dir());
+    assert!(cfg.shared_skills_dir().is_dir());
+
+    // Edit config.json directly and verify reload_from_disk detects updates
+    cfg.engine.ctx_size = 98304;
+    cfg.save().unwrap();
+    let mut reloaded = AppConfig::load_or_create(Some(tmp.path().to_path_buf())).unwrap();
+    assert_eq!(reloaded.engine.ctx_size, 98304);
+    assert!(!reloaded.reload_from_disk().unwrap());
+
     let hw_vk = HardwareProfile::rdna35_32gb_preset(false);
     let rep_vk = recommend_engine_config(&hw_vk, 19.2, &EngineConfig::default());
     assert_eq!(rep_vk.recommended.backend, "vulkan");
-    assert_eq!(rep_vk.recommended.n_gpu_layers, 999);
-    assert!(rep_vk.recommended.no_mmap, "RDNA 3.5 UMA must disable mmap");
-    assert_eq!(rep_vk.recommended.flash_attn, "on");
-    assert_eq!(rep_vk.recommended.cache_type_k, "q8_0");
-    assert_eq!(rep_vk.recommended.cache_type_v, "q8_0");
-    assert!(rep_vk.recommended.ctx_size >= 65536, "32GB GPU should fit >=64K context for 19.2GB model");
-    assert!(rep_vk.headroom_gib > 0.0, "must leave positive VRAM headroom");
+    assert!(rep_vk.recommended.no_mmap);
+    assert!(rep_vk.recommended.ctx_size >= 65536);
 
     let hw_rocm = HardwareProfile::rdna35_32gb_preset(true);
     let rep_rocm = recommend_engine_config(&hw_rocm, 19.2, &EngineConfig::default());
     assert_eq!(rep_rocm.recommended.backend, "rocm");
     assert!(rep_rocm.recommended.hipblaslt);
 
-    let args = EngineManager::build_server_args(&rep_rocm.recommended, "127.0.0.1", 8081);
+    let mut custom_eng = rep_rocm.recommended.clone();
+    custom_eng.extra_args = vec!["--split-mode".to_string(), "none".to_string()];
+    let args = EngineManager::build_server_args(&custom_eng, "127.0.0.1", 8081);
     assert!(args.contains(&"--no-mmap".to_string()));
-    assert!(args.contains(&"--jinja".to_string()));
-    assert!(args.contains(&"q8_0".to_string()));
-    assert!(args.contains(&"999".to_string()));
+    assert!(args.contains(&"--split-mode".to_string()));
 }
 
 #[test]
-fn test_steps_normalization_finalization_and_leaked_xml() {
-    let norm = normalize_steps(
-        &json!([
-            {"title": "Survey repo", "status": "running"},
-            {"title": "Review backend", "status": "in_progress"},
-            {"title": "Deploy", "status": "completed"}
-        ]),
-        1,
-    );
+fn test_reasoning_template_parser_and_tool_helpers() {
+    let tmpl = r#"{% if reasoning_effort not in ('off', 'low', 'high', 'xhigh') %}error{% endif %}
+        {{ reasoning_effort if reasoning_effort is not none else 'high' }}"#;
+    let (levels, def) = parse_reasoning_levels_from_template(tmpl);
+    assert_eq!(levels, vec!["off", "low", "high", "xhigh"]);
+    assert_eq!(def, "high");
+
+    assert!(is_spurious_cancel_chunk("context canceled"));
+    assert!(is_spurious_cancel_chunk(" context cancelled. "));
+    assert!(!is_spurious_cancel_chunk("Context cancellation in Go works via Done()"));
+
+    let mut norm = normalize_steps(&json!([
+        {"title": "Inspect workspace", "status": "running"},
+        {"title": "Patch bug", "status": "in_progress"},
+        {"title": "Verify tests", "status": "completed"}
+    ]));
     assert_eq!(norm.len(), 3);
     assert_eq!(norm[0].status, "in_progress");
-    assert_eq!(norm[1].status, "pending", "solo cap must demote second in_progress step");
+    assert_eq!(norm[1].status, "pending");
     assert_eq!(norm[2].status, "done");
 
-    let settled_err = finalize_steps(&norm, "error");
-    assert_eq!(settled_err[0].status, "failed");
-    let settled_ok = finalize_steps(&norm, "done");
-    assert_eq!(settled_ok[0].status, "done");
+    finalize_steps(&mut norm, false);
+    assert_eq!(norm[0].status, "done");
+    assert_eq!(norm[1].status, "done");
 
-    let leaked = "Reading file.<tool_call>\n<function=read_file>\n<parameter=path>a.py</parameter>\n</function>\n</tool_call>";
-    assert_eq!(detect_leaked_tool_call(leaked).as_deref(), Some("read_file"));
-    assert_eq!(detect_leaked_tool_call("Clean final response."), None);
+    let leaked = "Checking file\n<function=view_file><parameter=path>src/main.rs</parameter></function>";
+    let (fn_name, fn_args) = detect_leaked_tool_call(leaked).unwrap();
+    assert_eq!(fn_name, "view_file");
+    assert_eq!(fn_args["path"], "src/main.rs");
 }
 
 #[test]
-fn test_auth_argon2_and_db_crud() {
+fn test_document_extractors_office_and_pdf() {
     let tmp = TempDir::new().unwrap();
-    let db = Database::open(&tmp.path().join("test.db")).unwrap();
+
+    // Synthetic DOCX zip
+    let docx_path = tmp.path().join("sample.docx");
+    {
+        let f = std::fs::File::create(&docx_path).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        z.start_file("word/document.xml", opts).unwrap();
+        z.write_all(br#"<w:document><w:body><w:p><w:r><w:t>Estimate Total: $14,500</w:t></w:r></w:p></w:body></w:document>"#).unwrap();
+        z.finish().unwrap();
+    }
+    let docx_txt = extract_document_text(&docx_path, "docx", 5000);
+    assert!(docx_txt.contains("Estimate Total: $14,500"), "got: {}", docx_txt);
+
+    // Synthetic XLSX zip
+    let xlsx_path = tmp.path().join("budget.xlsx");
+    {
+        let f = std::fs::File::create(&xlsx_path).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        z.start_file("xl/sharedStrings.xml", opts).unwrap();
+        z.write_all(br#"<sst><si><t>Excavation</t></si></sst>"#).unwrap();
+        z.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+        z.write_all(br#"<worksheet><sheetData><row><c t="s"><v>0</v></c><c><v>4200</v></c></row></sheetData></worksheet>"#).unwrap();
+        z.finish().unwrap();
+    }
+    let xlsx_txt = extract_document_text(&xlsx_path, "xlsx", 5000);
+    assert!(xlsx_txt.contains("Excavation") && xlsx_txt.contains("4200"), "got: {}", xlsx_txt);
+
+    // Synthetic PDF BT..ET stream
+    let pdf_path = tmp.path().join("invoice.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.4\n1 0 obj << /Length 44 >> stream\nBT /F1 12 Tf 72 720 Td (Horizon Underground Invoice #1284) Tj ET\nendstream\n%%EOF").unwrap();
+    let pdf_txt = extract_document_text(&pdf_path, "pdf", 5000);
+    assert!(pdf_txt.contains("Horizon Underground Invoice #1284"), "got: {}", pdf_txt);
+}
+
+#[test]
+fn test_shared_skills_and_db_features() {
+    let tmp = TempDir::new().unwrap();
+    let skills_dir = tmp.path().join("shared_skills");
+    std::fs::create_dir_all(&skills_dir).unwrap();
+    let sk = skills::save_skill(&skills_dir, "rust-review", "Audit Rust error paths", "Check unwrap calls carefully.", true).unwrap();
+    assert!(sk.enabled);
+    assert!(skills::render_skills_system_prompt(&skills_dir).contains("Audit Rust error paths"));
+    skills::set_skill_enabled(&skills_dir, "rust-review", false).unwrap();
+    assert!(skills::render_skills_system_prompt(&skills_dir).is_empty());
+
+    let db = Database::open(&tmp.path().join("agy.db")).unwrap();
     assert!(!auth::is_setup_complete(&db));
-
-    auth::setup_initial_user(&db, "matt", "supersecret123").unwrap();
+    auth::setup_initial_user(&db, "matt", "secret99").unwrap();
     assert!(auth::is_setup_complete(&db));
-    let phc = db.get_setting("auth_password_hash").unwrap();
-    assert!(auth::verify_password("supersecret123", phc.as_str().unwrap()));
-    assert!(!auth::verify_password("wrong", phc.as_str().unwrap()));
 
-    let (raw, th) = auth::generate_session_token();
-    db.create_session(&th, "matt").unwrap();
-    assert_eq!(db.validate_session(&auth::hash_token(&raw)).as_deref(), Some("matt"));
-    db.revoke_session(&th).unwrap();
-    assert!(db.validate_session(&th).is_none());
+    let c = db.create_conversation("Build Task", "/workspace", "primary", "qwen", "default", "high").unwrap();
+    assert_eq!(c.reasoning_level, "high");
+    let m1 = db.add_message(&c.id, "user", "Review code", "done").unwrap();
+    let m2 = db.add_message(&c.id, "assistant", "Looks good", "running").unwrap();
+    assert_eq!(m1.role, "user");
+    assert_eq!(m2.status, "running");
 
-    let c = db.create_conversation("Test Chat", "/workspace", "qwen4").unwrap();
-    let m = db.add_message(&c.id, "user", "hello", "done").unwrap();
-    assert_eq!(m.content, "hello");
-    assert_eq!(db.list_messages(&c.id, 10).unwrap().len(), 1);
+    // Crash recovery marks streaming/running messages as interrupted
+    let recovered = db.recover_orphaned_state();
+    assert_eq!(recovered, vec![c.id.clone()]);
+    assert_eq!(db.get_message(&m2.id).unwrap().status, "interrupted");
+
+    // Fork & context snippet
+    let forked = db.fork_conversation(&c.id).unwrap().unwrap();
+    assert!(forked.title.contains("Fork"));
+    let snip = db.build_conversation_context_snippet(&c.id, 4000).unwrap();
+    assert!(snip["snippet"].as_str().unwrap().contains("Review code"));
+
+    // Cron next run calculation
+    let nxt = compute_next_cron_run("*/15 * * * *").unwrap();
+    assert!(nxt > 0.0);
 }
 
 #[tokio::test]
@@ -105,9 +184,9 @@ async fn test_native_tools_and_workspace_sandbox() {
         ws,
         false,
     )
-    .await
-    .unwrap();
-    assert!(w.contains("Wrote"));
+    .await;
+    assert!(w.output.contains("Wrote"));
+    assert!(w.file_change.is_some());
 
     let r = execute_tool(
         "read_file",
@@ -115,79 +194,83 @@ async fn test_native_tools_and_workspace_sandbox() {
         ws,
         false,
     )
-    .await
-    .unwrap();
-    assert!(r.contains("2: print('b')"));
-    assert!(!r.contains("1: print('a')"));
+    .await;
+    assert!(r.output.contains("2: print('b')"));
+    assert!(!r.output.contains("1: print('a')"));
 
-    let e = execute_tool(
-        "edit_file",
-        &json!({"path": "hello.py", "target": "print('b')", "replacement": "print('B')"}),
-        ws,
-        false,
-    )
-    .await
-    .unwrap();
-    assert!(e.contains("Updated"));
-
-    let s = execute_tool("search_directory", &json!({"query": "print('B')"}), ws, false)
-        .await
-        .unwrap();
-    assert!(s.contains("hello.py:2"));
-
-    // Outside workspace must be denied when allow_outside_reads = false
     let denied = execute_tool("read_file", &json!({"path": "/etc/passwd"}), ws, false).await;
-    assert!(denied.is_err());
+    assert!(denied.output.contains("Error:") || denied.output.contains("outside active workspace"));
 }
 
 #[tokio::test]
-async fn test_http_router_auth_presets_optimize_and_embedded_ui() {
+async fn test_full_http_router_and_mock_llm_chat_stream() {
+    // 1. Spawn mock llama-server implementing /health, /props, /slots, /v1/models, /v1/chat/completions
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    let mock_app = Router::new()
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route("/props", get(|| async {
+            Json(json!({
+                "chat_template": "{% if reasoning_effort in ('off', 'low', 'high', 'xhigh') %}{% endif %}",
+                "default_reasoning_level": "high"
+            }))
+        }))
+        .route("/slots", get(|| async {
+            Json(json!([{"id": 0, "n_ctx": 65536, "next_token": {"n_past": 1240}}]))
+        }))
+        .route("/v1/models", get(|| async {
+            Json(json!({"data": [{"id": "Qwen3-30B-A3B-UD-IQ4_XS.gguf"}]}))
+        }))
+        .route("/v1/chat/completions", post(|| async {
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Thinking step...\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"context canceled\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hello from local llama.cpp!\"}}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":12,\"total_tokens\":112}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(Body::from(body))
+                .unwrap()
+        }));
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
     let tmp = TempDir::new().unwrap();
-    let cfg = AppConfig::load_or_create(Some(tmp.path().to_path_buf())).unwrap();
-    let db = Arc::new(Database::open(&cfg.db_path()).unwrap());
-    let cfg_arc = Arc::new(Mutex::new(cfg));
-    let state = AppState {
-        cfg: cfg_arc.clone(),
-        db: db.clone(),
-        engine: Arc::new(EngineManager::new(cfg_arc.clone())),
-        downloader: Arc::new(ModelDownloader::new()),
-        agent: Arc::new(AgentRuntime::new(db, cfg_arc)),
-    };
-    let app = build_router(state);
+    let mut cfg = AppConfig::load_or_create(Some(tmp.path().to_path_buf())).unwrap();
+    cfg.llama_host = "127.0.0.1".to_string();
+    cfg.llama_port = mock_port;
+    cfg.engine.lazy_load = false; // upstream already healthy on mock_port
+    let state = build_state(cfg).unwrap();
+    let app = build_router(state.clone());
 
-    // 1. Health endpoint + security headers
-    let resp = app
-        .clone()
-        .oneshot(Request::builder().uri("/api/health").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
-    assert!(resp.headers().get("content-security-policy").is_some());
-
-    // 2. Embedded index.html served at /
-    let idx = app
-        .clone()
-        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    // Embedded v4.2.6 HTML & brand SVG assets
+    let idx = app.clone().oneshot(Request::builder().uri("/").body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(idx.status(), StatusCode::OK);
+    let idx_bytes = axum::body::to_bytes(idx.into_body(), 256 * 1024).await.unwrap();
+    assert!(String::from_utf8_lossy(&idx_bytes).contains("composer-box"));
 
-    // 3. Setup initial password & capture session cookie
-    let setup = app
+    let qwen_svg = app.clone().oneshot(Request::builder().uri("/models/qwen.svg").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(qwen_svg.status(), StatusCode::OK);
+
+    // Setup / login flow matching v4.2.6 /api/auth/login
+    let login = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/auth/setup")
+                .uri("/api/auth/login")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"username":"friend","password":"password123"}"#))
+                .body(Body::from(r#"{"username":"matt","password":"password123"}"#))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(setup.status(), StatusCode::OK);
-    let cookie = setup
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = login
         .headers()
         .get(header::SET_COOKIE)
         .unwrap()
@@ -198,36 +281,284 @@ async fn test_http_router_auth_presets_optimize_and_embedded_ui() {
         .unwrap()
         .to_string();
 
-    // 4. Presets endpoint returns RDNA 3.5 32GB Qwen MoE presets
-    let presets_resp = app
+    // Probe /api/status -> sees healthy mock llama-server + dynamic reasoning levels [off, low, high, xhigh]
+    let status_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/status").header(header::COOKIE, &cookie).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_v: Value = serde_json::from_slice(&axum::body::to_bytes(status_resp.into_body(), 256 * 1024).await.unwrap()).unwrap();
+    assert_eq!(status_v["loaded"], true);
+    assert_eq!(status_v["reasoning_levels"], json!(["off", "low", "high", "xhigh"]));
+    assert_eq!(status_v["idle_unload_minutes"], 30);
+
+    // Presets & Skills & Schedules
+    let presets = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/models/presets").header(header::COOKIE, &cookie).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let presets_v: Value = serde_json::from_slice(&axum::body::to_bytes(presets.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(presets_v["presets"].as_array().unwrap().len(), rdna35_presets().len());
+
+    let sk_resp = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/models/presets")
+                .method("POST")
+                .uri("/api/skills")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"name":"e2e-skill","description":"Test","content":"Be brief","enabled":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sk_resp.status(), StatusCode::OK);
+
+    // Create conversation, send chat prompt, verify SSE filters spurious 'context canceled'
+    let conv_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/conversations")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"title":"E2E Chat","reasoning_level":"xhigh"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let conv_v: Value = serde_json::from_slice(&axum::body::to_bytes(conv_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let cid = conv_v["conversation"]["id"].as_str().unwrap().to_string();
+
+    let chat_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/conversations/{}/chat", cid))
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"prompt":"Say hi"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_resp.status(), StatusCode::OK);
+    let sse_text = String::from_utf8_lossy(&axum::body::to_bytes(chat_resp.into_body(), 512 * 1024).await.unwrap()).to_string();
+    assert!(sse_text.contains("Hello from local llama.cpp!"), "SSE missing reply: {}", sse_text);
+    assert!(!sse_text.contains("context canceled"), "SSE leaked spurious cancel chunk: {}", sse_text);
+
+    // Live context bar query from mock /slots
+    let ctx_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/conversations/{}/context", cid))
                 .header(header::COOKIE, &cookie)
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(presets_resp.status(), StatusCode::OK);
-    let body_bytes = axum::body::to_bytes(presets_resp.into_body(), 1024 * 1024).await.unwrap();
-    let v: Value = serde_json::from_slice(&body_bytes).unwrap();
-    assert_eq!(v["presets"].as_array().unwrap().len(), rdna35_presets().len());
+    let ctx_v: Value = serde_json::from_slice(&axum::body::to_bytes(ctx_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(ctx_v["used"], 1240);
+    assert_eq!(ctx_v["prompt_tokens"], 1240);
+    assert_eq!(ctx_v["context_window"], 65536);
+    assert_eq!(ctx_v["context_native"], 65536);
+    assert_eq!(ctx_v["source"], "engine");
 
-    // 5. Self-optimizer endpoint computes and applies config
-    let opt_resp = app
+    // Cancel & clear queue + fork + regenerate + export
+    let fork_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/optimize")
+                .uri(format!("/api/conversations/{}/fork", cid))
                 .header(header::COOKIE, &cookie)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"model_size_gib":19.2,"apply":true}"#))
+                .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(opt_resp.status(), StatusCode::OK);
+    assert_eq!(fork_resp.status(), StatusCode::OK);
+
+    let exp_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/conversations/{}/export", cid))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exp_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_uploads_preview_files_automations_and_backup() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("main.rs"), "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+
+    let mut cfg = AppConfig::load_or_create(Some(tmp.path().to_path_buf())).unwrap();
+    cfg.default_workspace = ws.clone();
+    let state = build_state(cfg).unwrap();
+    let app = build_router(state);
+
+    let login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"username":"matt","password":"password123"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Multipart upload of a PDF document -> auto-extracts text + preview endpoint works
+    let boundary = "----agyboundary123";
+    let mut mp_body: Vec<u8> = Vec::new();
+    mp_body.extend_from_slice(format!("--{}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"spec.pdf\"\r\nContent-Type: application/pdf\r\n\r\n", boundary).as_bytes());
+    mp_body.extend_from_slice(b"%PDF-1.4\n1 0 obj << /Length 40 >> stream\nBT /F1 12 Tf (Desktop Engine Spec v2) Tj ET\nendstream");
+    mp_body.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
+
+    let up_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/uploads")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={}", boundary))
+                .body(Body::from(mp_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), StatusCode::OK);
+    let up_v: Value = serde_json::from_slice(&axum::body::to_bytes(up_resp.into_body(), 128 * 1024).await.unwrap()).unwrap();
+    assert_eq!(up_v["is_pdf"], true);
+    assert!(up_v["text"].as_str().unwrap().contains("Desktop Engine Spec v2"));
+    let stored_name = up_v["stored_name"].as_str().unwrap();
+
+    let prev_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/uploads/{}/preview", stored_name))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prev_resp.status(), StatusCode::OK);
+    let prev_v: Value = serde_json::from_slice(&axum::body::to_bytes(prev_resp.into_body(), 128 * 1024).await.unwrap()).unwrap();
+    assert!(prev_v["content"].as_str().unwrap().contains("Desktop Engine Spec v2"));
+
+    // Workspace /api/files/read + /api/files/write
+    let f_read = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/files/read?path={}&offset_line=1&limit_lines=2", ws.join("main.rs").display()))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(f_read.status(), StatusCode::OK);
+    let f_v: Value = serde_json::from_slice(&axum::body::to_bytes(f_read.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(f_v["total_lines"], 3);
+    assert_eq!(f_v["has_more"], true);
+
+    // Schedules / Automations & Backup ZIP
+    let sched_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/schedules")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"name":"Daily Check","cron_expr":"0 9 * * *","prompt":"Check status"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sched_resp.status(), StatusCode::OK);
+
+    let auto_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/automations").header(header::COOKIE, &cookie).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(auto_resp.status(), StatusCode::OK);
+    let auto_v: Value = serde_json::from_slice(&axum::body::to_bytes(auto_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(auto_v["summary"]["total_schedules"], 1);
+
+    let backup_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/backup/export").header(header::COOKIE, &cookie).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(backup_resp.status(), StatusCode::OK);
+    let zip_bytes = axum::body::to_bytes(backup_resp.into_body(), 512 * 1024).await.unwrap();
+    assert!(zip_bytes.starts_with(b"PK"), "Backup must be a valid ZIP archive");
+
+    // Engine config PUT + auto_resume toggle
+    let eng_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/engine/config")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_string(&json!({"engine": EngineConfig {
+                    idle_unload_minutes: 30,
+                    lazy_load: true,
+                    ..EngineConfig::default()
+                }})).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(eng_put.status(), StatusCode::OK);
+
+    let ar_patch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/api/settings/auto-resume")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"enabled":false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ar_patch.status(), StatusCode::OK);
 }

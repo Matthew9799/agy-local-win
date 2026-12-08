@@ -13,11 +13,15 @@ pub struct Conversation {
     pub proxy_mode: String,
     pub model: String,
     pub persona_id: String,
+    pub reasoning_level: String,
     pub lightweight: bool,
     pub allow_all_tools: bool,
     pub allow_outside_reads: bool,
     pub review_file_edits: bool,
     pub pinned: bool,
+    pub summary: String,
+    pub summary_updated_at: f64,
+    pub resume_note: String,
     pub created_at: f64,
     pub updated_at: f64,
 }
@@ -32,12 +36,35 @@ pub struct Message {
     pub tools: serde_json::Value,
     pub segments: serde_json::Value,
     pub usage: serde_json::Value,
+    pub file_changes: serde_json::Value,
     pub status: String,
     pub created_at: f64,
 }
 
 pub struct Database {
     conn: Mutex<Connection>,
+}
+
+fn now_ts() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) {
+    let mut stmt = match conn.prepare(&format!("PRAGMA table_info({})", table)) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .ok()
+        .map(|rows| rows.flatten().any(|name| name == column))
+        .unwrap_or(false);
+    if !exists {
+        let _ = conn.execute(&format!("ALTER TABLE {} ADD COLUMN {} {}", table, column, ddl), []);
+    }
 }
 
 impl Database {
@@ -70,11 +97,15 @@ impl Database {
                 proxy_mode TEXT NOT NULL DEFAULT 'direct',
                 model TEXT NOT NULL DEFAULT 'auto',
                 persona_id TEXT NOT NULL DEFAULT 'default',
+                reasoning_level TEXT NOT NULL DEFAULT '',
                 lightweight INTEGER NOT NULL DEFAULT 1,
                 allow_all_tools INTEGER NOT NULL DEFAULT 1,
                 allow_outside_reads INTEGER NOT NULL DEFAULT 1,
                 review_file_edits INTEGER NOT NULL DEFAULT 0,
                 pinned INTEGER NOT NULL DEFAULT 0,
+                summary TEXT NOT NULL DEFAULT '',
+                summary_updated_at REAL NOT NULL DEFAULT 0,
+                resume_note TEXT NOT NULL DEFAULT '',
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             );
@@ -88,6 +119,7 @@ impl Database {
                 tools_json TEXT NOT NULL DEFAULT '[]',
                 segments_json TEXT NOT NULL DEFAULT '[]',
                 usage_json TEXT NOT NULL DEFAULT '{}',
+                file_changes_json TEXT NOT NULL DEFAULT '[]',
                 status TEXT NOT NULL DEFAULT 'done',
                 created_at REAL NOT NULL,
                 FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
@@ -98,66 +130,221 @@ impl Database {
             CREATE TABLE IF NOT EXISTS templates (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
                 prompt TEXT NOT NULL,
+                created_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS personas (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                system_prompt TEXT NOT NULL DEFAULT '',
+                is_default INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS artifacts (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'markdown',
+                content TEXT NOT NULL DEFAULT '',
+                language TEXT NOT NULL DEFAULT '',
+                file_path TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS schedules (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                cron_expr TEXT NOT NULL,
+                prompt TEXT NOT NULL DEFAULT '',
+                workspace TEXT NOT NULL DEFAULT '',
+                backend TEXT NOT NULL DEFAULT 'primary',
+                persona_id TEXT NOT NULL DEFAULT 'default',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                next_run_at REAL NOT NULL DEFAULT 0,
+                last_run_at REAL NOT NULL DEFAULT 0,
+                steps_json TEXT NOT NULL DEFAULT '[]',
+                created_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS schedule_runs (
+                id TEXT PRIMARY KEY,
+                schedule_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'running',
+                started_at REAL NOT NULL,
+                finished_at REAL NOT NULL DEFAULT 0,
+                summary TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                FOREIGN KEY (schedule_id) REFERENCES schedules(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS subagent_runs (
+                id TEXT PRIMARY KEY,
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                child_conversation_id TEXT NOT NULL DEFAULT '',
+                batch_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'researcher',
+                prompt TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'running',
+                result TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS workflows (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'running',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS workflow_steps (
+                id TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                step_no INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                prompt TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT 'researcher',
+                status TEXT NOT NULL DEFAULT 'pending',
+                subagent_run_id TEXT NOT NULL DEFAULT '',
+                result TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS workflow_templates (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                steps_json TEXT NOT NULL DEFAULT '[]',
+                created_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS mcp_servers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                transport TEXT NOT NULL DEFAULT 'stdio',
+                command TEXT NOT NULL DEFAULT '',
+                args_json TEXT NOT NULL DEFAULT '[]',
+                url TEXT NOT NULL DEFAULT '',
+                env_json TEXT NOT NULL DEFAULT '{}',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                source TEXT NOT NULL DEFAULT 'manual',
                 created_at REAL NOT NULL
             );
             ",
         )?;
-        Ok(Self {
+
+        // Idempotent column migrations for pre-v2 databases
+        ensure_column(&conn, "conversations", "reasoning_level", "TEXT NOT NULL DEFAULT ''");
+        ensure_column(&conn, "conversations", "summary", "TEXT NOT NULL DEFAULT ''");
+        ensure_column(&conn, "conversations", "summary_updated_at", "REAL NOT NULL DEFAULT 0");
+        ensure_column(&conn, "conversations", "resume_note", "TEXT NOT NULL DEFAULT ''");
+        ensure_column(&conn, "messages", "file_changes_json", "TEXT NOT NULL DEFAULT '[]'");
+
+        let db = Self {
             conn: Mutex::new(conn),
-        })
+        };
+        db.seed_defaults()?;
+        Ok(db)
     }
 
-    fn now_ts() -> f64 {
-        chrono::Utc::now().timestamp_millis() as f64 / 1000.0
+    fn seed_defaults(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let p_count: i64 = conn.query_row("SELECT COUNT(*) FROM personas", [], |r| r.get(0))?;
+        if p_count == 0 {
+            let ts = now_ts();
+            conn.execute(
+                "INSERT INTO personas (id, name, description, system_prompt, is_default, created_at) VALUES (?1,?2,?3,?4,1,?5)",
+                params![
+                    "default",
+                    "Antigravity Engineer",
+                    "Balanced local coding, debugging, and desktop assistant.",
+                    "You are Antigravity Local, a sharp pragmatic software engineer and local AI assistant running privately on the user's machine. Use tools carefully when reading or editing workspace files, verify results cleanly, and be concise.",
+                    ts
+                ],
+            )?;
+        }
+        let t_count: i64 = conn.query_row("SELECT COUNT(*) FROM templates", [], |r| r.get(0))?;
+        if t_count == 0 {
+            let ts = now_ts();
+            for (id, name, desc, prompt) in [
+                ("code-review", "Code Review", "Inspect recent git changes & flag risks", "Inspect the workspace git diff and review changed files for bugs, edge cases, and regressions."),
+                ("explain-repo", "Architecture Tour", "Summarize folder structure & entrypoints", "Inspect the active workspace files and explain the architecture, build system, and main entrypoints."),
+                ("write-tests", "Add Tests", "Generate unit/integration tests for recent work", "Inspect the recent code changes and add comprehensive tests verifying normal cases and edge cases."),
+            ] {
+                conn.execute(
+                    "INSERT INTO templates (id, name, description, prompt, created_at) VALUES (?1,?2,?3,?4,?5)",
+                    params![id, name, desc, prompt, ts],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub fn get_setting(&self, key: &str) -> Option<serde_json::Value> {
         let conn = self.conn.lock().unwrap();
-        let raw: Option<String> = conn
-            .query_row("SELECT value_json FROM settings WHERE key = ?1", params![key], |r| r.get(0))
-            .ok();
-        raw.and_then(|s| serde_json::from_str(&s).ok())
+        conn.query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            params![key],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
     }
 
-    pub fn set_setting(&self, key: &str, val: &serde_json::Value) -> Result<()> {
+    pub fn set_setting(&self, key: &str, value: &serde_json::Value) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        let raw = serde_json::to_string(val)?;
+        let json = serde_json::to_string(value)?;
         conn.execute(
             "INSERT INTO settings (key, value_json) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
-            params![key, raw],
+            params![key, json],
         )?;
+        Ok(())
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
         Ok(())
     }
 
     pub fn create_session(&self, token_hash: &str, username: &str) -> Result<()> {
-        let now = Self::now_ts();
         let conn = self.conn.lock().unwrap();
+        let ts = now_ts();
         conn.execute(
             "INSERT INTO sessions (token_hash, username, created_at, last_seen, revoked)
              VALUES (?1, ?2, ?3, ?3, 0)",
-            params![token_hash, username, now],
+            params![token_hash, username, ts],
         )?;
         Ok(())
     }
 
-    pub fn validate_session(&self, token_hash: &str) -> Option<String> {
+    pub fn verify_session(&self, token_hash: &str) -> Option<String> {
         let conn = self.conn.lock().unwrap();
-        let user: Option<String> = conn
+        let username: Option<String> = conn
             .query_row(
                 "SELECT username FROM sessions WHERE token_hash = ?1 AND revoked = 0",
                 params![token_hash],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .ok();
-        if user.is_some() {
+        if username.is_some() {
             let _ = conn.execute(
                 "UPDATE sessions SET last_seen = ?1 WHERE token_hash = ?2",
-                params![Self::now_ts(), token_hash],
+                params![now_ts(), token_hash],
             );
         }
-        user
+        username
     }
 
     pub fn revoke_session(&self, token_hash: &str) -> Result<()> {
@@ -166,144 +353,205 @@ impl Database {
         Ok(())
     }
 
-    pub fn create_conversation(&self, title: &str, workspace: &str, model: &str) -> Result<Conversation> {
-        let now = Self::now_ts();
-        let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
-        let conv = Conversation {
-            id: id.clone(),
-            title: if title.trim().is_empty() {
-                "New conversation".to_string()
-            } else {
-                title.trim().to_string()
-            },
+    pub fn revoke_session_prefix(&self, prefix_or_hash: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions SET revoked = 1 WHERE token_hash = ?1 OR substr(token_hash, 1, 12) = ?1",
+            params![prefix_or_hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn revoke_other_sessions(&self, keep_hash: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions SET revoked = 1 WHERE token_hash != ?1",
+            params![keep_hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_sessions(&self, current_hash: Option<&str>) -> Vec<serde_json::Value> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT token_hash, username, created_at, last_seen FROM sessions WHERE revoked = 0 ORDER BY last_seen DESC LIMIT 50")
+            .unwrap();
+        stmt.query_map([], |r| {
+            let th: String = r.get(0)?;
+            let short = th.chars().take(12).collect::<String>();
+            Ok(serde_json::json!({
+                "id": short,
+                "username": r.get::<_, String>(1)?,
+                "created_at": r.get::<_, f64>(2)?,
+                "last_seen": r.get::<_, f64>(3)?,
+                "current": current_hash.map(|c| c == th).unwrap_or(false),
+            }))
+        })
+        .unwrap()
+        .flatten()
+        .collect()
+    }
+
+    pub fn create_conversation(
+        &self,
+        title: &str,
+        workspace: &str,
+        backend: &str,
+        model: &str,
+        persona_id: &str,
+        reasoning_level: &str,
+    ) -> Result<Conversation> {
+        let id = uuid::Uuid::new_v4().to_string()[..12].to_string();
+        let ts = now_ts();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO conversations
+             (id, title, workspace, backend, proxy_mode, model, persona_id, reasoning_level, lightweight, allow_all_tools, allow_outside_reads, review_file_edits, pinned, summary, summary_updated_at, resume_note, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,'direct',?5,?6,?7,1,1,1,0,0,'',0,'',?8,?8)",
+            params![id, title, workspace, backend, model, persona_id, reasoning_level, ts],
+        )?;
+        Ok(Conversation {
+            id,
+            title: title.to_string(),
             workspace: workspace.to_string(),
-            backend: "primary".to_string(),
+            backend: backend.to_string(),
             proxy_mode: "direct".to_string(),
-            model: if model.trim().is_empty() { "auto".to_string() } else { model.to_string() },
-            persona_id: "default".to_string(),
+            model: model.to_string(),
+            persona_id: persona_id.to_string(),
+            reasoning_level: reasoning_level.to_string(),
             lightweight: true,
             allow_all_tools: true,
             allow_outside_reads: true,
             review_file_edits: false,
             pinned: false,
-            created_at: now,
-            updated_at: now,
-        };
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO conversations (id, title, workspace, backend, proxy_mode, model, persona_id,
-              lightweight, allow_all_tools, allow_outside_reads, review_file_edits, pinned, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![
-                conv.id, conv.title, conv.workspace, conv.backend, conv.proxy_mode, conv.model,
-                conv.persona_id, conv.lightweight as i32, conv.allow_all_tools as i32,
-                conv.allow_outside_reads as i32, conv.review_file_edits as i32,
-                conv.pinned as i32, conv.created_at, conv.updated_at
-            ],
-        )?;
-        Ok(conv)
+            summary: String::new(),
+            summary_updated_at: 0.0,
+            resume_note: String::new(),
+            created_at: ts,
+            updated_at: ts,
+        })
     }
 
-    pub fn list_conversations(&self, query: Option<&str>) -> Result<Vec<Conversation>> {
+    fn row_to_conv(row: &rusqlite::Row) -> rusqlite::Result<Conversation> {
+        Ok(Conversation {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            workspace: row.get(2)?,
+            backend: row.get(3)?,
+            proxy_mode: row.get(4)?,
+            model: row.get(5)?,
+            persona_id: row.get(6)?,
+            reasoning_level: row.get(7)?,
+            lightweight: row.get::<_, i64>(8)? != 0,
+            allow_all_tools: row.get::<_, i64>(9)? != 0,
+            allow_outside_reads: row.get::<_, i64>(10)? != 0,
+            review_file_edits: row.get::<_, i64>(11)? != 0,
+            pinned: row.get::<_, i64>(12)? != 0,
+            summary: row.get(13)?,
+            summary_updated_at: row.get(14)?,
+            resume_note: row.get(15)?,
+            created_at: row.get(16)?,
+            updated_at: row.get(17)?,
+        })
+    }
+
+    pub fn list_conversations(&self, query: Option<&str>) -> Vec<Conversation> {
         let conn = self.conn.lock().unwrap();
-        let mut out = Vec::new();
-        let (sql, q_param) = if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
-            (
-                "SELECT id, title, workspace, backend, proxy_mode, model, persona_id,
-                        lightweight, allow_all_tools, allow_outside_reads, review_file_edits,
-                        pinned, created_at, updated_at
-                 FROM conversations WHERE title LIKE ?1
-                 ORDER BY pinned DESC, updated_at DESC LIMIT 200",
-                Some(format!("%{}%", q.trim())),
-            )
+        let sql = "SELECT id, title, workspace, backend, proxy_mode, model, persona_id, reasoning_level,
+                          lightweight, allow_all_tools, allow_outside_reads, review_file_edits, pinned,
+                          summary, summary_updated_at, resume_note, created_at, updated_at
+                   FROM conversations ORDER BY pinned DESC, updated_at DESC LIMIT 250";
+        let mut stmt = conn.prepare(sql).unwrap();
+        let all: Vec<Conversation> = stmt
+            .query_map([], Self::row_to_conv)
+            .unwrap()
+            .flatten()
+            .collect();
+        if let Some(q) = query.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
+            all.into_iter()
+                .filter(|c| c.title.to_lowercase().contains(&q) || c.summary.to_lowercase().contains(&q) || c.workspace.to_lowercase().contains(&q))
+                .collect()
         } else {
-            (
-                "SELECT id, title, workspace, backend, proxy_mode, model, persona_id,
-                        lightweight, allow_all_tools, allow_outside_reads, review_file_edits,
-                        pinned, created_at, updated_at
-                 FROM conversations
-                 ORDER BY pinned DESC, updated_at DESC LIMIT 200",
-                None,
-            )
-        };
-        let mut stmt = conn.prepare(sql)?;
-        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Conversation> {
-            Ok(Conversation {
-                id: r.get(0)?,
-                title: r.get(1)?,
-                workspace: r.get(2)?,
-                backend: r.get(3)?,
-                proxy_mode: r.get(4)?,
-                model: r.get(5)?,
-                persona_id: r.get(6)?,
-                lightweight: r.get::<_, i32>(7)? != 0,
-                allow_all_tools: r.get::<_, i32>(8)? != 0,
-                allow_outside_reads: r.get::<_, i32>(9)? != 0,
-                review_file_edits: r.get::<_, i32>(10)? != 0,
-                pinned: r.get::<_, i32>(11)? != 0,
-                created_at: r.get(12)?,
-                updated_at: r.get(13)?,
-            })
-        };
-        if let Some(qp) = q_param {
-            let rows = stmt.query_map(params![qp], map_row)?;
-            for c in rows.flatten() {
-                out.push(c);
-            }
-        } else {
-            let rows = stmt.query_map([], map_row)?;
-            for c in rows.flatten() {
-                out.push(c);
-            }
+            all
         }
-        Ok(out)
     }
 
     pub fn get_conversation(&self, id: &str) -> Option<Conversation> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, title, workspace, backend, proxy_mode, model, persona_id,
-                    lightweight, allow_all_tools, allow_outside_reads, review_file_edits,
-                    pinned, created_at, updated_at
+            "SELECT id, title, workspace, backend, proxy_mode, model, persona_id, reasoning_level,
+                    lightweight, allow_all_tools, allow_outside_reads, review_file_edits, pinned,
+                    summary, summary_updated_at, resume_note, created_at, updated_at
              FROM conversations WHERE id = ?1",
             params![id],
-            |r| {
-                Ok(Conversation {
-                    id: r.get(0)?,
-                    title: r.get(1)?,
-                    workspace: r.get(2)?,
-                    backend: r.get(3)?,
-                    proxy_mode: r.get(4)?,
-                    model: r.get(5)?,
-                    persona_id: r.get(6)?,
-                    lightweight: r.get::<_, i32>(7)? != 0,
-                    allow_all_tools: r.get::<_, i32>(8)? != 0,
-                    allow_outside_reads: r.get::<_, i32>(9)? != 0,
-                    review_file_edits: r.get::<_, i32>(10)? != 0,
-                    pinned: r.get::<_, i32>(11)? != 0,
-                    created_at: r.get(12)?,
-                    updated_at: r.get(13)?,
-                })
-            },
+            Self::row_to_conv,
         )
         .ok()
     }
 
-    pub fn update_conversation_title(&self, id: &str, title: &str) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_conversation(
+        &self,
+        id: &str,
+        title: Option<&str>,
+        pinned: Option<bool>,
+        workspace: Option<&str>,
+        model: Option<&str>,
+        backend: Option<&str>,
+        persona_id: Option<&str>,
+        reasoning_level: Option<&str>,
+        allow_all_tools: Option<bool>,
+        allow_outside_reads: Option<bool>,
+        review_file_edits: Option<bool>,
+    ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
+        let ts = now_ts();
+        if let Some(t) = title {
+            conn.execute("UPDATE conversations SET title = ?1, updated_at = ?2 WHERE id = ?3", params![t, ts, id])?;
+        }
+        if let Some(p) = pinned {
+            conn.execute("UPDATE conversations SET pinned = ?1, updated_at = ?2 WHERE id = ?3", params![p as i64, ts, id])?;
+        }
+        if let Some(w) = workspace {
+            conn.execute("UPDATE conversations SET workspace = ?1, updated_at = ?2 WHERE id = ?3", params![w, ts, id])?;
+        }
+        if let Some(m) = model {
+            conn.execute("UPDATE conversations SET model = ?1, updated_at = ?2 WHERE id = ?3", params![m, ts, id])?;
+        }
+        if let Some(b) = backend {
+            conn.execute("UPDATE conversations SET backend = ?1, updated_at = ?2 WHERE id = ?3", params![b, ts, id])?;
+        }
+        if let Some(pid) = persona_id {
+            conn.execute("UPDATE conversations SET persona_id = ?1, updated_at = ?2 WHERE id = ?3", params![pid, ts, id])?;
+        }
+        if let Some(rl) = reasoning_level {
+            conn.execute("UPDATE conversations SET reasoning_level = ?1, updated_at = ?2 WHERE id = ?3", params![rl, ts, id])?;
+        }
+        if let Some(v) = allow_all_tools {
+            conn.execute("UPDATE conversations SET allow_all_tools = ?1, updated_at = ?2 WHERE id = ?3", params![v as i64, ts, id])?;
+        }
+        if let Some(v) = allow_outside_reads {
+            conn.execute("UPDATE conversations SET allow_outside_reads = ?1, updated_at = ?2 WHERE id = ?3", params![v as i64, ts, id])?;
+        }
+        if let Some(v) = review_file_edits {
+            conn.execute("UPDATE conversations SET review_file_edits = ?1, updated_at = ?2 WHERE id = ?3", params![v as i64, ts, id])?;
+        }
+        Ok(())
+    }
+
+    pub fn set_conversation_summary(&self, id: &str, summary: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let ts = now_ts();
         conn.execute(
-            "UPDATE conversations SET title = ?1, updated_at = ?2 WHERE id = ?3",
-            params![title, Self::now_ts(), id],
+            "UPDATE conversations SET summary = ?1, summary_updated_at = ?2 WHERE id = ?3",
+            params![summary, ts, id],
         )?;
         Ok(())
     }
 
-    pub fn update_conversation_pinned(&self, id: &str, pinned: bool) -> Result<()> {
+    pub fn set_resume_note(&self, id: &str, note: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE conversations SET pinned = ?1, updated_at = ?2 WHERE id = ?3",
-            params![pinned as i32, Self::now_ts(), id],
-        )?;
+        conn.execute("UPDATE conversations SET resume_note = ?1 WHERE id = ?2", params![note, id])?;
         Ok(())
     }
 
@@ -314,10 +562,17 @@ impl Database {
     }
 
     pub fn add_message(&self, conversation_id: &str, role: &str, content: &str, status: &str) -> Result<Message> {
-        let now = Self::now_ts();
-        let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
-        let msg = Message {
-            id: id.clone(),
+        let id = uuid::Uuid::new_v4().to_string()[..12].to_string();
+        let ts = now_ts();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, role, content, thoughts, tools_json, segments_json, usage_json, file_changes_json, status, created_at)
+             VALUES (?1,?2,?3,?4,'','[]','[]','{}','[]',?5,?6)",
+            params![id, conversation_id, role, content, status, ts],
+        )?;
+        conn.execute("UPDATE conversations SET updated_at = ?1 WHERE id = ?2", params![ts, conversation_id])?;
+        Ok(Message {
+            id,
             conversation_id: conversation_id.to_string(),
             role: role.to_string(),
             content: content.to_string(),
@@ -325,20 +580,10 @@ impl Database {
             tools: serde_json::json!([]),
             segments: serde_json::json!([]),
             usage: serde_json::json!({}),
+            file_changes: serde_json::json!([]),
             status: status.to_string(),
-            created_at: now,
-        };
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO messages (id, conversation_id, role, content, thoughts, tools_json, segments_json, usage_json, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, '', '[]', '[]', '{}', ?5, ?6)",
-            params![msg.id, msg.conversation_id, msg.role, msg.content, msg.status, msg.created_at],
-        )?;
-        let _ = conn.execute(
-            "UPDATE conversations SET updated_at = ?1 WHERE id = ?2",
-            params![now, conversation_id],
-        );
-        Ok(msg)
+            created_at: ts,
+        })
     }
 
     pub fn update_message(
@@ -349,17 +594,19 @@ impl Database {
         tools: &serde_json::Value,
         segments: &serde_json::Value,
         usage: &serde_json::Value,
+        file_changes: &serde_json::Value,
         status: &str,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "UPDATE messages SET content = ?1, thoughts = ?2, tools_json = ?3, segments_json = ?4, usage_json = ?5, status = ?6 WHERE id = ?7",
+            "UPDATE messages SET content=?1, thoughts=?2, tools_json=?3, segments_json=?4, usage_json=?5, file_changes_json=?6, status=?7 WHERE id=?8",
             params![
                 content,
                 thoughts,
                 serde_json::to_string(tools)?,
                 serde_json::to_string(segments)?,
                 serde_json::to_string(usage)?,
+                serde_json::to_string(file_changes)?,
                 status,
                 id
             ],
@@ -367,30 +614,723 @@ impl Database {
         Ok(())
     }
 
-    pub fn list_messages(&self, conversation_id: &str, limit: usize) -> Result<Vec<Message>> {
+    fn row_to_msg(row: &rusqlite::Row) -> rusqlite::Result<Message> {
+        let tools_s: String = row.get(5)?;
+        let seg_s: String = row.get(6)?;
+        let usage_s: String = row.get(7)?;
+        let fc_s: String = row.get(8)?;
+        Ok(Message {
+            id: row.get(0)?,
+            conversation_id: row.get(1)?,
+            role: row.get(2)?,
+            content: row.get(3)?,
+            thoughts: row.get(4)?,
+            tools: serde_json::from_str(&tools_s).unwrap_or_else(|_| serde_json::json!([])),
+            segments: serde_json::from_str(&seg_s).unwrap_or_else(|_| serde_json::json!([])),
+            usage: serde_json::from_str(&usage_s).unwrap_or_else(|_| serde_json::json!({})),
+            file_changes: serde_json::from_str(&fc_s).unwrap_or_else(|_| serde_json::json!([])),
+            status: row.get(9)?,
+            created_at: row.get(10)?,
+        })
+    }
+
+    pub fn get_messages(&self, conversation_id: &str) -> Vec<Message> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, conversation_id, role, content, thoughts, tools_json, segments_json, usage_json, status, created_at
-             FROM messages WHERE conversation_id = ?1
-             ORDER BY created_at ASC, rowid ASC LIMIT ?2",
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, conversation_id, role, content, thoughts, tools_json, segments_json, usage_json, file_changes_json, status, created_at
+                 FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC",
+            )
+            .unwrap();
+        stmt.query_map(params![conversation_id], Self::row_to_msg)
+            .unwrap()
+            .flatten()
+            .collect()
+    }
+
+    pub fn get_message(&self, message_id: &str) -> Option<Message> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, conversation_id, role, content, thoughts, tools_json, segments_json, usage_json, file_changes_json, status, created_at
+             FROM messages WHERE id = ?1",
+            params![message_id],
+            Self::row_to_msg,
+        )
+        .ok()
+    }
+
+    pub fn fork_conversation(&self, cid: &str) -> Result<Option<Conversation>> {
+        let Some(orig) = self.get_conversation(cid) else {
+            return Ok(None);
+        };
+        let msgs = self.get_messages(cid);
+        let new_conv = self.create_conversation(
+            &format!("{} (Fork)", orig.title),
+            &orig.workspace,
+            &orig.backend,
+            &orig.model,
+            &orig.persona_id,
+            &orig.reasoning_level,
         )?;
-        let rows = stmt.query_map(params![conversation_id, limit as i64], |r| {
-            let tools_s: String = r.get(5)?;
-            let segs_s: String = r.get(6)?;
-            let usage_s: String = r.get(7)?;
-            Ok(Message {
-                id: r.get(0)?,
-                conversation_id: r.get(1)?,
-                role: r.get(2)?,
-                content: r.get(3)?,
-                thoughts: r.get(4)?,
-                tools: serde_json::from_str(&tools_s).unwrap_or_else(|_| serde_json::json!([])),
-                segments: serde_json::from_str(&segs_s).unwrap_or_else(|_| serde_json::json!([])),
-                usage: serde_json::from_str(&usage_s).unwrap_or_else(|_| serde_json::json!({})),
-                status: r.get(8)?,
-                created_at: r.get(9)?,
+        let conn = self.conn.lock().unwrap();
+        for m in msgs {
+            let mid = uuid::Uuid::new_v4().to_string()[..12].to_string();
+            conn.execute(
+                "INSERT INTO messages (id, conversation_id, role, content, thoughts, tools_json, segments_json, usage_json, file_changes_json, status, created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    mid,
+                    new_conv.id,
+                    m.role,
+                    m.content,
+                    m.thoughts,
+                    serde_json::to_string(&m.tools)?,
+                    serde_json::to_string(&m.segments)?,
+                    serde_json::to_string(&m.usage)?,
+                    serde_json::to_string(&m.file_changes)?,
+                    "done",
+                    m.created_at
+                ],
+            )?;
+        }
+        Ok(Some(new_conv))
+    }
+
+    pub fn regenerate_prepare(&self, cid: &str) -> Result<Option<String>> {
+        let msgs = self.get_messages(cid);
+        let Some(last_user) = msgs.iter().rev().find(|m| m.role == "user") else {
+            return Ok(None);
+        };
+        let prompt = last_user.content.clone();
+        let cutoff = last_user.created_at;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM messages WHERE conversation_id = ?1 AND created_at >= ?2",
+            params![cid, cutoff],
+        )?;
+        Ok(Some(prompt))
+    }
+
+    pub fn build_conversation_context_snippet(&self, cid: &str, max_chars: usize) -> Option<serde_json::Value> {
+        let conv = self.get_conversation(cid)?;
+        let msgs = self.get_messages(cid);
+        let mut lines = Vec::new();
+        if !conv.summary.trim().is_empty() {
+            lines.push(format!("Summary: {}", conv.summary.trim()));
+        }
+        for m in msgs.iter().rev().take(12).collect::<Vec<_>>().into_iter().rev() {
+            let tag = if m.role == "user" { "User" } else { "Assistant" };
+            let txt: String = m.content.chars().take(1200).collect();
+            if !txt.trim().is_empty() {
+                lines.push(format!("{}: {}", tag, txt));
+            }
+        }
+        let mut joined = lines.join("\n\n");
+        if joined.chars().count() > max_chars {
+            joined = joined.chars().rev().take(max_chars).collect::<Vec<_>>().into_iter().rev().collect();
+        }
+        Some(serde_json::json!({
+            "id": conv.id,
+            "title": conv.title,
+            "workspace": conv.workspace,
+            "message_count": msgs.len(),
+            "snippet": joined,
+        }))
+    }
+
+    /// Recover any in-flight messages / subagents / workflows orphaned by crash/reboot.
+    pub fn recover_orphaned_state(&self) -> Vec<String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT conversation_id FROM messages WHERE status IN ('running', 'streaming')")
+            .unwrap();
+        let cids: Vec<String> = stmt.query_map([], |r| r.get(0)).unwrap().flatten().collect();
+        let _ = conn.execute(
+            "UPDATE messages SET status = 'interrupted' WHERE status IN ('running', 'streaming')",
+            [],
+        );
+        let _ = conn.execute(
+            "UPDATE subagent_runs SET status = 'error', error = 'Process restarted' WHERE status = 'running'",
+            [],
+        );
+        let _ = conn.execute(
+            "UPDATE workflows SET status = 'failed' WHERE status = 'running'",
+            [],
+        );
+        cids
+    }
+
+    // ---- Templates ----
+    pub fn list_templates(&self) -> Vec<serde_json::Value> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, name, description, prompt FROM templates ORDER BY created_at DESC").unwrap();
+        stmt.query_map([], |r| {
+            Ok(serde_json::json!({
+                "id": r.get::<_, String>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "description": r.get::<_, String>(2)?,
+                "prompt": r.get::<_, String>(3)?,
+            }))
+        })
+        .unwrap()
+        .flatten()
+        .collect()
+    }
+
+    pub fn create_template(&self, name: &str, description: &str, prompt: &str) -> Result<serde_json::Value> {
+        let id = uuid::Uuid::new_v4().to_string()[..10].to_string();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO templates (id, name, description, prompt, created_at) VALUES (?1,?2,?3,?4,?5)",
+            params![id, name, description, prompt, now_ts()],
+        )?;
+        Ok(serde_json::json!({"id": id, "name": name, "description": description, "prompt": prompt}))
+    }
+
+    pub fn delete_template(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM templates WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    // ---- Personas ----
+    pub fn list_personas(&self) -> Vec<serde_json::Value> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, name, description, system_prompt, is_default FROM personas ORDER BY is_default DESC, created_at ASC").unwrap();
+        stmt.query_map([], |r| {
+            Ok(serde_json::json!({
+                "id": r.get::<_, String>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "description": r.get::<_, String>(2)?,
+                "system_prompt": r.get::<_, String>(3)?,
+                "is_default": r.get::<_, i64>(4)? != 0,
+            }))
+        })
+        .unwrap()
+        .flatten()
+        .collect()
+    }
+
+    pub fn get_persona(&self, id: &str) -> Option<serde_json::Value> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, name, description, system_prompt, is_default FROM personas WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, String>(0)?,
+                    "name": r.get::<_, String>(1)?,
+                    "description": r.get::<_, String>(2)?,
+                    "system_prompt": r.get::<_, String>(3)?,
+                    "is_default": r.get::<_, i64>(4)? != 0,
+                }))
+            },
+        )
+        .ok()
+    }
+
+    pub fn create_persona(&self, name: &str, description: &str, system_prompt: &str) -> Result<serde_json::Value> {
+        let id = uuid::Uuid::new_v4().to_string()[..10].to_string();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO personas (id, name, description, system_prompt, is_default, created_at) VALUES (?1,?2,?3,?4,0,?5)",
+            params![id, name, description, system_prompt, now_ts()],
+        )?;
+        Ok(serde_json::json!({"id": id, "name": name, "description": description, "system_prompt": system_prompt, "is_default": false}))
+    }
+
+    pub fn delete_persona(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM personas WHERE id = ?1 AND is_default = 0", params![id])?;
+        Ok(n > 0)
+    }
+
+    // ---- Artifacts ----
+    pub fn list_artifacts(&self, conversation_id: Option<&str>) -> Vec<serde_json::Value> {
+        let conn = self.conn.lock().unwrap();
+        if let Some(cid) = conversation_id.filter(|s| !s.is_empty()) {
+            let mut stmt = conn
+                .prepare("SELECT id, conversation_id, title, kind, content, language, file_path, created_at FROM artifacts WHERE conversation_id = ?1 ORDER BY created_at DESC LIMIT 100")
+                .unwrap();
+            stmt.query_map(params![cid], |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, String>(0)?,
+                    "conversation_id": r.get::<_, String>(1)?,
+                    "title": r.get::<_, String>(2)?,
+                    "kind": r.get::<_, String>(3)?,
+                    "content": r.get::<_, String>(4)?,
+                    "language": r.get::<_, String>(5)?,
+                    "file_path": r.get::<_, String>(6)?,
+                    "created_at": r.get::<_, f64>(7)?,
+                }))
             })
-        })?;
-        Ok(rows.flatten().collect())
+            .unwrap()
+            .flatten()
+            .collect()
+        } else {
+            let mut stmt = conn
+                .prepare("SELECT id, conversation_id, title, kind, content, language, file_path, created_at FROM artifacts ORDER BY created_at DESC LIMIT 100")
+                .unwrap();
+            stmt.query_map([], |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, String>(0)?,
+                    "conversation_id": r.get::<_, String>(1)?,
+                    "title": r.get::<_, String>(2)?,
+                    "kind": r.get::<_, String>(3)?,
+                    "content": r.get::<_, String>(4)?,
+                    "language": r.get::<_, String>(5)?,
+                    "file_path": r.get::<_, String>(6)?,
+                    "created_at": r.get::<_, f64>(7)?,
+                }))
+            })
+            .unwrap()
+            .flatten()
+            .collect()
+        }
+    }
+
+    pub fn create_artifact(
+        &self,
+        conversation_id: &str,
+        title: &str,
+        kind: &str,
+        content: &str,
+        language: &str,
+        file_path: &str,
+    ) -> Result<serde_json::Value> {
+        let id = uuid::Uuid::new_v4().to_string()[..12].to_string();
+        let ts = now_ts();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO artifacts (id, conversation_id, title, kind, content, language, file_path, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![id, conversation_id, title, kind, content, language, file_path, ts],
+        )?;
+        Ok(serde_json::json!({
+            "id": id,
+            "conversation_id": conversation_id,
+            "title": title,
+            "kind": kind,
+            "content": content,
+            "language": language,
+            "file_path": file_path,
+            "created_at": ts,
+        }))
+    }
+
+    pub fn delete_artifact(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM artifacts WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    // ---- Schedules & Runs ----
+    pub fn list_schedules(&self) -> Vec<serde_json::Value> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, name, cron_expr, prompt, workspace, backend, persona_id, enabled, next_run_at, last_run_at, steps_json, created_at FROM schedules ORDER BY created_at DESC")
+            .unwrap();
+        stmt.query_map([], |r| {
+            let steps_s: String = r.get(10)?;
+            Ok(serde_json::json!({
+                "id": r.get::<_, String>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "cron_expr": r.get::<_, String>(2)?,
+                "prompt": r.get::<_, String>(3)?,
+                "workspace": r.get::<_, String>(4)?,
+                "backend": r.get::<_, String>(5)?,
+                "persona_id": r.get::<_, String>(6)?,
+                "enabled": r.get::<_, i64>(7)? != 0,
+                "next_run_at": r.get::<_, f64>(8)?,
+                "last_run_at": r.get::<_, f64>(9)?,
+                "steps": serde_json::from_str::<serde_json::Value>(&steps_s).unwrap_or_else(|_| serde_json::json!([])),
+                "created_at": r.get::<_, f64>(11)?,
+            }))
+        })
+        .unwrap()
+        .flatten()
+        .collect()
+    }
+
+    pub fn get_schedule(&self, id: &str) -> Option<serde_json::Value> {
+        self.list_schedules().into_iter().find(|s| s["id"].as_str() == Some(id))
+    }
+
+    pub fn create_schedule(
+        &self,
+        name: &str,
+        cron_expr: &str,
+        prompt: &str,
+        workspace: &str,
+        backend: &str,
+        persona_id: &str,
+        enabled: bool,
+        next_run_at: f64,
+        steps: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let id = uuid::Uuid::new_v4().to_string()[..12].to_string();
+        let ts = now_ts();
+        let steps_json = serde_json::to_string(steps)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO schedules (id, name, cron_expr, prompt, workspace, backend, persona_id, enabled, next_run_at, last_run_at, steps_json, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,0,?10,?11)",
+            params![id, name, cron_expr, prompt, workspace, backend, persona_id, enabled as i64, next_run_at, steps_json, ts],
+        )?;
+        drop(conn);
+        Ok(self.get_schedule(&id).unwrap_or_else(|| serde_json::json!({"id": id})))
+    }
+
+    pub fn update_schedule(&self, id: &str, patch: &serde_json::Value) -> Result<Option<serde_json::Value>> {
+        {
+            let conn = self.conn.lock().unwrap();
+            if let Some(v) = patch.get("name").and_then(|v| v.as_str()) {
+                conn.execute("UPDATE schedules SET name = ?1 WHERE id = ?2", params![v, id])?;
+            }
+            if let Some(v) = patch.get("cron_expr").and_then(|v| v.as_str()) {
+                conn.execute("UPDATE schedules SET cron_expr = ?1 WHERE id = ?2", params![v, id])?;
+            }
+            if let Some(v) = patch.get("prompt").and_then(|v| v.as_str()) {
+                conn.execute("UPDATE schedules SET prompt = ?1 WHERE id = ?2", params![v, id])?;
+            }
+            if let Some(v) = patch.get("workspace").and_then(|v| v.as_str()) {
+                conn.execute("UPDATE schedules SET workspace = ?1 WHERE id = ?2", params![v, id])?;
+            }
+            if let Some(v) = patch.get("enabled").and_then(|v| v.as_bool()) {
+                conn.execute("UPDATE schedules SET enabled = ?1 WHERE id = ?2", params![v as i64, id])?;
+            }
+            if let Some(v) = patch.get("next_run_at").and_then(|v| v.as_f64()) {
+                conn.execute("UPDATE schedules SET next_run_at = ?1 WHERE id = ?2", params![v, id])?;
+            }
+            if let Some(v) = patch.get("last_run_at").and_then(|v| v.as_f64()) {
+                conn.execute("UPDATE schedules SET last_run_at = ?1 WHERE id = ?2", params![v, id])?;
+            }
+        }
+        Ok(self.get_schedule(id))
+    }
+
+    pub fn delete_schedule(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM schedules WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    pub fn create_schedule_run(&self, schedule_id: &str, conversation_id: &str) -> Result<String> {
+        let id = uuid::Uuid::new_v4().to_string()[..12].to_string();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO schedule_runs (id, schedule_id, conversation_id, status, started_at) VALUES (?1,?2,?3,'running',?4)",
+            params![id, schedule_id, conversation_id, now_ts()],
+        )?;
+        Ok(id)
+    }
+
+    pub fn finish_schedule_run(&self, id: &str, status: &str, summary: &str, error: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE schedule_runs SET status=?1, finished_at=?2, summary=?3, error=?4 WHERE id=?5",
+            params![status, now_ts(), summary, error, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_schedule_runs(&self, schedule_id: Option<&str>, limit: usize) -> Vec<serde_json::Value> {
+        let conn = self.conn.lock().unwrap();
+        let sql = if schedule_id.is_some() {
+            "SELECT r.id, r.schedule_id, COALESCE(s.name,''), r.conversation_id, r.status, r.started_at, r.finished_at, r.summary, r.error
+             FROM schedule_runs r LEFT JOIN schedules s ON s.id = r.schedule_id
+             WHERE r.schedule_id = ?1 ORDER BY r.started_at DESC LIMIT ?2"
+        } else {
+            "SELECT r.id, r.schedule_id, COALESCE(s.name,''), r.conversation_id, r.status, r.started_at, r.finished_at, r.summary, r.error
+             FROM schedule_runs r LEFT JOIN schedules s ON s.id = r.schedule_id
+             ORDER BY r.started_at DESC LIMIT ?1"
+        };
+        let mut stmt = conn.prepare(sql).unwrap();
+        let mapper = |r: &rusqlite::Row| -> rusqlite::Result<serde_json::Value> {
+            Ok(serde_json::json!({
+                "id": r.get::<_, String>(0)?,
+                "schedule_id": r.get::<_, String>(1)?,
+                "schedule_name": r.get::<_, String>(2)?,
+                "conversation_id": r.get::<_, String>(3)?,
+                "status": r.get::<_, String>(4)?,
+                "started_at": r.get::<_, f64>(5)?,
+                "finished_at": r.get::<_, f64>(6)?,
+                "summary": r.get::<_, String>(7)?,
+                "error": r.get::<_, String>(8)?,
+            }))
+        };
+        if let Some(sid) = schedule_id {
+            stmt.query_map(params![sid, limit as i64], mapper).unwrap().flatten().collect()
+        } else {
+            stmt.query_map(params![limit as i64], mapper).unwrap().flatten().collect()
+        }
+    }
+
+    // ---- Subagent Runs & Workflows & Workflow Templates ----
+    pub fn subagent_run_create(
+        &self,
+        parent_cid: &str,
+        child_cid: &str,
+        batch_id: &str,
+        title: &str,
+        role: &str,
+        prompt: &str,
+    ) -> Result<serde_json::Value> {
+        let id = uuid::Uuid::new_v4().to_string()[..12].to_string();
+        let ts = now_ts();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO subagent_runs (id, parent_conversation_id, child_conversation_id, batch_id, title, role, prompt, status, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,'running',?8,?8)",
+            params![id, parent_cid, child_cid, batch_id, title, role, prompt, ts],
+        )?;
+        Ok(serde_json::json!({
+            "id": id,
+            "parent_conversation_id": parent_cid,
+            "child_conversation_id": child_cid,
+            "batch_id": batch_id,
+            "title": title,
+            "role": role,
+            "prompt": prompt,
+            "status": "running",
+            "result": "",
+            "error": "",
+            "created_at": ts,
+            "updated_at": ts,
+        }))
+    }
+
+    pub fn subagent_run_finish(&self, id: &str, status: &str, result: &str, error: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE subagent_runs SET status=?1, result=?2, error=?3, updated_at=?4 WHERE id=?5",
+            params![status, result, error, now_ts(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn subagent_run_get(&self, id: &str) -> Option<serde_json::Value> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, parent_conversation_id, child_conversation_id, batch_id, title, role, prompt, status, result, error, created_at, updated_at
+             FROM subagent_runs WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, String>(0)?,
+                    "parent_conversation_id": r.get::<_, String>(1)?,
+                    "child_conversation_id": r.get::<_, String>(2)?,
+                    "batch_id": r.get::<_, String>(3)?,
+                    "title": r.get::<_, String>(4)?,
+                    "role": r.get::<_, String>(5)?,
+                    "prompt": r.get::<_, String>(6)?,
+                    "status": r.get::<_, String>(7)?,
+                    "result": r.get::<_, String>(8)?,
+                    "error": r.get::<_, String>(9)?,
+                    "created_at": r.get::<_, f64>(10)?,
+                    "updated_at": r.get::<_, f64>(11)?,
+                }))
+            },
+        )
+        .ok()
+    }
+
+    pub fn subagent_run_list(&self, parent: Option<&str>) -> Vec<serde_json::Value> {
+        let conn = self.conn.lock().unwrap();
+        let sql = "SELECT id, parent_conversation_id, child_conversation_id, batch_id, title, role, prompt, status, result, error, created_at, updated_at
+                   FROM subagent_runs ORDER BY created_at DESC LIMIT 100";
+        let mut stmt = conn.prepare(sql).unwrap();
+        let items: Vec<serde_json::Value> = stmt
+            .query_map([], |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, String>(0)?,
+                    "parent_conversation_id": r.get::<_, String>(1)?,
+                    "child_conversation_id": r.get::<_, String>(2)?,
+                    "batch_id": r.get::<_, String>(3)?,
+                    "title": r.get::<_, String>(4)?,
+                    "role": r.get::<_, String>(5)?,
+                    "prompt": r.get::<_, String>(6)?,
+                    "status": r.get::<_, String>(7)?,
+                    "result": r.get::<_, String>(8)?,
+                    "error": r.get::<_, String>(9)?,
+                    "created_at": r.get::<_, f64>(10)?,
+                    "updated_at": r.get::<_, f64>(11)?,
+                }))
+            })
+            .unwrap()
+            .flatten()
+            .collect();
+        if let Some(p) = parent.filter(|s| !s.is_empty()) {
+            items.into_iter().filter(|x| x["parent_conversation_id"].as_str() == Some(p)).collect()
+        } else {
+            items
+        }
+    }
+
+    pub fn workflow_list(&self) -> Vec<serde_json::Value> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, conversation_id, title, status, created_at, updated_at FROM workflows ORDER BY created_at DESC LIMIT 50").unwrap();
+        let wfs: Vec<(String, String, String, String, f64, f64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+            .unwrap()
+            .flatten()
+            .collect();
+        drop(stmt);
+        wfs.into_iter()
+            .map(|(id, cid, title, status, ca, ua)| {
+                let mut sstmt = conn
+                    .prepare("SELECT step_no, title, prompt, role, status, subagent_run_id, result, error FROM workflow_steps WHERE workflow_id = ?1 ORDER BY step_no ASC")
+                    .unwrap();
+                let steps: Vec<serde_json::Value> = sstmt
+                    .query_map(params![id], |r| {
+                        Ok(serde_json::json!({
+                            "step_no": r.get::<_, i64>(0)?,
+                            "title": r.get::<_, String>(1)?,
+                            "prompt": r.get::<_, String>(2)?,
+                            "role": r.get::<_, String>(3)?,
+                            "status": r.get::<_, String>(4)?,
+                            "subagent_run_id": r.get::<_, String>(5)?,
+                            "result": r.get::<_, String>(6)?,
+                            "error": r.get::<_, String>(7)?,
+                        }))
+                    })
+                    .unwrap()
+                    .flatten()
+                    .collect();
+                serde_json::json!({
+                    "id": id,
+                    "conversation_id": cid,
+                    "title": title,
+                    "status": status,
+                    "steps": steps,
+                    "created_at": ca,
+                    "updated_at": ua,
+                })
+            })
+            .collect()
+    }
+
+    pub fn workflow_create(&self, cid: &str, title: &str, steps: &[serde_json::Value]) -> Result<serde_json::Value> {
+        let id = uuid::Uuid::new_v4().to_string()[..12].to_string();
+        let ts = now_ts();
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO workflows (id, conversation_id, title, status, created_at, updated_at) VALUES (?1,?2,?3,'running',?4,?4)",
+                params![id, cid, title, ts],
+            )?;
+            for (idx, st) in steps.iter().enumerate() {
+                let sid = uuid::Uuid::new_v4().to_string()[..12].to_string();
+                conn.execute(
+                    "INSERT INTO workflow_steps (id, workflow_id, step_no, title, prompt, role, status) VALUES (?1,?2,?3,?4,?5,?6,'pending')",
+                    params![
+                        sid,
+                        id,
+                        (idx + 1) as i64,
+                        st["title"].as_str().unwrap_or("Step"),
+                        st["prompt"].as_str().unwrap_or(""),
+                        st["role"].as_str().unwrap_or("researcher"),
+                    ],
+                )?;
+            }
+        }
+        Ok(self.workflow_list().into_iter().find(|w| w["id"].as_str() == Some(&id)).unwrap_or_else(|| serde_json::json!({"id": id})))
+    }
+
+    pub fn wf_template_list(&self) -> Vec<serde_json::Value> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, name, description, steps_json, created_at FROM workflow_templates ORDER BY created_at DESC").unwrap();
+        stmt.query_map([], |r| {
+            let sjson: String = r.get(3)?;
+            Ok(serde_json::json!({
+                "id": r.get::<_, String>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "description": r.get::<_, String>(2)?,
+                "steps": serde_json::from_str::<serde_json::Value>(&sjson).unwrap_or_else(|_| serde_json::json!([])),
+                "created_at": r.get::<_, f64>(4)?,
+            }))
+        })
+        .unwrap()
+        .flatten()
+        .collect()
+    }
+
+    pub fn wf_template_create(&self, name: &str, description: &str, steps: &serde_json::Value) -> Result<serde_json::Value> {
+        let id = uuid::Uuid::new_v4().to_string()[..12].to_string();
+        let ts = now_ts();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO workflow_templates (id, name, description, steps_json, created_at) VALUES (?1,?2,?3,?4,?5)",
+            params![id, name, description, serde_json::to_string(steps)?, ts],
+        )?;
+        Ok(serde_json::json!({"id": id, "name": name, "description": description, "steps": steps, "created_at": ts}))
+    }
+
+    pub fn wf_template_delete(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM workflow_templates WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    // ---- MCP Servers ----
+    pub fn list_mcp_servers(&self) -> Vec<serde_json::Value> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, name, transport, command, args_json, url, env_json, enabled, source FROM mcp_servers ORDER BY created_at DESC")
+            .unwrap();
+        stmt.query_map([], |r| {
+            let args_s: String = r.get(4)?;
+            let env_s: String = r.get(6)?;
+            Ok(serde_json::json!({
+                "id": r.get::<_, String>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "transport": r.get::<_, String>(2)?,
+                "command": r.get::<_, String>(3)?,
+                "args": serde_json::from_str::<serde_json::Value>(&args_s).unwrap_or_else(|_| serde_json::json!([])),
+                "url": r.get::<_, String>(5)?,
+                "env": serde_json::from_str::<serde_json::Value>(&env_s).unwrap_or_else(|_| serde_json::json!({})),
+                "enabled": r.get::<_, i64>(7)? != 0,
+                "source": r.get::<_, String>(8)?,
+            }))
+        })
+        .unwrap()
+        .flatten()
+        .collect()
+    }
+
+    pub fn upsert_mcp_server(&self, item: &serde_json::Value) -> Result<serde_json::Value> {
+        let id = item["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()[..10].to_string());
+        let name = item["name"].as_str().unwrap_or(&id);
+        let transport = item["transport"].as_str().unwrap_or("stdio");
+        let command = item["command"].as_str().unwrap_or("");
+        let args = item.get("args").cloned().unwrap_or_else(|| serde_json::json!([]));
+        let url = item["url"].as_str().unwrap_or("");
+        let env = item.get("env").cloned().unwrap_or_else(|| serde_json::json!({}));
+        let enabled = item["enabled"].as_bool().unwrap_or(true);
+        let source = item["source"].as_str().unwrap_or("manual");
+
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO mcp_servers (id, name, transport, command, args_json, url, env_json, enabled, source, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, transport=excluded.transport, command=excluded.command, args_json=excluded.args_json, url=excluded.url, env_json=excluded.env_json, enabled=excluded.enabled",
+            params![id, name, transport, command, serde_json::to_string(&args)?, url, serde_json::to_string(&env)?, enabled as i64, source, now_ts()],
+        )?;
+        Ok(serde_json::json!({"id": id, "name": name, "transport": transport, "command": command, "args": args, "url": url, "env": env, "enabled": enabled, "source": source}))
+    }
+
+    pub fn toggle_mcp_server(&self, id: &str, enabled: bool) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("UPDATE mcp_servers SET enabled = ?1 WHERE id = ?2", params![enabled as i64, id])?;
+        Ok(n > 0)
+    }
+
+    pub fn delete_mcp_server(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])?;
+        Ok(n > 0)
     }
 }

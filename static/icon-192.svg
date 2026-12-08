@@ -1,18 +1,66 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
   <defs>
-    <linearGradient id="ag" x1="20%" y1="100%" x2="80%" y2="0%">
-      <stop offset="0%" stop-color="#3b82f6"/>
-      <stop offset="50%" stop-color="#6366f1"/>
-      <stop offset="100%" stop-color="#38bdf8"/>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0d101c"/>
+      <stop offset="52%" stop-color="#08090f"/>
+      <stop offset="100%" stop-color="#05060a"/>
     </linearGradient>
-    <radialGradient id="glow" cx="50%" cy="35%" r="55%">
-      <stop offset="0%" stop-color="#60a5fa" stop-opacity="0.32"/>
-      <stop offset="100%" stop-color="#0b0e14" stop-opacity="0"/>
+    <radialGradient id="nebulaA" cx="30%" cy="24%" r="62%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>
+      <stop offset="55%" stop-color="#6366f1" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#05060a" stop-opacity="0"/>
     </radialGradient>
+    <radialGradient id="nebulaB" cx="76%" cy="78%" r="58%">
+      <stop offset="0%" stop-color="#a855f7" stop-opacity="0.26"/>
+      <stop offset="55%" stop-color="#4f46e5" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#05060a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="prism" x1="18%" y1="92%" x2="82%" y2="8%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="48%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#e879f9"/>
+    </linearGradient>
+    <radialGradient id="coreOrb" cx="42%" cy="38%" r="60%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="45%" stop-color="#bae6fd"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </radialGradient>
+    <filter id="softGlow" x="-80%" y="-80%" width="260%" height="260%">
+      <feGaussianBlur stdDeviation="14" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <clipPath id="squircle">
+      <rect width="512" height="512" rx="116"/>
+    </clipPath>
   </defs>
-  <rect width="192" height="192" rx="44" fill="#0b0e14"/>
-  <rect width="192" height="192" rx="44" fill="url(#glow)"/>
-  <!-- Antigravity stylized floating A / delta arc -->
-  <path d="M96 34 C112 68, 134 112, 148 148 C134 140, 120 130, 96 124 C72 130, 58 140, 44 148 C58 112, 80 68, 96 34 Z" fill="none" stroke="url(#ag)" stroke-width="14" stroke-linejoin="round" stroke-linecap="round"/>
-  <circle cx="96" cy="96" r="10" fill="#93c5fd"/>
+
+  <g clip-path="url(#squircle)">
+    <rect width="512" height="512" fill="url(#bg)"/>
+    <rect width="512" height="512" fill="url(#nebulaA)"/>
+    <rect width="512" height="512" fill="url(#nebulaB)"/>
+    <ellipse cx="256" cy="272" rx="176" ry="62" transform="rotate(-18 256 272)" fill="none" stroke="url(#prism)" stroke-opacity="0.22" stroke-width="3.5"/>
+    <g filter="url(#softGlow)">
+      <path d="M256 90
+               C270 90, 282 100, 290 118
+               L400 368
+               C408 386, 393 404, 374 397
+               C334 382, 296 364, 256 364
+               C216 364, 178 382, 138 397
+               C119 404, 104 386, 112 368
+               L222 118
+               C230 100, 242 90, 256 90 Z
+               M256 176
+               L188 328
+               C210 318, 232 312, 256 312
+               C280 312, 302 318, 324 328
+               L256 176 Z"
+            fill="url(#prism)" fill-rule="evenodd"/>
+    </g>
+    <circle cx="256" cy="264" r="24" fill="url(#coreOrb)" filter="url(#softGlow)"/>
+    <circle cx="256" cy="264" r="10" fill="#ffffff" opacity="0.92"/>
+    <rect x="4" y="4" width="504" height="504" rx="112" fill="none" stroke="#ffffff" stroke-opacity="0.11" stroke-width="4"/>
+  </g>
 </svg>

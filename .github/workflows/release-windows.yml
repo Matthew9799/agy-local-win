@@ -1,4 +1,4 @@
-name: Build & Publish Closed-Source Windows Release (.exe)
+name: Build & Publish Standalone Windows Release (.exe + Installer)
 
 on:
   push:
@@ -10,6 +10,17 @@ permissions:
   contents: write
 
 jobs:
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+      - name: Run full Rust test suite (Linux)
+        run: cargo test --locked -- --nocapture
+
   test-and-build-windows:
     runs-on: windows-latest
     steps:
@@ -23,23 +34,48 @@ jobs:
       - name: Cache Cargo registry & build
         uses: Swatinem/rust-cache@v2
 
-      - name: Run full Rust test suite
+      - name: Run full Rust test suite (Windows MSVC)
         run: cargo test --locked -- --nocapture
 
       - name: Build single stripped release .exe
-        run: cargo build --release --target x86_64-pc-windows-msvc
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
 
-      - name: Package release artifact
+      - name: Install Inno Setup & build Windows Installer
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
+          New-Item -ItemType Directory -Force -Path portable_stage | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/agy-local-win.exe dist/agy-local-win-x64.exe
-          Get-FileHash dist/agy-local-win-x64.exe -Algorithm SHA256 | Out-File -Encoding utf8 dist/SHA256SUMS.txt
 
-      - name: Upload Windows .exe artifact
+          # Create self-contained portable zip bundle with portable.flag
+          Copy-Item target/x86_64-pc-windows-msvc/release/agy-local-win.exe portable_stage/agy-local-win.exe
+          "portable=true`n" | Out-File -Encoding utf8 portable_stage/portable.flag
+          "Double-click agy-local-win.exe to launch Antigravity Local Desktop.`r`nAll llama.cpp binaries, ROCm/Vulkan deps, GGUF models, and config.json live inside ./data next to this exe." | Out-File -Encoding utf8 portable_stage/README-PORTABLE.txt
+          Compress-Archive -Path portable_stage/* -DestinationPath dist/agy-local-win-portable-x64.zip -Force
+
+          # Build Windows Installer via Inno Setup (pre-installed on windows-latest or via choco)
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $def = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $def) { $iscc = $def }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress | Out-Null
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (Test-Path $iscc) {
+            & $iscc installer/agy-local-win.iss
+          } elseif ($iscc.Source) {
+            & $iscc.Source installer/agy-local-win.iss
+          }
+
+          Get-FileHash dist/* -Algorithm SHA256 | Out-File -Encoding utf8 dist/SHA256SUMS.txt
+          Get-ChildItem dist
+
+      - name: Upload Windows Portable, ZIP & Installer artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: agy-local-win-x64
+          name: agy-local-win-x64-v2
           path: dist/
 
       - name: Publish GitHub Release on version tag
@@ -49,4 +85,6 @@ jobs:
           generate_release_notes: true
           files: |
             dist/agy-local-win-x64.exe
+            dist/agy-local-win-portable-x64.zip
+            dist/agy-local-win-setup-x64.exe
             dist/SHA256SUMS.txt

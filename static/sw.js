@@ -1,5 +1,5 @@
-const CACHE = "agy-local-v44";
-const SHELL = ["/", "/static/styles.css?v=38", "/static/app.js?v=38", "/static/manifest.json?v=22"];
+const CACHE = "agy-local-v69";
+const SHELL = ["/", "/static/styles.css?v=69", "/static/app.js?v=69", "/static/manifest.json?v=23"];
 
 self.addEventListener("install", (ev) => {
   ev.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -54,8 +54,8 @@ self.addEventListener("push", (ev) => {
   ev.waitUntil(
     self.registration.showNotification(data.title || "Antigravity Local", {
       body: data.body || "",
-      icon: "/apple-touch-icon.png",
-      badge: "/apple-touch-icon.png",
+      icon: "/apple-touch-icon.png?v=23",
+      badge: "/static/icon-192.png?v=23",
       tag: data.tag || "agy",
       renotify: true,
       data: { url: data.url || "/" },

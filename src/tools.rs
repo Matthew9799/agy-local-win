@@ -1,10 +1,9 @@
 use crate::config::ensure_within_workspace;
-use anyhow::Result;
+use crate::extract::extract_document_text;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::time::Duration;
 use tokio::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -13,118 +12,115 @@ pub struct PlanStep {
     pub status: String,
 }
 
-static LEAKED_RE: OnceLock<Regex> = OnceLock::new();
-
-pub fn leaked_tool_regex() -> &'static Regex {
-    LEAKED_RE.get_or_init(|| {
-        Regex::new(r"(?is)<tool_call>\s*(?:<function=([^>\s]+)>)?[\s\S]*?(?:</tool_call>|$)")
-            .expect("valid regex")
-    })
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileChangeEntry {
+    pub path: String,
+    pub action: String,
+    pub added: usize,
+    pub removed: usize,
 }
 
-pub fn detect_leaked_tool_call(text: &str) -> Option<String> {
-    if !text.to_lowercase().contains("<tool_call>") {
-        return None;
-    }
-    let last = leaked_tool_regex().captures_iter(text).last()?;
-    let full = last.get(0)?;
-    if text.len().saturating_sub(full.end()) > 160 {
-        return None;
-    }
-    let fn_name = last
-        .get(1)
-        .map(|m| m.as_str().trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "tool".to_string());
-    Some(fn_name)
+#[derive(Debug, Clone)]
+pub struct ToolExecResult {
+    pub output: String,
+    pub file_change: Option<FileChangeEntry>,
 }
 
-pub fn normalize_steps(raw: &Value, max_in_progress: usize) -> Vec<PlanStep> {
-    let arr = match raw {
-        Value::Array(a) => a.clone(),
-        Value::String(s) => serde_json::from_str::<Vec<Value>>(s).unwrap_or_default(),
-        _ => return Vec::new(),
+/// Returns true if a streamed text chunk is purely a spurious Go/SDK cancellation sentinel
+/// (`context canceled` / `context cancelled`), preventing accidental corruption in replies.
+pub fn is_spurious_cancel_chunk(chunk: &str) -> bool {
+    let trimmed = chunk.trim().to_lowercase();
+    matches!(
+        trimmed.as_str(),
+        "context canceled" | "context cancelled" | "context canceled." | "context cancelled."
+    )
+}
+
+/// Normalize agent plan steps cleanly: coerce arbitrary statuses, ensure 1 in_progress max.
+pub fn normalize_steps(raw: &serde_json::Value) -> Vec<PlanStep> {
+    let Some(arr) = raw.as_array() else {
+        return Vec::new();
     };
-    let cap = max_in_progress.max(1);
-    let mut active_seen = 0usize;
     let mut out = Vec::new();
-    for item in arr.into_iter().take(12) {
-        let (title, raw_status) = if let Some(s) = item.as_str() {
-            (s.trim().to_string(), "pending".to_string())
-        } else if let Some(obj) = item.as_object() {
-            let t = obj
-                .get("title")
-                .or_else(|| obj.get("step"))
-                .or_else(|| obj.get("label"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let st = obj
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("pending")
-                .trim()
-                .to_lowercase()
-                .replace('-', "_")
-                .replace(' ', "_");
-            (t, st)
-        } else {
-            continue;
-        };
+    for item in arr {
+        let title = item["title"]
+            .as_str()
+            .or_else(|| item["step"].as_str())
+            .or_else(|| item["name"].as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
         if title.is_empty() {
             continue;
         }
-        let mut st = match raw_status.as_str() {
-            "completed" | "complete" | "finished" | "ok" | "done" => "done",
-            "running" | "active" | "working" | "current" | "in_progress" => "in_progress",
-            "error" | "errored" | "failed" => "failed",
-            "skipped" => "skipped",
+        let st_raw = item["status"].as_str().unwrap_or("pending").trim().to_lowercase();
+        let status = match st_raw.as_str() {
+            "completed" | "complete" | "done" | "finished" | "success" => "done",
+            "in_progress" | "in-progress" | "running" | "active" | "working" | "started" => "in_progress",
+            "skipped" | "skip" | "cancelled" | "canceled" => "skipped",
+            "failed" | "error" => "failed",
             _ => "pending",
-        }
-        .to_string();
-        if st == "in_progress" {
-            if active_seen >= cap {
-                st = "pending".to_string();
+        };
+        out.push(PlanStep {
+            title,
+            status: status.to_string(),
+        });
+    }
+    let mut seen_active = false;
+    for s in &mut out {
+        if s.status == "in_progress" {
+            if seen_active {
+                s.status = "pending".to_string();
             } else {
-                active_seen += 1;
+                seen_active = true;
             }
         }
-        out.push(PlanStep {
-            title: title.chars().take(160).collect(),
-            status: st,
-        });
     }
     out
 }
 
-pub fn finalize_steps(steps: &[PlanStep], final_status: &str) -> Vec<PlanStep> {
-    let repl = if final_status == "error" || final_status == "cancelled" {
-        "failed"
-    } else {
-        "done"
-    };
-    steps
-        .iter()
-        .map(|s| PlanStep {
-            title: s.title.clone(),
-            status: if s.status == "in_progress" {
-                repl.to_string()
-            } else {
-                s.status.clone()
-            },
-        })
-        .collect()
+/// Convert any leftover `in_progress` / `pending` steps to `done` (or `failed` on error) when turn finishes.
+pub fn finalize_steps(steps: &mut [PlanStep], turn_errored: bool) {
+    let terminal = if turn_errored { "failed" } else { "done" };
+    for s in steps.iter_mut() {
+        if s.status == "in_progress" || (!turn_errored && s.status == "pending") {
+            s.status = terminal.to_string();
+        }
+    }
 }
 
-/// OpenAI function-calling tool definitions registered on every turn.
-pub fn openai_tool_definitions() -> Value {
-    json!([
-        {
+/// Detect leaked XML `<function=...>` tool-call syntax that small local models sometimes emit as text.
+pub fn detect_leaked_tool_call(text: &str) -> Option<(String, serde_json::Value)> {
+    let re = Regex::new(r"(?s)<function=([a-zA-Z0-9_]+)>(.*?)</function>").ok()?;
+    let cap = re.captures(text)?;
+    let name = cap.get(1)?.as_str().trim().to_string();
+    let body = cap.get(2)?.as_str();
+    let p_re = Regex::new(r"(?s)<parameter=([a-zA-Z0-9_]+)>(.*?)</parameter>").ok()?;
+    let mut args = serde_json::Map::new();
+    for p in p_re.captures_iter(body) {
+        let k = p[1].trim().to_string();
+        let v = p[2].trim();
+        let val = if v == "true" {
+            serde_json::Value::Bool(true)
+        } else if v == "false" {
+            serde_json::Value::Bool(false)
+        } else if let Ok(n) = v.parse::<i64>() {
+            serde_json::Value::Number(n.into())
+        } else {
+            serde_json::Value::String(v.to_string())
+        };
+        args.insert(k, val);
+    }
+    Some((name, serde_json::Value::Object(args)))
+}
+
+pub fn openai_tool_definitions() -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({
             "type": "function",
             "function": {
                 "name": "update_steps",
-                "description": "Show the user a live multi-step checklist of stages you are carrying out. Mark ONLY ONE step 'in_progress' at a time when working solo.",
+                "description": "Update live checklist steps visible to the user (call with all steps).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -133,8 +129,8 @@ pub fn openai_tool_definitions() -> Value {
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "title": { "type": "string" },
-                                    "status": { "type": "string", "enum": ["pending", "in_progress", "done", "skipped", "failed"] }
+                                    "title": {"type": "string"},
+                                    "status": {"type": "string", "enum": ["pending","in_progress","done","skipped","failed"]}
                                 },
                                 "required": ["title", "status"]
                             }
@@ -143,253 +139,330 @@ pub fn openai_tool_definitions() -> Value {
                     "required": ["steps"]
                 }
             }
-        },
-        {
+        }),
+        serde_json::json!({
             "type": "function",
             "function": {
                 "name": "view_file",
-                "description": "Read a slice of a text file with line numbers.",
+                "description": "Read a file from the workspace with line numbers (1-indexed). Supports text, PDF, DOCX, XLSX, PPTX.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string" },
-                        "start_line": { "type": "integer", "default": 1 },
-                        "end_line": { "type": "integer", "default": 400 }
+                        "path": {"type": "string"},
+                        "start_line": {"type": "integer"},
+                        "end_line": {"type": "integer"}
                     },
                     "required": ["path"]
                 }
             }
-        },
-        {
+        }),
+        serde_json::json!({
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Alias of view_file. Read a slice of a text file with line numbers.",
+                "description": "Read a file (alias for view_file).",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string" },
-                        "start_line": { "type": "integer", "default": 1 },
-                        "end_line": { "type": "integer", "default": 400 }
+                        "path": {"type": "string"},
+                        "start_line": {"type": "integer"},
+                        "end_line": {"type": "integer"}
                     },
                     "required": ["path"]
                 }
             }
-        },
-        {
+        }),
+        serde_json::json!({
             "type": "function",
             "function": {
                 "name": "list_directory",
-                "description": "List files and folders inside a directory.",
+                "description": "List files and folders inside a workspace directory.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string", "default": "." }
+                        "path": {"type": "string"}
                     }
                 }
             }
-        },
-        {
+        }),
+        serde_json::json!({
             "type": "function",
             "function": {
                 "name": "search_directory",
-                "description": "Search text files in a directory for a substring or regex pattern.",
+                "description": "Search text or regex pattern across files in a workspace directory.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string" },
-                        "path": { "type": "string", "default": "." }
+                        "path": {"type": "string"},
+                        "query": {"type": "string"}
                     },
                     "required": ["query"]
                 }
             }
-        },
-        {
+        }),
+        serde_json::json!({
             "type": "function",
             "function": {
                 "name": "create_file",
-                "description": "Create or overwrite a file with the given content.",
+                "description": "Create or overwrite a file in the active workspace.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string" },
-                        "content": { "type": "string" }
+                        "path": {"type": "string"},
+                        "content": {"type": "string"}
                     },
                     "required": ["path", "content"]
                 }
             }
-        },
-        {
+        }),
+        serde_json::json!({
             "type": "function",
             "function": {
                 "name": "edit_file",
-                "description": "Replace exact Target text with Replacement text in a file.",
+                "description": "Replace an exact target snippet inside a workspace file.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string" },
-                        "target": { "type": "string" },
-                        "replacement": { "type": "string" }
+                        "path": {"type": "string"},
+                        "target": {"type": "string"},
+                        "replacement": {"type": "string"}
                     },
                     "required": ["path", "target", "replacement"]
                 }
             }
-        },
-        {
+        }),
+        serde_json::json!({
             "type": "function",
             "function": {
                 "name": "run_command",
-                "description": "Execute a shell command (PowerShell on Windows, bash on Linux/macOS) in the active workspace.",
+                "description": "Execute a shell command in the active workspace directory.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "command": { "type": "string" }
+                        "command": {"type": "string"}
                     },
                     "required": ["command"]
                 }
             }
+        }),
+    ]
+}
+
+pub async fn run_shell_command(command: &str, cwd: &Path) -> Result<String, String> {
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd.exe");
+        c.args(["/C", command]);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            c.creation_flags(CREATE_NO_WINDOW);
         }
-    ])
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+    cmd.current_dir(cwd);
+    let fut = cmd.output();
+    match tokio::time::timeout(Duration::from_secs(60), fut).await {
+        Ok(Ok(out)) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let mut combined = String::new();
+            if !stdout.is_empty() {
+                combined.push_str(&stdout);
+            }
+            if !stderr.is_empty() {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str("[stderr]\n");
+                combined.push_str(&stderr);
+            }
+            if combined.len() > 24_000 {
+                combined.truncate(24_000);
+                combined.push_str("\n... [output truncated]");
+            }
+            Ok(format!(
+                "exit_code={}\n{}",
+                out.status.code().unwrap_or(-1),
+                combined.trim()
+            ))
+        }
+        Ok(Err(e)) => Err(format!("Failed to execute command: {}", e)),
+        Err(_) => Err("Command timed out after 60s".to_string()),
+    }
 }
 
 pub async fn execute_tool(
     name: &str,
-    args: &Value,
+    args: &serde_json::Value,
     workspace: &Path,
     allow_outside_reads: bool,
-) -> Result<String> {
-    match name.to_lowercase().as_str() {
-        "update_steps" => Ok("Steps updated.".to_string()),
+) -> ToolExecResult {
+    match name {
         "view_file" | "read_file" => {
-            let raw_p = args
-                .get("path")
-                .or_else(|| args.get("Path"))
-                .or_else(|| args.get("file_path"))
-                .or_else(|| args.get("AbsolutePath"))
-                .and_then(|v| v.as_str())
+            let raw_path = args["path"]
+                .as_str()
+                .or_else(|| args["AbsolutePath"].as_str())
                 .unwrap_or("");
-            if raw_p.is_empty() {
-                anyhow::bail!("path is required");
-            }
-            let rp = ensure_within_workspace(Path::new(raw_p), workspace, allow_outside_reads)?;
-            let start = args
-                .get("start_line")
-                .or_else(|| args.get("StartLine"))
-                .and_then(|v| v.as_u64())
+            let path = match ensure_within_workspace(Path::new(raw_path), workspace, allow_outside_reads) {
+                Ok(p) => p,
+                Err(e) => return ToolExecResult { output: format!("Error: {}", e), file_change: None },
+            };
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+            let raw = if matches!(ext.as_str(), "pdf" | "docx" | "xlsx" | "pptx" | "odt") {
+                extract_document_text(&path, &ext, 80_000)
+            } else {
+                match std::fs::read_to_string(&path) {
+                    Ok(s) => s,
+                    Err(e) => return ToolExecResult { output: format!("Error reading {:?}: {}", path, e), file_change: None },
+                }
+            };
+            let lines: Vec<&str> = raw.lines().collect();
+            let start = args["start_line"]
+                .as_u64()
+                .or_else(|| args["StartLine"].as_u64())
                 .unwrap_or(1)
                 .max(1) as usize;
-            let end = args
-                .get("end_line")
-                .or_else(|| args.get("EndLine"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or((start + 399) as u64)
-                .min((start + 799) as u64) as usize;
-            let text = std::fs::read_to_string(&rp)?;
-            let lines: Vec<&str> = text.lines().collect();
-            let total = lines.len();
-            let slice = &lines[(start - 1).min(total)..end.min(total)];
-            let mut out = format!("Showing lines {}-{} of {} ({})\n", start, end.min(total), total, rp.display());
-            for (i, ln) in slice.iter().enumerate() {
-                out.push_str(&format!("{}: {}\n", start + i, ln));
-                if out.len() > 44_000 {
-                    out.push_str("...[truncated]...\n");
-                    break;
+            let end = args["end_line"]
+                .as_u64()
+                .or_else(|| args["EndLine"].as_u64())
+                .unwrap_or(lines.len().min(start + 249) as u64) as usize;
+            let s_idx = (start - 1).min(lines.len());
+            let e_idx = end.min(lines.len());
+            let numbered: Vec<String> = lines[s_idx..e_idx]
+                .iter()
+                .enumerate()
+                .map(|(i, ln)| format!("{}: {}", s_idx + i + 1, ln))
+                .collect();
+            ToolExecResult {
+                output: numbered.join("\n"),
+                file_change: None,
+            }
+        }
+        "list_directory" => {
+            let raw_path = args["path"].as_str().filter(|s| !s.is_empty()).unwrap_or(".");
+            let path = match ensure_within_workspace(Path::new(raw_path), workspace, allow_outside_reads) {
+                Ok(p) => p,
+                Err(e) => return ToolExecResult { output: format!("Error: {}", e), file_change: None },
+            };
+            let mut entries = Vec::new();
+            match std::fs::read_dir(&path) {
+                Ok(rd) => {
+                    for ent in rd.flatten().take(200) {
+                        let name = ent.file_name().to_string_lossy().to_string();
+                        let kind = if ent.file_type().map(|t| t.is_dir()).unwrap_or(false) { "dir" } else { "file" };
+                        entries.push(format!("[{}] {}", kind, name));
+                    }
+                    entries.sort();
+                    ToolExecResult { output: entries.join("\n"), file_change: None }
                 }
+                Err(e) => ToolExecResult { output: format!("Error listing {:?}: {}", path, e), file_change: None },
             }
-            Ok(out)
         }
-        "list_directory" | "list_dir" => {
-            let raw_p = args.get("path").or_else(|| args.get("Path")).and_then(|v| v.as_str()).unwrap_or(".");
-            let rp = ensure_within_workspace(Path::new(raw_p), workspace, allow_outside_reads)?;
-            let mut items = Vec::new();
-            for entry in std::fs::read_dir(&rp)?.flatten() {
-                let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                items.push(format!("{}{}", entry.file_name().to_string_lossy(), if is_dir { "/" } else { "" }));
-            }
-            items.sort();
-            Ok(items.join("\n"))
-        }
-        "search_directory" | "search_dir" | "grep_search" => {
-            let query = args.get("query").or_else(|| args.get("Query")).and_then(|v| v.as_str()).unwrap_or("");
-            let raw_p = args.get("path").or_else(|| args.get("Path")).and_then(|v| v.as_str()).unwrap_or(".");
-            let rp = ensure_within_workspace(Path::new(raw_p), workspace, allow_outside_reads)?;
+        "search_directory" => {
+            let query = args["query"].as_str().unwrap_or("").to_lowercase();
+            let raw_path = args["path"].as_str().filter(|s| !s.is_empty()).unwrap_or(".");
+            let path = match ensure_within_workspace(Path::new(raw_path), workspace, allow_outside_reads) {
+                Ok(p) => p,
+                Err(e) => return ToolExecResult { output: format!("Error: {}", e), file_change: None },
+            };
             let mut hits = Vec::new();
-            for entry in walkdir::WalkDir::new(&rp).max_depth(6).into_iter().flatten() {
+            for entry in walkdir::WalkDir::new(&path).max_depth(6).into_iter().flatten() {
                 if !entry.file_type().is_file() {
                     continue;
                 }
-                let p = entry.path();
-                if p.to_string_lossy().contains(".git") || p.to_string_lossy().contains("target") {
+                if entry.metadata().map(|m| m.len()).unwrap_or(0) > 512_000 {
                     continue;
                 }
-                if let Ok(content) = std::fs::read_to_string(p) {
-                    for (idx, line) in content.lines().enumerate() {
-                        if line.contains(query) {
-                            hits.push(format!("{}:{}: {}", p.display(), idx + 1, line.chars().take(180).collect::<String>()));
-                            if hits.len() >= 60 {
-                                return Ok(hits.join("\n"));
+                if let Ok(content) = std::fs::read_to_string(entry.path()) {
+                    for (idx, ln) in content.lines().enumerate() {
+                        if ln.to_lowercase().contains(&query) {
+                            hits.push(format!("{}:{}: {}", entry.path().display(), idx + 1, ln.trim()));
+                            if hits.len() >= 100 {
+                                break;
                             }
                         }
                     }
                 }
+                if hits.len() >= 100 {
+                    break;
+                }
             }
-            Ok(if hits.is_empty() { "No matches found.".to_string() } else { hits.join("\n") })
+            ToolExecResult {
+                output: if hits.is_empty() { "No matches.".to_string() } else { hits.join("\n") },
+                file_change: None,
+            }
         }
-        "create_file" | "write_file" => {
-            let raw_p = args.get("path").or_else(|| args.get("Path")).and_then(|v| v.as_str()).unwrap_or("");
-            let content = args.get("content").or_else(|| args.get("Content")).and_then(|v| v.as_str()).unwrap_or("");
-            let rp = ensure_within_workspace(Path::new(raw_p), workspace, false)?;
-            if let Some(parent) = rp.parent() {
-                std::fs::create_dir_all(parent)?;
+        "create_file" => {
+            let raw_path = args["path"].as_str().unwrap_or("");
+            let content = args["content"].as_str().unwrap_or("");
+            let path = match ensure_within_workspace(Path::new(raw_path), workspace, false) {
+                Ok(p) => p,
+                Err(e) => return ToolExecResult { output: format!("Error: {}", e), file_change: None },
+            };
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
             }
-            std::fs::write(&rp, content)?;
-            Ok(format!("Wrote {} bytes to {}", content.len(), rp.display()))
+            let prev_lines = std::fs::read_to_string(&path).map(|s| s.lines().count()).unwrap_or(0);
+            match std::fs::write(&path, content) {
+                Ok(_) => {
+                    let new_lines = content.lines().count();
+                    ToolExecResult {
+                        output: format!("Wrote {} bytes to {}", content.len(), path.display()),
+                        file_change: Some(FileChangeEntry {
+                            path: path.to_string_lossy().to_string(),
+                            action: if prev_lines == 0 { "created".to_string() } else { "updated".to_string() },
+                            added: new_lines,
+                            removed: prev_lines,
+                        }),
+                    }
+                }
+                Err(e) => ToolExecResult { output: format!("Error writing file: {}", e), file_change: None },
+            }
         }
         "edit_file" => {
-            let raw_p = args.get("path").or_else(|| args.get("Path")).and_then(|v| v.as_str()).unwrap_or("");
-            let target = args.get("target").or_else(|| args.get("Target")).and_then(|v| v.as_str()).unwrap_or("");
-            let repl = args.get("replacement").or_else(|| args.get("Replacement")).and_then(|v| v.as_str()).unwrap_or("");
-            let rp = ensure_within_workspace(Path::new(raw_p), workspace, false)?;
-            let cur = std::fs::read_to_string(&rp)?;
-            if !cur.contains(target) {
-                anyhow::bail!("Target text not found in {}", rp.display());
+            let raw_path = args["path"].as_str().unwrap_or("");
+            let target = args["target"].as_str().unwrap_or("");
+            let replacement = args["replacement"].as_str().unwrap_or("");
+            let path = match ensure_within_workspace(Path::new(raw_path), workspace, false) {
+                Ok(p) => p,
+                Err(e) => return ToolExecResult { output: format!("Error: {}", e), file_change: None },
+            };
+            let raw = match std::fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(e) => return ToolExecResult { output: format!("Error reading {:?}: {}", path, e), file_change: None },
+            };
+            if !raw.contains(target) {
+                return ToolExecResult { output: "Error: target snippet not found in file".to_string(), file_change: None };
             }
-            let updated = cur.replace(target, repl);
-            std::fs::write(&rp, updated)?;
-            Ok(format!("Updated {}", rp.display()))
+            let updated = raw.replacen(target, replacement, 1);
+            match std::fs::write(&path, updated) {
+                Ok(_) => ToolExecResult {
+                    output: format!("Updated {}", path.display()),
+                    file_change: Some(FileChangeEntry {
+                        path: path.to_string_lossy().to_string(),
+                        action: "edited".to_string(),
+                        added: replacement.lines().count().max(1),
+                        removed: target.lines().count().max(1),
+                    }),
+                },
+                Err(e) => ToolExecResult { output: format!("Error writing file: {}", e), file_change: None },
+            }
         }
         "run_command" => {
-            let cmd_str = args
-                .get("command")
-                .or_else(|| args.get("CommandLine"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if cmd_str.trim().is_empty() {
-                anyhow::bail!("command is required");
-            }
-            let out = if cfg!(windows) {
-                Command::new("powershell")
-                    .args(["-NoProfile", "-Command", cmd_str])
-                    .current_dir(workspace)
-                    .output()
-                    .await?
-            } else {
-                Command::new("/bin/bash")
-                    .args(["-lc", cmd_str])
-                    .current_dir(workspace)
-                    .output()
-                    .await?
+            let cmd_str = args["command"].as_str().unwrap_or("");
+            let out = match run_shell_command(cmd_str, workspace).await {
+                Ok(s) => s,
+                Err(e) => e,
             };
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let combined = format!(
-                "exit_code: {}\n{}{}",
-                out.status.code().unwrap_or(-1),
-                stdout,
-                if stderr.is_empty() { String::new() } else { format!("\nSTDERR:\n{}", stderr) }
-            );
-            Ok(combined.chars().take(24_000).collect())
+            ToolExecResult { output: out, file_change: None }
         }
-        other => anyhow::bail!("Unknown tool: {}", other),
+        other => ToolExecResult {
+            output: format!("Unknown tool '{}'", other),
+            file_change: None,
+        },
     }
 }

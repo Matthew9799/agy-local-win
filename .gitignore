@@ -6,5 +6,5 @@
 *.log
 .env
 data/
-models/
+/models/
 engines/
