@@ -97,6 +97,18 @@ pub fn normalize_url_cmp(url: &str) -> String {
     s
 }
 
+/// Strip a trailing leaked tool-call fragment (`<tool_call>` / `<function=`) from
+/// streamed accumulated content so `content_sync` sends the cleaned text (web parity).
+fn strip_leaked_tool_call_text(content: &mut String) {
+    let low = content.to_ascii_lowercase();
+    let pos = low.rfind("<tool_call>").or_else(|| low.rfind("<function="));
+    if let Some(pos) = pos {
+        content.truncate(pos);
+        let trimmed_len = content.trim_end().len();
+        content.truncate(trimmed_len);
+    }
+}
+
 /// Rough token estimate for a chat-completions message list (ported from agy-local-web).
 fn estimate_messages_tokens(messages: &[serde_json::Value]) -> usize {
     let chars: usize = messages
@@ -989,6 +1001,7 @@ impl AgentRuntime {
         let mut length_retries = 0u8;
         let mut bg_wait_retries = 0u8;
         let mut holistic_retries = 0u8;
+        let mut leaked_retries = 0u8;
         let mut active_bg_cmds: HashMap<String, String> = HashMap::new();
         let mut completed_naturally = false;
         let mut loop_error: Option<String> = None;
@@ -1317,6 +1330,7 @@ impl AgentRuntime {
             if round_tool_calls.is_empty() {
                 let (clean_text, leaked_calls) = extract_leaked_tool_calls(&round_text);
                 if !leaked_calls.is_empty() {
+                    let synced_len = round_text.chars().count();
                     let mut idx = 0usize;
                     for lc in leaked_calls {
                         let fname = lc["function"]["name"].as_str().unwrap_or("tool").to_string();
@@ -1330,10 +1344,45 @@ impl AgentRuntime {
                         round_tool_calls.insert(idx, (tid, fname, fargs.to_string()));
                         idx += 1;
                     }
+                    // v5.0.5: the raw (leaky) round_text was already streamed into
+                    // acc_text; swap its tail for the cleaned version and content_sync.
+                    let n = acc_text.chars().count();
+                    let drop = synced_len.min(n);
+                    if drop >= n {
+                        acc_text.clear();
+                    } else if drop > 0 {
+                        let byte_start = acc_text.char_indices().rev().nth(drop - 1).map(|(i, _)| i).unwrap_or(0);
+                        acc_text.drain(byte_start..);
+                    }
+                    acc_text.push_str(&clean_text);
                     round_text = clean_text;
+                    turn.emit("content_sync", json!({"content": acc_text})).await;
                     if !round_text.is_empty() {
                         acc_segments.push(json!({"type": "text", "text": round_text}));
                         turn.emit("text", json!({"delta": round_text})).await;
+                    }
+                }
+            }
+
+            // v5.0.5: truncated/unclosed leaked call — nudge the model to re-issue
+            // the tool call natively (up to 3 times) instead of executing it as text.
+            if round_tool_calls.is_empty() {
+                if let Some(leaked) = detect_leaked_tool_call(&round_text) {
+                    if leaked_retries < 3 {
+                        leaked_retries += 1;
+                        prune_old_tool_outputs(&mut messages_payload, max_ctx_tokens * 55 / 100);
+                        strip_leaked_tool_call_text(&mut acc_text);
+                        let synced = acc_text.clone();
+                        turn.emit("content_sync", json!({"content": synced})).await;
+                        messages_payload.push(json!({
+                            "role": "assistant",
+                            "content": round_text,
+                        }));
+                        messages_payload.push(json!({
+                            "role": "user",
+                            "content": format!("System notice: Your tool call for `{leaked}` was truncated mid-stream or unclosed. Split large changes into smaller separate `{leaked}` calls (1-2 small Target/Replacement chunks per call) and re-issue natively.")
+                        }));
+                        continue;
                     }
                 }
             }

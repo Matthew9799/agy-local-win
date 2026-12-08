@@ -3778,6 +3778,23 @@
               asstMsg.content += delta;
               appendTextDelta(delta);
             }
+          } else if (evName === "content_sync" && typeof payload.content === "string") {
+            // Ported from agy-local-web v5.0.5: backend recovered leaked tool-call text
+            // mid-stream; replace visible content with the cleaned version.
+            asstMsg.content = payload.content;
+            const lastSeg = asstMsg.segments[asstMsg.segments.length - 1];
+            if (lastSeg && lastSeg.type === "text") {
+              lastSeg.text = String(lastSeg.text || "").replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, "").trimEnd();
+              if (!lastSeg.text && activeTextEl && activeTextEl.isConnected) {
+                activeTextEl.remove();
+                activeTextEl = null;
+                asstMsg.segments.pop();
+              } else if (activeTextEl && activeTextEl.isConnected) {
+                activeTextEl.dataset.frozenCount = "0";
+                activeTextEl.innerHTML = "";
+                flushTextRender(false);
+              }
+            }
           } else if (evName === "tool_call") {
             if (!asstMsg.tools.some((t) => t.id === payload.id)) {
               asstMsg.tools.push(payload);
