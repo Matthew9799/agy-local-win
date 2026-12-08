@@ -42,7 +42,7 @@ pub fn normalize_steps(raw: &serde_json::Value) -> Vec<PlanStep> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for item in arr {
+    for item in arr.iter().take(12) {
         let title = item["title"]
             .as_str()
             .or_else(|| item["step"].as_str())
@@ -77,6 +77,109 @@ pub fn normalize_steps(raw: &serde_json::Value) -> Vec<PlanStep> {
         }
     }
     out
+}
+
+pub fn step_to_json(s: &PlanStep) -> serde_json::Value {
+    serde_json::json!({ "title": s.title, "status": s.status })
+}
+
+/// Preserve full task plan rows across partial `update_steps` calls.
+///
+/// Ported from agy-local-web v5.0.3: when the model sends only a subset of the
+/// plan (e.g. a single status flip), merge it into the existing plan instead of
+/// erasing upcoming/pending and already-done rows. Titles are matched exactly
+/// (whitespace-normalized) or fuzzily (prefix/substring or >=50% word overlap).
+pub fn merge_steps(existing: &[PlanStep], incoming: &[PlanStep]) -> Vec<PlanStep> {
+    if existing.is_empty() {
+        return incoming.to_vec();
+    }
+    if incoming.is_empty() {
+        return existing.to_vec();
+    }
+
+    let norm_key = |s: &str| -> String {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase()
+    };
+    let find_match = |title: &str, pool: &[PlanStep]| -> Option<usize> {
+        let k = norm_key(title);
+        if let Some(i) = pool.iter().position(|p| norm_key(&p.title) == k) {
+            return Some(i);
+        }
+        // Fuzzy match for minor rewording (prefix/substring or >=60% word overlap)
+        let words: std::collections::HashSet<&str> = k.split_whitespace().collect();
+        pool.iter().position(|p| {
+            let pk = norm_key(&p.title);
+            if pk.len() >= 6 && k.len() >= 6 && (pk.contains(&k) || k.contains(&pk)) {
+                return true;
+            }
+            let pw: std::collections::HashSet<&str> = pk.split_whitespace().collect();
+            if words.is_empty() || pw.is_empty() {
+                return false;
+            }
+            let shared = words.intersection(&pw).count();
+            shared * 2 >= words.len().max(pw.len())
+        })
+    };
+
+    let matched = incoming
+        .iter()
+        .filter(|inc| find_match(&inc.title, existing).is_some())
+        .count();
+
+    // If caller sent the complete/expanded list (>= existing length), use it directly.
+    if incoming.len() >= existing.len() && (matched > 0 || incoming.len() >= 2) {
+        return incoming.iter().take(12).cloned().collect();
+    }
+    // Partial update with no recognizable rows: prefer the fresh list when substantial.
+    if matched == 0 && incoming.len() >= 2 {
+        return incoming.iter().take(12).cloned().collect();
+    }
+
+    let mut merged = existing.to_vec();
+    let mut active_idx: Option<usize> = None;
+    for inc in incoming {
+        let title = inc.title.as_str();
+        let st = inc.status.as_str();
+        if let Some(idx) = find_match(title, &merged) {
+            merged[idx].status = st.to_string();
+            if !title.is_empty() {
+                merged[idx].title = title.to_string();
+            }
+            if st == "in_progress" {
+                active_idx = Some(idx);
+            }
+        } else if matched == 0 && incoming.len() == 1 {
+            // Single-step unlabeled rename/update applies to current active or first non-done step
+            let target_idx = merged
+                .iter()
+                .position(|s| s.status == "in_progress")
+                .or_else(|| merged.iter().position(|s| s.status == "pending"));
+            if let Some(idx) = target_idx {
+                merged[idx].status = st.to_string();
+                if st == "in_progress" {
+                    active_idx = Some(idx);
+                }
+            }
+        } else if merged.len() < 12 {
+            merged.push(inc.clone());
+            if st == "in_progress" {
+                active_idx = Some(merged.len() - 1);
+            }
+        }
+    }
+
+    if let Some(a_idx) = active_idx {
+        for (i, item) in merged.iter_mut().enumerate() {
+            if item.status == "in_progress" && i != a_idx {
+                item.status = if i < a_idx { "done" } else { "pending" }.to_string();
+            }
+        }
+    }
+    merged.truncate(12);
+    merged
 }
 
 /// Convert any leftover `in_progress` / `pending` steps to `done` (or `failed` on error) when turn finishes.
@@ -120,12 +223,13 @@ pub fn openai_tool_definitions() -> Vec<serde_json::Value> {
             "type": "function",
             "function": {
                 "name": "update_steps",
-                "description": "Update live checklist steps visible to the user (call with all steps).",
+                "description": "Show or update the full live task card for all stages of your plan. ALWAYS pass the complete ordered list of ALL steps (including already `done`, current `in_progress`, and remaining `pending` steps) on every call — never omit remaining `pending` or completed steps.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "steps": {
                             "type": "array",
+                            "description": "The COMPLETE ordered plan array (always include every done, in_progress, and upcoming pending step).",
                             "items": {
                                 "type": "object",
                                 "properties": {

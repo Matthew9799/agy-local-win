@@ -1,5 +1,8 @@
 use agy_local_win::{
-    agent::parse_title_and_summary,
+    agent::{
+        format_clean_chat_title, parse_chat_meta_tag, parse_title_and_summary, strip_thinking_blocks,
+        StreamMetaParser,
+    },
     auth,
     config::{AppConfig, EngineConfig},
     db::Database,
@@ -12,7 +15,7 @@ use agy_local_win::{
     skills,
     tools::{
         detect_leaked_tool_call, execute_tool, finalize_steps, is_spurious_cancel_chunk,
-        normalize_steps,
+        merge_steps, normalize_steps, PlanStep,
     },
 };
 use axum::{
@@ -796,4 +799,132 @@ async fn test_model_path_stripping_server_probing_and_llm_sidebar_summary() {
     assert_eq!(sum_resp.status(), StatusCode::OK);
     let sum_v: Value = serde_json::from_slice(&axum::body::to_bytes(sum_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
     assert_eq!(sum_v["summary"], "Resolved serial baud rate drift by aligning UART framing.");
+}
+
+#[test]
+fn test_stream_meta_parser_and_title_helpers() {
+    // Title-Case normalization with technical acronyms
+    assert_eq!(format_clean_chat_title("run docker ffmpeg version."), "Run Docker FFmpeg Version");
+    assert_eq!(format_clean_chat_title("uninstall unsloth and daemon"), "Uninstall Unsloth And Daemon");
+    assert_eq!(format_clean_chat_title("web server access troubleshooting"), "Web Server Access Troubleshooting");
+    assert_eq!(format_clean_chat_title("install sportarr docker container"), "Install Sportarr Docker Container");
+    assert_eq!(format_clean_chat_title("Install Sportarr Docker Container"), "Install Sportarr Docker Container");
+    assert_eq!(format_clean_chat_title("title: check gpu rocm drivers:"), "Check GPU ROCm Drivers");
+    assert_eq!(format_clean_chat_title("\"docker compose up\""), "Docker Compose Up");
+
+    // Thinking blocks are stripped from title text before formatting
+    assert_eq!(
+        strip_thinking_blocks("<think>internal deliberation</think>\nRun Cargo Check"),
+        "Run Cargo Check"
+    );
+    assert_eq!(strip_thinking_blocks("all good <think>unclosed tail"), "all good");
+
+    // Legacy CHAT_META payload keeps title + summary split
+    let (t, s) = parse_chat_meta_tag("title=\"web server access troubleshooting\" | summary=\"Ignored\"");
+    assert_eq!(t, "Web Server Access Troubleshooting");
+    assert_eq!(s, "Ignored");
+
+    // Plain text must flush immediately on first non-`[` token with zero buffering
+    let mut plain = StreamMetaParser::new(true);
+    let (m0, v0) = plain.push("Hello ");
+    assert!(m0.is_none());
+    assert_eq!(v0, "Hello ");
+    let (m1, v1) = plain.push("world");
+    assert!(m1.is_none());
+    assert_eq!(v1, "world");
+
+    // Split [[CHAT_TITLE: ...]] across arbitrary chunk boundaries + leading whitespace/newline
+    let mut tagged = StreamMetaParser::new(true);
+    for ch in ["  [", "[CHAT_", "TITLE: run docker ", "ffmpeg version", "]]\nActual ", "answer"] {
+        let (meta, vis) = tagged.push(ch);
+        if ch.contains("Actual") {
+            let (t, s) = meta.expect("expected parsed title when ]] arrives");
+            assert_eq!(t, "Run Docker FFmpeg Version");
+            assert_eq!(s, "");
+            assert_eq!(vis, "Actual ");
+        } else if ch == "answer" {
+            assert!(meta.is_none());
+            assert_eq!(vis, "answer");
+        } else {
+            assert!(meta.is_none());
+            assert!(vis.is_empty());
+        }
+    }
+    assert!(tagged.finish().is_empty());
+
+    // Legacy [[CHAT_META: ...]] also still parses & strips cleanly without emitting description
+    let mut legacy = StreamMetaParser::new(true);
+    let (lm, lv) = legacy.push("[[CHAT_META: title=\"web server access troubleshooting\" | summary=\"Ignored\"]]\nOK");
+    assert_eq!(lm.unwrap().0, "Web Server Access Troubleshooting");
+    assert_eq!(lv, "OK");
+
+    // Malformed / short bracket is flushed cleanly on finish
+    let mut short = StreamMetaParser::new(true);
+    assert_eq!(short.push("[").1, "");
+    assert_eq!(short.finish(), "[");
+
+    // Disabled parser passes everything through untouched
+    let mut off = StreamMetaParser::new(false);
+    let (m, v) = off.push("[[CHAT_TITLE: hidden title]]\nvisible");
+    assert!(m.is_none());
+    assert_eq!(v, "[[CHAT_TITLE: hidden title]]\nvisible");
+}
+
+#[test]
+fn test_merge_steps_preserves_full_plan_across_partial_updates() {
+    let existing = normalize_steps(&json!([
+        {"title": "Inspect Repositories", "status": "done"},
+        {"title": "Port Backend Features", "status": "done"},
+        {"title": "Run Test Suites", "status": "in_progress"},
+        {"title": "Build And Verify Release", "status": "pending"},
+        {"title": "Tag Updated Release", "status": "pending"}
+    ]));
+
+    // Partial status flip (single row) must not erase other rows
+    let merged = merge_steps(&existing, &normalize_steps(&json!([
+        {"title": "Run Test Suites", "status": "done"}
+    ])));
+    assert_eq!(merged.len(), 5, "partial flip must preserve all rows");
+    let idx = merged.iter().position(|s| s.title == "Run Test Suites").unwrap();
+    assert_eq!(merged[idx].status, "done");
+
+    // Reordered incoming rows are re-anchored to their existing positions
+    let reordered = merge_steps(&merged, &normalize_steps(&json!([
+        {"title": "Tag Updated Release", "status": "in_progress"},
+        {"title": "Run Test Suites", "status": "done"}
+    ])));
+    assert_eq!(reordered.len(), 5);
+    let pos_tag = reordered.iter().position(|s| s.title == "Tag Updated Release").unwrap();
+    let pos_test = reordered.iter().position(|s| s.title == "Run Test Suites").unwrap();
+    assert_eq!(reordered[pos_test].status, "done");
+    assert_eq!(reordered[pos_tag].status, "in_progress");
+    assert_eq!(pos_tag, reordered.len() - 1, "row must stay anchored at its original slot");
+
+    // Exactly one in_progress at a time: marking another active flips the previous to pending
+    let dual = merge_steps(&reordered, &normalize_steps(&json!([
+        {"title": "Build And Verify Release", "status": "in_progress"}
+    ])));
+    let active: Vec<&PlanStep> = dual.iter().filter(|s| s.status == "in_progress").collect();
+    assert_eq!(active.len(), 1, "merge must not leave two active rows");
+    assert_eq!(active[0].title, "Build And Verify Release");
+
+    // Fuzzy title rewording matches the same row; web semantics rename the matched row
+    let fuzzy = merge_steps(&dual, &normalize_steps(&json!([
+        {"title": "build verify release", "status": "done"}
+    ])));
+    assert_eq!(fuzzy.len(), 5, "fuzzy match must not duplicate a row");
+    let fidx = fuzzy.iter().position(|s| s.title == "build verify release").unwrap();
+    assert_eq!(fuzzy[fidx].status, "done");
+
+    // Single unmatched step targets the first pending row: status flips, title is preserved
+    let extended = merge_steps(&fuzzy, &normalize_steps(&json!([
+        {"title": "Ship Release Notes", "status": "in_progress"}
+    ])));
+    assert_eq!(extended.len(), 5, "unmatched single step must not append a row");
+    assert_eq!(extended[4].title, "Tag Updated Release", "single-step update keeps the matched row title");
+    assert_eq!(extended[4].status, "in_progress", "first pending row becomes active");
+    let active2: Vec<&PlanStep> = extended.iter().filter(|s| s.status == "in_progress").collect();
+    assert_eq!(active2.len(), 1, "merge must not leave two active rows");
+    assert_eq!(merge_steps(&[], &existing).len(), 5);
+    assert_eq!(merge_steps(&existing, &[]).len(), 5);
 }

@@ -28,6 +28,12 @@
     undo: '<path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/>',
     message: '<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/>',
     trash: '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>',
+    "git-branch": '<line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
+    database: '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/>',
+    package: '<path d="M16.5 9.4 7.55 4.24"/><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.29 7 12 12 20.71 7"/><line x1="12" y1="22" x2="12" y2="12"/>',
+    cpu: '<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2M9 2v2M15 20v2M9 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/>',
+    "list-checks": '<path d="m3 7 2 2 4-4"/><path d="m3 17 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/>',
+    activity: '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
   };
 
   function iconSvg(name, cls = "") {
@@ -907,6 +913,20 @@
     return `${Math.floor(diffSec / 86400)}d`;
   }
 
+  const _metaFlashCids = new Map();
+  function markConvMetaUpdated(cid) {
+    if (!cid) return;
+    const expiry = Date.now() + 1400;
+    _metaFlashCids.set(cid, expiry);
+    setTimeout(() => {
+      if (_metaFlashCids.get(cid) === expiry) {
+        _metaFlashCids.delete(cid);
+        const row = document.querySelector(`.conv-item[data-conv-id="${CSS?.escape ? CSS.escape(cid) : cid}"]`);
+        if (row) row.classList.remove("is-meta-updated");
+      }
+    }, 1450);
+  }
+
   function syncTopbarTitle() {
     const el = $("topbar-conv-title");
     if (!el) return;
@@ -917,15 +937,16 @@
   function renderConvRow(c) {
     const item = document.createElement("div");
     const isActive = c.id === state.activeConvId;
-    item.className = "conv-item" + (isActive ? " active" : "") + (c.running ? " is-running" : "");
+    const isMetaUpdated = (_metaFlashCids.get(c.id) || 0) > Date.now();
+    item.dataset.convId = c.id;
+    item.className = "conv-item" + (isActive ? " active" : "") + (c.running ? " is-running" : "") + (isMetaUpdated ? " is-meta-updated" : "");
     const age = formatCompactAge(c.updated_at || c.created_at);
     const rightMeta = c.running
       ? `<span class="conv-blue-dot" title="Running"></span>`
       : `<span class="conv-age">${escapeHtml(age)}</span>`;
     item.innerHTML = `
       <div class="conv-info">
-        <div class="conv-title">${c.pinned ? `<span class="conv-pin-ico">${iconSvg("pin", "agy-ic-xs")}</span>` : ""}${escapeHtml(c.title)}</div>
-        ${c.summary ? `<div class="conv-summary" title="${escapeHtml(c.summary)}">${escapeHtml(c.summary)}</div>` : ""}
+        <div class="conv-title" title="${escapeHtml(c.title)}">${c.pinned ? `<span class="conv-pin-ico">${iconSvg("pin", "agy-ic-xs")}</span>` : ""}${escapeHtml(c.title)}</div>
       </div>
       <div class="conv-right">${rightMeta}</div>
       <div class="conv-actions">
@@ -1357,6 +1378,10 @@
         conversations: state.conversations.slice(0, 30),
         activeConvId: state.activeConvId,
         messages: state.messages.slice(-20),
+        mcpCatalog: state.mcpCatalog || [],
+        personas: state.personas || [],
+        workspaces: state.workspaces || [],
+        connection: state.connection || null,
       };
       localStorage.setItem("agy_boot_cache_v1", JSON.stringify(snap));
     } catch {}
@@ -1368,6 +1393,22 @@
       if (!raw) return false;
       const snap = JSON.parse(raw);
       if (!snap || !snap.conversations?.length || Date.now() - (snap.ts || 0) > 86400000) return false;
+      if (Array.isArray(snap.mcpCatalog) && snap.mcpCatalog.length) {
+        state.mcpCatalog = snap.mcpCatalog;
+        renderMcpList();
+      }
+      if (Array.isArray(snap.personas) && snap.personas.length) {
+        state.personas = snap.personas;
+        populatePersonas();
+      }
+      if (Array.isArray(snap.workspaces) && snap.workspaces.length) {
+        state.workspaces = snap.workspaces;
+        populateWorkspaces();
+      }
+      if (snap.connection) {
+        state.connection = snap.connection;
+        applyProviderChrome(snap.connection.type, snap.connection.label);
+      }
       state.conversations = snap.conversations;
       const desiredCid = getInitialConvId();
       if (!desiredCid || desiredCid === snap.activeConvId) {
@@ -2052,6 +2093,10 @@
     if (["png", "jpg", "jpeg", "webp", "gif", "svg", "ico", "bmp"].includes(ext)) {
       return wrap("ft-img", '<rect x="2" y="2.5" width="12" height="11" rx="2" stroke="#F472B6" stroke-width="1.4" fill="none"/><circle cx="5.6" cy="5.8" r="1.2" fill="#F472B6"/><path d="M2.6 11.4 6 8.2l2.6 2.4 2-1.8 2.8 2.6" stroke="#F472B6" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>');
     }
+    // Build / manifest files
+    if (base === "makefile" || base === "cmakelists.txt" || base === "cargo.toml" || base === "cargo.lock" || base === "package.json" || base === "package-lock.json") {
+      return iconSvg("package", "agy-ic-xs agy-ic-amber");
+    }
     // Go / Rust / C / C++ / Java / Ruby / PHP / Swift
     if (["go", "rs", "c", "cpp", "cc", "h", "hpp", "java", "kt", "rb", "php", "swift"].includes(ext)) {
       const col = ext === "rs" ? "#FB923C" : ext === "go" ? "#38BDF8" : ext === "rb" ? "#F87171" : "#818CF8";
@@ -2136,6 +2181,138 @@
     }
   }
 
+  // --- Ported from agy-local-web v5: shell command humanization + icon inference ---
+  const SHELL_FILE_EXT_RE = /(?:^|[\s"'`=])([^\s"'`;|&<>]+\.(?:rs|py|pyi|js|mjs|cjs|jsx|ts|tsx|html|htm|xml|css|scss|less|json|jsonc|jsonl|ya?ml|toml|ini|cfg|conf|env|sh|bash|zsh|fish|ps1|md|txt|log|sql|sqlite3?|db|go|c|cpp|cc|h|hpp|java|kt|rb|php|swift|png|jpe?g|webp|gif|svg))(?=$|[\s"'`:;|&,])/i;
+  const SHELL_SPECIAL_FILE_RE = /(?:^|[\s"'`=/])(Dockerfile(?:\.[^\s"'`]+)?|docker-compose(?:\.ya?ml)?|Cargo\.(?:toml|lock)|package(?:-lock)?\.json|Makefile|\.gitignore)(?=$|[\s"'`:;|&,])/i;
+
+  function extractFileRefFromCommand(cmd) {
+    const s = String(cmd || "");
+    const sp = s.match(SHELL_SPECIAL_FILE_RE);
+    if (sp && sp[1]) return sp[1];
+    const m = s.match(SHELL_FILE_EXT_RE);
+    if (m && m[1] && !/^https?:\/\//i.test(m[1]) && !m[1].startsWith("-")) {
+      return m[1];
+    }
+    return "";
+  }
+
+  function unwrapShellSegment(raw) {
+    let cur = String(raw || "").trim();
+    // Skip trivial leading navigation/env setup in chained commands (e.g. "export PATH=... && cd /foo && cargo test")
+    const parts = cur.split(/\s*(?:&&|;)\s*/).filter(Boolean);
+    for (const part of parts) {
+      let p = part.trim();
+      while (/^(?:export\s+[A-Za-z_][A-Za-z0-9_]*=[^\s]+|[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]*)|env|sudo|nohup|time)\s+/.test(p)) {
+        p = p.replace(/^(?:export\s+[A-Za-z_][A-Za-z0-9_]*=[^\s]+|[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]*)|env|sudo|nohup|time)\s+/, "").trim();
+      }
+      if (/^(?:cd|pushd|set|ulimit)\b/.test(p)) continue;
+      if (p) return p;
+    }
+    return cur;
+  }
+
+  function shortBaseName(p) {
+    return String(p || "").replace(/\/+$/, "").split("/").pop() || "";
+  }
+
+  const SHELL_OP_TABLE = [
+    { re: /^git\s+status\b/i, runVerb: "Checking Git status", doneVerb: "Checked Git status", ico: () => iconSvg("git-branch", "agy-ic-xs agy-ic-amber"), desc: () => "working tree" },
+    { re: /^git\s+diff\b/i, runVerb: "Reviewing Git diff", doneVerb: "Reviewed Git diff", ico: (f) => f ? fileIconForPath(f) : iconSvg("git-branch", "agy-ic-xs agy-ic-amber"), desc: (f) => f ? shortBaseName(f) : "changes" },
+    { re: /^git\s+(?:log|show)\b/i, runVerb: "Inspecting Git history", doneVerb: "Inspected Git history", ico: () => iconSvg("git-branch", "agy-ic-xs agy-ic-blue"), desc: () => "commit history" },
+    { re: /^git\s+(?:add|stage)\b/i, runVerb: "Staging Git changes", doneVerb: "Staged Git changes", ico: (f) => f ? fileIconForPath(f) : iconSvg("git-branch", "agy-ic-xs agy-ic-emerald"), desc: (f) => f ? shortBaseName(f) : "files" },
+    { re: /^git\s+commit\b/i, runVerb: "Committing changes", doneVerb: "Committed changes", ico: () => iconSvg("git-branch", "agy-ic-xs agy-ic-emerald"), desc: () => "Git commit" },
+    { re: /^git\s+push\b/i, runVerb: "Pushing branch", doneVerb: "Pushed branch", ico: () => iconSvg("git-branch", "agy-ic-xs agy-ic-emerald"), desc: () => "remote repository" },
+    { re: /^git\s+(?:pull|fetch)\b/i, runVerb: "Syncing Git", doneVerb: "Synced Git", ico: () => iconSvg("git-branch", "agy-ic-xs agy-ic-blue"), desc: () => "remote repository" },
+    { re: /^git\s+(?:checkout|switch|branch|merge|rebase)\b/i, runVerb: "Managing Git branch", doneVerb: "Managed Git branch", ico: () => iconSvg("git-branch", "agy-ic-xs agy-ic-accent"), desc: (f, seg) => seg.split(/\s+/).slice(1, 3).join(" ") },
+    { re: /^git\s+clone\b/i, runVerb: "Cloning repository", doneVerb: "Cloned repository", ico: () => iconSvg("git-branch", "agy-ic-xs agy-ic-blue"), desc: () => "repository" },
+    { re: /^git\b/i, runVerb: "Running Git", doneVerb: "Git", ico: (f) => f ? fileIconForPath(f) : iconSvg("git-branch", "agy-ic-xs agy-ic-amber") },
+
+    { re: /^docker\s+(?:compose\s+)?(?:up|build|rebuild)\b/i, runVerb: "Deploying Docker", doneVerb: "Deployed Docker", ico: () => fileIconForPath("Dockerfile"), desc: () => "containers" },
+    { re: /^docker\s+(?:compose\s+)?(?:ps|stats|top|inspect)\b/i, runVerb: "Inspecting containers", doneVerb: "Inspected containers", ico: () => fileIconForPath("Dockerfile"), desc: () => "Docker status" },
+    { re: /^docker\s+(?:compose\s+)?logs\b/i, runVerb: "Reading container logs", doneVerb: "Read container logs", ico: () => fileIconForPath("Dockerfile"), desc: () => "Docker logs" },
+    { re: /^docker\b/i, runVerb: "Running Docker", doneVerb: "Docker", ico: () => fileIconForPath("Dockerfile") },
+
+    { re: /^cargo\s+test\b/i, runVerb: "Running Rust tests", doneVerb: "Ran Rust tests", ico: () => fileIconForPath("main.rs"), desc: () => "cargo test" },
+    { re: /^cargo\s+(?:check|clippy)\b/i, runVerb: "Checking Rust code", doneVerb: "Checked Rust code", ico: () => fileIconForPath("main.rs"), desc: (f, seg) => seg.split(/\s+/).slice(0, 2).join(" ") },
+    { re: /^cargo\s+(?:build|run)\b/i, runVerb: "Building Rust crate", doneVerb: "Built Rust crate", ico: () => fileIconForPath("main.rs"), desc: () => "cargo build" },
+    { re: /^(?:py\.test|pytest)\b|^python3?\s+-m\s+pytest\b/i, runVerb: "Running Python tests", doneVerb: "Ran Python tests", ico: (f) => fileIconForPath(f || "test.py"), desc: (f) => f ? shortBaseName(f) : "pytest suite" },
+    { re: /^(?:python3?|uv\s+run\s+python3?)\b/i, runVerb: "Running Python", doneVerb: "Ran Python", ico: (f) => fileIconForPath(f || "script.py"), desc: (f) => f ? shortBaseName(f) : "Python script" },
+    { re: /^npm\s+test\b|^node\s+--test\b/i, runVerb: "Running JS tests", doneVerb: "Ran JS tests", ico: (f) => fileIconForPath(f || "app.js"), desc: (f) => f ? shortBaseName(f) : "test suite" },
+    { re: /^(?:npm|pnpm|yarn|bun|npx)\b/i, runVerb: "Running Node task", doneVerb: "Ran Node task", ico: (f) => fileIconForPath(f || "package.json") },
+    { re: /^(?:pip3?|uv\s+pip)\b/i, runVerb: "Managing packages", doneVerb: "Managed packages", ico: () => iconSvg("package", "agy-ic-xs agy-ic-blue") },
+    { re: /^(?:make|cmake|ninja)\b/i, runVerb: "Building project", doneVerb: "Built project", ico: () => iconSvg("package", "agy-ic-xs agy-ic-amber") },
+
+    { re: /^(?:cat|head|tail|less|bat|nl|view)\b/i, runVerb: "Inspecting file", doneVerb: "Inspected file", ico: (f) => f ? fileIconForPath(f) : iconSvg("file-text", "agy-ic-xs agy-ic-muted"), desc: (f) => shortBaseName(f) },
+    { re: /^(?:sed\s+-i|awk|tee)\b/i, runVerb: "Updating file", doneVerb: "Updated file", ico: (f) => f ? fileIconForPath(f) : iconSvg("file-edit", "agy-ic-xs agy-ic-amber"), desc: (f) => shortBaseName(f) },
+    { re: /^(?:grep|rg|ag|ack)\b/i, runVerb: "Searching files", doneVerb: "Searched files", ico: (f) => f ? fileIconForPath(f) : iconSvg("search", "agy-ic-xs agy-ic-blue"), desc: (f) => shortBaseName(f) },
+    { re: /^(?:ls|ll|la|tree|stat|du|wc|file)\b/i, runVerb: "Inspecting directory", doneVerb: "Inspected directory", ico: (f) => f ? fileIconForPath(f) : iconSvg("folder", "agy-ic-xs agy-ic-amber"), desc: (f) => shortBaseName(f) },
+    { re: /^(?:find|fd)\b/i, runVerb: "Scanning files", doneVerb: "Scanned files", ico: (f) => f ? fileIconForPath(f) : iconSvg("search", "agy-ic-xs agy-ic-blue") },
+    { re: /^(?:cp|rsync)\b/i, runVerb: "Copying files", doneVerb: "Copied files", ico: (f) => f ? fileIconForPath(f) : iconSvg("folder", "agy-ic-xs agy-ic-blue"), desc: (f) => shortBaseName(f) },
+    { re: /^mv\b/i, runVerb: "Moving file", doneVerb: "Moved file", ico: (f) => f ? fileIconForPath(f) : iconSvg("folder", "agy-ic-xs agy-ic-amber"), desc: (f) => shortBaseName(f) },
+    { re: /^rm(?:dir)?\b/i, runVerb: "Deleting file", doneVerb: "Deleted file", ico: (f) => f ? fileIconForPath(f) : iconSvg("trash", "agy-ic-xs agy-ic-red"), desc: (f) => shortBaseName(f) },
+    { re: /^(?:mkdir|touch)\b/i, runVerb: "Creating path", doneVerb: "Created path", ico: (f) => f ? fileIconForPath(f) : iconSvg("folder", "agy-ic-xs agy-ic-emerald") },
+    { re: /^(?:chmod|chown)\b/i, runVerb: "Updating permissions", doneVerb: "Updated permissions", ico: () => iconSvg("lock", "agy-ic-xs agy-ic-amber") },
+    { re: /^(?:tar|unzip|zip|gzip|gunzip)\b/i, runVerb: "Archiving files", doneVerb: "Archived files", ico: () => iconSvg("package", "agy-ic-xs agy-ic-amber") },
+
+    { re: /^(?:systemctl|service|journalctl)\b/i, runVerb: "Checking service", doneVerb: "Checked service", ico: () => iconSvg("activity", "agy-ic-xs agy-ic-blue") },
+    { re: /^(?:curl|wget|http)\b/i, runVerb: "Fetching endpoint", doneVerb: "Fetched endpoint", ico: (f) => f ? fileIconForPath(f) : iconSvg("globe", "agy-ic-xs agy-ic-blue") },
+    { re: /^(?:sqlite3|psql|mysql)\b/i, runVerb: "Querying database", doneVerb: "Queried database", ico: () => fileIconForPath("db.sqlite") },
+    { re: /^(?:ps|top|htop|free|df|uptime|uname|nvidia-smi|rocm-smi|pgrep|ss|lsof)\b/i, runVerb: "Checking system", doneVerb: "Checked system", ico: () => iconSvg("cpu", "agy-ic-xs agy-ic-blue") },
+    { re: /^(?:ssh|scp)\b/i, runVerb: "Remote command", doneVerb: "Remote command", ico: () => iconSvg("terminal", "agy-ic-xs agy-ic-emerald") },
+  ];
+
+  function describeShellCommand(rawCmd, running, explicitSummary = "") {
+    const clean = String(rawCmd || "").trim().replace(/\s+/g, " ");
+    const seg = unwrapShellSegment(clean);
+    const fileRef = extractFileRefFromCommand(clean);
+    const shortCmd = clean ? (clean.length > 68 ? clean.slice(0, 65) + "…" : clean) : "shell command";
+    const summaryText = String(explicitSummary || "").trim();
+
+    for (const rule of SHELL_OP_TABLE) {
+      if (rule.re.test(seg)) {
+        const verb = running ? rule.runVerb : rule.doneVerb;
+        const icon = rule.ico(fileRef, seg);
+        const derived = rule.desc ? rule.desc(fileRef, seg) : "";
+        const target = (summaryText || derived || shortCmd).slice(0, 72);
+        return { verb, icon, target, lineRange: "" };
+      }
+    }
+
+    return {
+      verb: running ? "Running" : "Ran",
+      icon: fileRef ? fileIconForPath(fileRef) : iconSvg("terminal", "agy-ic-xs agy-ic-emerald"),
+      target: (summaryText || (fileRef ? shortBaseName(fileRef) : "") || shortCmd).slice(0, 72),
+      lineRange: "",
+    };
+  }
+
+  function inferFallbackIcon(name, args, rawPath) {
+    if (rawPath) return fileIconForPath(rawPath);
+    const low = String(name || "").toLowerCase();
+    const url = String(args?.url || args?.Url || args?.URL || "");
+    if (url || low.includes("web") || low.includes("http") || low.includes("fetch") || low.includes("url")) {
+      return iconSvg("globe", "agy-ic-xs agy-ic-blue");
+    }
+    if (low.includes("search") || low.includes("find") || low.includes("grep") || low.includes("lookup")) {
+      return iconSvg("search", "agy-ic-xs agy-ic-blue");
+    }
+    if (low.includes("sql") || low.includes("db") || low.includes("sqlite") || low.includes("query")) {
+      return iconSvg("database", "agy-ic-xs agy-ic-blue");
+    }
+    if (low.includes("cmd") || low.includes("command") || low.includes("shell") || low.includes("exec") || low.includes("bash")) {
+      return iconSvg("terminal", "agy-ic-xs agy-ic-emerald");
+    }
+    if (low.includes("git")) return iconSvg("git-branch", "agy-ic-xs agy-ic-amber");
+    if (low.includes("step") || low.includes("plan")) return iconSvg("list-checks", "agy-ic-xs agy-ic-blue");
+    if (low.includes("mail") || low.includes("email") || low.includes("msg") || low.includes("chat")) {
+      return iconSvg("message", "agy-ic-xs agy-ic-accent");
+    }
+    if (low.includes("image") || low.includes("img") || low.includes("paint") || low.includes("draw")) {
+      return iconSvg("palette", "agy-ic-xs agy-ic-accent");
+    }
+    return iconSvg("bolt", "agy-ic-xs agy-ic-accent");
+  }
+
   function describeActivityTool(t) {
     const n = String(t.name || "").toLowerCase();
     const a = t.args || {};
@@ -2145,12 +2322,6 @@
     const sl = a.StartLine ?? a.start_line;
     const el = a.EndLine ?? a.end_line;
     const lineRange = (sl != null && el != null) ? `#L${sl}-${el}` : (sl != null ? `#L${sl}` : "");
-
-    const cleanCmd = (raw) => {
-      const s = String(raw || "").trim().replace(/\s+/g, " ");
-      if (!s) return "shell command";
-      return s.length > 68 ? s.slice(0, 65) + "…" : s;
-    };
 
     if (n === "view_file" || n === "read_file" || n === "view_file_outline" || n === "view_code_item") {
       return { verb: running ? "Analyzing" : "Analyzed", icon: fileIconForPath(rawPath), target: baseName || rawPath || "file", lineRange };
@@ -2165,17 +2336,54 @@
       return { verb: running ? "Deleting" : "Deleted", icon: fileIconForPath(rawPath), target: baseName || rawPath || "file", lineRange: "" };
     }
     if (n === "run_command" || n === "shell" || n === "bash" || n === "execute_command") {
-      const summary = a.toolSummary ? String(a.toolSummary).trim() : cleanCmd(a.CommandLine || a.command || a.cmd);
-      return { verb: running ? "Running" : "Ran", icon: "", target: summary.slice(0, 72), lineRange: "" };
+      return describeShellCommand(a.CommandLine || a.command || a.cmd, running, a.toolSummary);
     }
-    if (n === "grep_search" || n === "search_dir" || n === "ripgrep" || n === "search_files") {
+    if (n === "command_status") {
+      return {
+        verb: running ? "Checking command" : "Checked command",
+        icon: iconSvg("activity", "agy-ic-xs agy-ic-blue"),
+        target: String(a.CommandId || a.command_id || "background process").slice(0, 72),
+        lineRange: "",
+      };
+    }
+    if (n === "send_command_input") {
+      const term = Boolean(a.Terminate || a.terminate);
+      return {
+        verb: term ? (running ? "Terminating command" : "Terminated command") : (running ? "Sending input" : "Sent input"),
+        icon: iconSvg("terminal", "agy-ic-xs agy-ic-emerald"),
+        target: String(a.CommandId || a.command_id || "process").slice(0, 72),
+        lineRange: "",
+      };
+    }
+    if (n === "grep_search" || n === "search_directory" || n === "search_dir" || n === "ripgrep" || n === "search_files") {
       const q = String(a.Query || a.query || a.pattern || "").trim();
       const scope = baseName ? ` in ${baseName}` : "";
-      return { verb: running ? "Searching" : "Searched", icon: "", target: (q ? `"${q}"${scope}` : (baseName || "workspace")).slice(0, 72), lineRange: "" };
+      const hasExt = baseName.includes(".");
+      return {
+        verb: running ? "Searching" : "Searched",
+        icon: hasExt ? fileIconForPath(rawPath) : iconSvg("search", "agy-ic-xs agy-ic-blue"),
+        target: (q ? `"${q}"${scope}` : (baseName || "workspace")).slice(0, 72),
+        lineRange: "",
+      };
     }
-    if (n === "list_dir" || n === "find_file" || n === "find_by_name" || n === "glob") {
-      const target = String(a.Pattern || a.pattern || baseName || rawPath || "workspace");
-      return { verb: running ? "Listing" : "Listed", icon: "", target: target.slice(0, 72), lineRange: "" };
+    if (n === "list_dir" || n === "list_directory") {
+      const target = String(baseName || rawPath || "workspace");
+      return { verb: running ? "Listing" : "Listed", icon: iconSvg("folder", "agy-ic-xs agy-ic-amber"), target: target.slice(0, 72), lineRange: "" };
+    }
+    if (n === "find_file" || n === "find_by_name" || n === "glob") {
+      const pat = String(a.Pattern || a.pattern || "").trim();
+      const patExt = pat.includes(".") && !pat.endsWith(".");
+      const target = String(pat || baseName || rawPath || "workspace");
+      return {
+        verb: running ? "Finding" : "Found",
+        icon: patExt ? fileIconForPath(pat.replace(/\*/g, "a")) : iconSvg("search", "agy-ic-xs agy-ic-blue"),
+        target: target.slice(0, 72),
+        lineRange: "",
+      };
+    }
+    if (n === "update_steps") {
+      const count = Array.isArray(a.steps) ? `${a.steps.length} steps` : "task plan";
+      return { verb: running ? "Updating plan" : "Updated plan", icon: iconSvg("list-checks", "agy-ic-xs agy-ic-blue"), target: count, lineRange: "" };
     }
     if (n.includes("search_web") || n.includes("web_search") || n.includes("searxng")) {
       const q = String(a.query || a.Query || a.q || "").trim();
@@ -2189,11 +2397,11 @@
     }
     if (n.includes("note_search") || n.includes("memory_search")) {
       const q = String(a.query || a.q || "").trim();
-      return { verb: running ? "Checking notes" : "Checked notes", icon: "", target: (q || "memory").slice(0, 72), lineRange: "" };
+      return { verb: running ? "Checking notes" : "Checked notes", icon: iconSvg("file-text", "agy-ic-xs agy-ic-amber"), target: (q || "memory").slice(0, 72), lineRange: "" };
     }
     if (n.includes("note_store") || n.includes("secret_store")) {
       const k = String(a.title || a.key || a.name || "note").trim();
-      return { verb: running ? "Saving note" : "Saved note", icon: "", target: k.slice(0, 72), lineRange: "" };
+      return { verb: running ? "Saving note" : "Saved note", icon: iconSvg("lock", "agy-ic-xs agy-ic-amber"), target: k.slice(0, 72), lineRange: "" };
     }
     if (n.includes("docker")) {
       const act = n.replace(/^docker[_-]?/, "").replace(/_/g, " ") || "containers";
@@ -2201,20 +2409,20 @@
     }
     if (n.includes("git")) {
       const act = n.replace(/^git[_-]?/, "").replace(/_/g, " ") || "status";
-      return { verb: running ? "Running Git" : "Git", icon: "", target: `${act} ${summarizeToolArgs(t.name, a)}`.trim().slice(0, 72), lineRange: "" };
+      return { verb: running ? "Running Git" : "Git", icon: iconSvg("git-branch", "agy-ic-xs agy-ic-amber"), target: `${act} ${summarizeToolArgs(t.name, a)}`.trim().slice(0, 72), lineRange: "" };
     }
     if (n.includes("email") || n.includes("mail")) {
-      return { verb: running ? "Sending email" : "Email", icon: "", target: String(a.subject || a.to || "message").slice(0, 72), lineRange: "" };
+      return { verb: running ? "Sending email" : "Email", icon: iconSvg("message", "agy-ic-xs agy-ic-accent"), target: String(a.subject || a.to || "message").slice(0, 72), lineRange: "" };
     }
     if (n.includes("schedule")) {
       return { verb: running ? "Scheduling" : "Scheduled", icon: iconSvg("clock", "agy-ic-xs agy-ic-muted"), target: String(a.Prompt || a.name || "task").slice(0, 72), lineRange: "" };
     }
-    // Generic MCP / custom tool: convert snake_case to readable phrase
-    const humanVerb = n.replace(/^[a-z0-9-]+__/, "").replace(/[_-]+/g, " ").replace(/^\w/, (c) => c.toUpperCase());
+    // Generic MCP / custom tool: convert snake_case to readable phrase + inferred icon
+    const humanVerb = n.replace(/^[a-z0-9_-]+__/, "").replace(/[_-]+/g, " ").replace(/^\w/, (c) => c.toUpperCase());
     return {
-      verb: humanVerb || t.name,
-      icon: rawPath ? fileIconForPath(rawPath) : "",
-      target: (baseName || summarizeToolArgs(t.name, a) || "").slice(0, 72),
+      verb: humanVerb || t.name || "Tool",
+      icon: inferFallbackIcon(n, a, rawPath),
+      target: (baseName || summarizeToolArgs(t.name, a) || "operation").slice(0, 72),
       lineRange,
     };
   }
@@ -3223,15 +3431,9 @@
       if (!det) return;
       const titleEl = det.querySelector(":scope > summary .agy-activity-title");
       if (!titleEl) return;
-      const rawP = String((tool.args && (tool.args.Path || tool.args.path || tool.args.file_path || tool.args.AbsolutePath)) || "");
-      const nm = String(tool.name || "").toLowerCase();
-      if (rawP) titleEl.textContent = `Reading ${rawP.split("/").pop()}`;
-      else if (nm === "run_command") {
-        const hint = String((tool.args && (tool.args.toolSummary || tool.args.CommandLine || tool.args.command)) || "command").slice(0, 36);
-        titleEl.textContent = `Ran ${hint}`;
-      } else if (tool.name) {
-        titleEl.textContent = `Ran ${tool.name}`;
-      }
+      const desc = describeActivityTool(tool);
+      const label = [desc.verb, desc.target].filter(Boolean).join(" ").trim();
+      if (label) titleEl.textContent = label.slice(0, 48);
     };
 
     const settleLiveUi = (finalStatus) => {
@@ -3439,10 +3641,22 @@
             if (asstRow && asstMsg.id) asstRow.dataset.msgId = asstMsg.id;
           } else if (evName === "title" && payload.title) {
             const c = state.conversations.find((x) => x.id === cid);
-            if (c) { c.title = payload.title; renderConversations(); }
+            if (c && c.title !== payload.title) {
+              c.title = payload.title;
+              markConvMetaUpdated(cid);
+              saveBootCache();
+              renderConversations();
+            } else if (isActiveConv()) {
+              syncTopbarTitle();
+            }
           } else if (evName === "summary" && payload.summary) {
             const c = state.conversations.find((x) => x.id === cid);
-            if (c && c.summary !== payload.summary) { c.summary = payload.summary; renderConversations(); }
+            if (c && c.summary !== payload.summary) {
+              c.summary = payload.summary;
+              markConvMetaUpdated(cid);
+              saveBootCache();
+              renderConversations();
+            }
           } else if (evName === "status") {
             if (isActiveConv()) {
               $("stream-banner-text").textContent = payload.detail || payload.stage || "Working…";
@@ -3576,7 +3790,8 @@
                 $("compaction-banner").classList.add("hidden");
               }
               const argHint = summarizeToolArgs(payload.name, payload.args);
-              setLiveActivity(`Running tool: ${payload.name}`, argHint);
+              const td = describeActivityTool({ ...payload, status: "running" });
+              setLiveActivity([td.verb, td.target].filter(Boolean).join(" ").trim() || `Running ${payload.name}`, argHint);
             }
           } else if (evName === "tool_result") {
             let idx = payload.id ? asstMsg.tools.findIndex((t) => t.id === payload.id) : -1;
@@ -3598,11 +3813,14 @@
             if (isActiveConv()) {
               const nextRunning = asstMsg.tools.find((t) => t.status === "running");
               if (nextRunning) {
-                setLiveActivity(`Running tool: ${nextRunning.name}`, summarizeToolArgs(nextRunning.name, nextRunning.args));
+                const ntd = describeActivityTool({ ...nextRunning, status: "running" });
+                setLiveActivity([ntd.verb, ntd.target].filter(Boolean).join(" ").trim() || `Running ${nextRunning.name}`, summarizeToolArgs(nextRunning.name, nextRunning.args));
               } else {
-                const doneName = payload.name || (idx >= 0 ? asstMsg.tools[idx].name : "tool");
+                const doneObj = idx >= 0 ? asstMsg.tools[idx] : payload;
+                const dtd = describeActivityTool({ ...doneObj, status: "done" });
+                const doneLabel = [dtd.verb, dtd.target].filter(Boolean).join(" ").trim() || (payload.name || "tool");
                 setLiveActivity(
-                  payload.status === "error" ? `Tool error: ${doneName} · Thinking…` : `Finished ${doneName} · Thinking…`,
+                  payload.status === "error" ? `Error: ${doneLabel} · Thinking…` : `${doneLabel} · Thinking…`,
                 );
               }
             }
@@ -3689,11 +3907,11 @@
       $("messages").appendChild(asstRow);
       scrollToBottom(false);
     } else {
-      asstMsg.content = ""; asstMsg.thoughts = ""; asstMsg.tools = []; asstMsg.segments = []; asstMsg.status = "streaming";
+      asstMsg.status = "streaming";
       if (!asstRow || !asstRow.isConnected) {
         asstRow = $("messages").lastElementChild;
       }
-      if (asstRow && asstRow.isConnected) {
+      if (asstRow && asstRow.isConnected && !asstMsg.content && !asstMsg.thoughts && !(asstMsg.tools && asstMsg.tools.length)) {
         const freshRow = renderMessageNode(asstMsg, state.messages.length - 1);
         asstRow.replaceWith(freshRow);
         asstRow = freshRow;
@@ -3712,12 +3930,13 @@
           $("stream-banner-text").textContent = `Reconnecting to live turn (${attempt}/2)…`;
           await new Promise((r) => setTimeout(r, 900 * attempt));
           if (state.activeConvId !== cid || ac.signal.aborted) break;
-          asstMsg.content = ""; asstMsg.thoughts = ""; asstMsg.tools = []; asstMsg.segments = [];
-          const freshRow = renderMessageNode(asstMsg, state.messages.length - 1);
-          if (asstRow && asstRow.isConnected) { asstRow.replaceWith(freshRow); asstRow = freshRow; }
         }
         const res = await fetch(`/api/conversations/${cid}/stream?gen=${encodeURIComponent(state.turnGen)}`, { credentials: "same-origin", signal: ac.signal });
         if (res.ok && res.body) {
+          // Reset right before replaying authoritative stream frames so there is no blank flicker
+          asstMsg.content = ""; asstMsg.thoughts = ""; asstMsg.tools = []; asstMsg.segments = []; asstMsg.status = "streaming";
+          const freshRow = renderMessageNode(asstMsg, state.messages.length - 1);
+          if (asstRow && asstRow.isConnected) { asstRow.replaceWith(freshRow); asstRow = freshRow; }
           term = await consumeSseResponse(res, cid, asstMsg, null, asstRow);
         }
       }
@@ -7191,7 +7410,10 @@
         if (_sessionEpoch === myEpoch && d && d.running && !state.streaming) reconnectLiveTurn(state.activeConvId);
       }).catch(() => {});
     }, 6000);
-    window.addEventListener("beforeunload", teardownApp, { once: true });
+    window.addEventListener("beforeunload", () => {
+      try { saveBootCache(); } catch {}
+      teardownApp();
+    }, { once: true });
   }
 
   async function init() {

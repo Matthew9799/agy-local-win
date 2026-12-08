@@ -2687,21 +2687,24 @@ body.sidebar-resizing * { pointer-events: none; }
 
 /* Borderless Antigravity conversation rows */
 .conv-list {
-  padding: 4px 8px 12px !important;
-  gap: 2px !important;
+  padding: 8px 10px 16px !important;
+  gap: 6px !important;
 }
 .conv-item {
   position: relative;
   display: flex;
-  align-items: flex-start;
+  align-items: center !important;
   justify-content: space-between;
   gap: 10px;
-  padding: 10px 10px !important;
+  padding: 11px 12px !important;
   border-radius: 9px !important;
   border: none !important;
   background: transparent !important;
   cursor: pointer;
   transition: background 0.14s ease;
+}
+.conv-summary {
+  display: none !important;
 }
 .conv-item:hover {
   background: rgba(255, 255, 255, 0.05) !important;
@@ -2727,9 +2730,41 @@ body.sidebar-resizing * { pointer-events: none; }
 }
 .sidebar .conv-summary {
   color: #8b8b92;
+  transition: color 0.18s ease, opacity 0.22s ease;
 }
 .conv-item.active .conv-summary, .conv-item:hover .conv-summary {
   color: #a1a1aa;
+}
+@keyframes agy-meta-pulse {
+  0% {
+    background: rgba(96, 165, 250, 0.16);
+    border-color: rgba(96, 165, 250, 0.38);
+  }
+  100% {
+    background: transparent;
+    border-color: transparent;
+  }
+}
+@keyframes agy-summary-reveal {
+  0% {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.conv-item.is-meta-updated {
+  animation: agy-meta-pulse 1.3s ease-out;
+  border-left: 2px solid rgba(96, 165, 250, 0.72);
+}
+.conv-item.is-meta-updated .conv-title {
+  color: #f4f4f5 !important;
+}
+.conv-item.is-meta-updated .conv-summary {
+  color: #a5b4fc;
+  animation: agy-summary-reveal 0.28s ease-out;
 }
 .conv-pin-ico {
   font-size: 11px;
@@ -3253,6 +3288,7 @@ body.sidebar-resizing * { pointer-events: none; }
 .agy-ic-red { color: #f85149; }
 .agy-ic-amber { color: #facc15; }
 .agy-ic-blue { color: #38bdf8; }
+.agy-ic-emerald { color: #34d399; }
 .agy-ic-muted { color: var(--muted, #a1a1aa); }
 .btn .agy-ic,
 .settings-tab .agy-ic,

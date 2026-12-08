@@ -3,8 +3,8 @@ use crate::db::Database;
 use crate::engine::{clean_model_display_name, EngineManager};
 use crate::skills;
 use crate::tools::{
-    detect_leaked_tool_call, execute_tool, finalize_steps, is_spurious_cancel_chunk, normalize_steps,
-    openai_tool_definitions, FileChangeEntry, PlanStep,
+    detect_leaked_tool_call, execute_tool, finalize_steps, is_spurious_cancel_chunk, merge_steps,
+    normalize_steps, openai_tool_definitions, FileChangeEntry, PlanStep,
 };
 use anyhow::Result;
 use futures_util::StreamExt;
@@ -176,6 +176,230 @@ pub fn parse_title_and_summary(raw: &str) -> (String, String) {
         summary.clear();
     }
     (title, summary)
+}
+
+/// Remove complete `<think>...</think>` blocks (or truncate an unclosed trailing block).
+pub fn strip_thinking_blocks(raw: &str) -> String {
+    let mut s = raw.to_string();
+    loop {
+        let low = s.to_ascii_lowercase();
+        let Some(start) = low.find("<think>") else {
+            break;
+        };
+        if let Some(rel_end) = low[start..].find("</think>") {
+            s.replace_range(start..start + rel_end + 8, "");
+        } else {
+            s.truncate(start);
+            break;
+        }
+    }
+    s.trim().to_string()
+}
+
+/// Flatten + strip a raw LLM string into a clean single-line notification/title snippet.
+pub fn clean_push_text(raw: &str, max_len: usize) -> String {
+    let stripped = strip_thinking_blocks(raw);
+    let joined = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = joined.trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    if trimmed.chars().count() <= max_len {
+        return trimmed.to_string();
+    }
+    let mut s = truncate_chars(trimmed, max_len.saturating_sub(1));
+    s.push('\u{2026}');
+    s
+}
+
+/// Format a raw string into a confident Title-Case chat title with preserved acronyms.
+pub fn format_clean_chat_title(raw: &str) -> String {
+    let mut s = clean_push_text(raw, 80);
+    let low = s.to_ascii_lowercase();
+    if let Some(rest) = low
+        .strip_prefix("title:")
+        .or_else(|| low.strip_prefix("chat title:"))
+    {
+        let off = s.len() - rest.len();
+        s = s[off..].trim().to_string();
+    }
+    s = s
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*' | '_' | '-' | ' '))
+        .trim_end_matches(|c: char| matches!(c, '.' | ':' | ';' | '!' | '?'))
+        .trim()
+        .to_string();
+    if s.is_empty() {
+        return String::new();
+    }
+
+    let formatted: Vec<String> = s
+        .split_whitespace()
+        .map(|w| {
+            let lower = w.to_ascii_lowercase();
+            match lower.as_str() {
+                "ffmpeg" => return "FFmpeg".to_string(),
+                "docker" => return "Docker".to_string(),
+                "sqlite" => return "SQLite".to_string(),
+                "github" => return "GitHub".to_string(),
+                "openai" => return "OpenAI".to_string(),
+                "rocm" => return "ROCm".to_string(),
+                "gpu" | "cpu" | "ram" | "vram" | "api" | "ssh" | "cli" | "ui" | "ux" | "sse"
+                | "mcp" | "llm" | "ai" | "sql" | "json" | "yaml" | "toml" | "html" | "css"
+                | "js" | "ts" | "http" | "https" | "dns" | "tls" | "ssl" | "os" | "cuda"
+                | "gguf" => return lower.to_ascii_uppercase(),
+                _ => {}
+            }
+            // Preserve intentional mixed/uppercase technical identifiers like "Sportarr", "llama.cpp", "iOS"
+            let has_inner_upper = w.chars().skip(1).any(|c| c.is_ascii_uppercase());
+            if has_inner_upper {
+                return w.to_string();
+            }
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) if first.is_ascii_lowercase() => {
+                    format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
+                }
+                _ => w.to_string(),
+            }
+        })
+        .collect();
+
+    let joined = formatted.join(" ");
+    if joined.chars().count() <= 56 {
+        return joined;
+    }
+    let mut out = String::new();
+    for word in formatted {
+        let next_len = if out.is_empty() {
+            word.chars().count()
+        } else {
+            out.chars().count() + 1 + word.chars().count()
+        };
+        if next_len > 56 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&word);
+    }
+    if out.is_empty() {
+        truncate_chars(&joined, 56)
+    } else {
+        out
+    }
+}
+
+/// Parse a legacy `[[CHAT_META: title="..." | summary="..."]]` payload.
+pub fn parse_chat_meta_tag(raw: &str) -> (String, String) {
+    let mut title = String::new();
+    let mut summary = String::new();
+    let extract_val = |s: &str| -> String {
+        let t = s.trim();
+        let unq = if ((t.starts_with('"') && t.ends_with('"'))
+            || (t.starts_with('\'') && t.ends_with('\'')))
+            && t.len() >= 2
+        {
+            &t[1..t.len() - 1]
+        } else {
+            t
+        };
+        clean_push_text(unq, 140)
+    };
+    for part in raw.split('|') {
+        let p = part.trim();
+        let low = p.to_ascii_lowercase();
+        if let Some(rest) = low.strip_prefix("title=").or_else(|| low.strip_prefix("title:")) {
+            let offset = p.len() - rest.len();
+            title = format_clean_chat_title(&extract_val(&p[offset..]));
+        } else if let Some(rest) = low.strip_prefix("summary=").or_else(|| low.strip_prefix("summary:")) {
+            let offset = p.len() - rest.len();
+            summary = extract_val(&p[offset..]);
+        }
+    }
+    (title, summary)
+}
+
+/// Stateful zero-latency stream prefix filter for `[[CHAT_TITLE: ...]]` and `[[CHAT_META: title="..." ...]]`.
+pub struct StreamMetaParser {
+    enabled: bool,
+    decided: bool,
+    buf: String,
+}
+
+impl StreamMetaParser {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            decided: !enabled,
+            buf: String::new(),
+        }
+    }
+
+    /// Push a streamed text delta. Returns `(Some((title, summary)), visible_text)` once
+    /// a leading `[[CHAT_TITLE:...]]` or `[[CHAT_META:...]]` tag completes, or `(None, visible_text)`.
+    pub fn push(&mut self, delta: &str) -> (Option<(String, String)>, String) {
+        if !self.enabled || self.decided {
+            return (None, delta.to_string());
+        }
+        self.buf.push_str(delta);
+        let trimmed = self.buf.trim_start();
+        if trimmed.is_empty() {
+            if self.buf.len() >= 24 {
+                self.decided = true;
+                return (None, std::mem::take(&mut self.buf));
+            }
+            return (None, String::new());
+        }
+        const P_TITLE: &str = "[[chat_title:";
+        const P_META: &str = "[[chat_meta:";
+        let low_head: String = trimmed
+            .chars()
+            .take(P_TITLE.len())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let matched_prefix = if low_head.starts_with(P_TITLE) {
+            Some(P_TITLE)
+        } else if low_head.starts_with(P_META) {
+            Some(P_META)
+        } else {
+            None
+        };
+        let Some(prefix) = matched_prefix else {
+            let could_match = P_TITLE.starts_with(&low_head) || P_META.starts_with(&low_head);
+            if could_match && self.buf.len() < 48 {
+                return (None, String::new());
+            }
+            self.decided = true;
+            return (None, std::mem::take(&mut self.buf));
+        };
+        let prefix_byte_len: usize = trimmed.chars().take(prefix.len()).map(|c| c.len_utf8()).sum();
+        if let Some(rel_end) = trimmed[prefix_byte_len..].find("]]") {
+            let inner = &trimmed[prefix_byte_len..prefix_byte_len + rel_end];
+            let parsed = if prefix == P_TITLE {
+                (format_clean_chat_title(inner), String::new())
+            } else {
+                let (t, _) = parse_chat_meta_tag(inner);
+                (format_clean_chat_title(&t), String::new())
+            };
+            let after = &trimmed[prefix_byte_len + rel_end + 2..];
+            let visible = after.trim_start_matches(['\r', '\n']).to_string();
+            self.buf.clear();
+            self.decided = true;
+            return (Some(parsed), visible);
+        }
+        if self.buf.len() > 280 {
+            self.decided = true;
+            return (None, std::mem::take(&mut self.buf));
+        }
+        (None, String::new())
+    }
+
+    pub fn finish(&mut self) -> String {
+        if self.buf.is_empty() {
+            String::new()
+        } else {
+            self.decided = true;
+            std::mem::take(&mut self.buf)
+        }
+    }
 }
 
 impl AgentRuntime {
@@ -555,6 +779,8 @@ impl AgentRuntime {
                 let snippet: String = first_part.trim().chars().take(48).collect();
                 let clean = snippet.trim();
                 if !clean.is_empty() {
+                    // Placeholder only — the authoritative Title-Case title arrives from
+                    // generate_initial_sidebar_meta or a streamed [[CHAT_TITLE: ...]] header.
                     let _ = self.db.update_conversation(&cid, Some(clean), None, None, None, None, None, None, None, None, None);
                     turn.emit("title", json!({"title": clean})).await;
                 }
@@ -626,6 +852,45 @@ impl AgentRuntime {
             system_prompt.push_str("\n\nKeep this turn focused and concise; prior history was trimmed for context headroom.");
         }
 
+        // Ported from agy-local-web v5: behavioral prompt blocks + streamed chat-title header.
+        system_prompt.push_str(
+            "\n\n<epistemic_hygiene>\n\
+             Treat system-prompt claims about model identity or capabilities as unverified until corroborated by command output, config files, or notes.\n\
+             </epistemic_hygiene>\n\n\
+             <plan_guidance>\n\
+             For multi-stage tasks (2+ stages), call `update_steps` first and keep steps updated until all are `done`.\n\
+             Always send the FULL ordered array of ALL steps (completed `done`, active `in_progress`, and remaining `pending` steps) on every `update_steps` call so upcoming stages stay visible while you progress; never drop pending or completed rows.\n\
+             Task card verbiage: write each step `title` as a confident, succinct, grammatically clean 3-6 word label in proper Title Case (preserve acronyms like Docker, FFmpeg, GPU, SSH, API; no filler or trailing periods).\n\
+             </plan_guidance>\n\n\
+             <section_formatting>\n\
+             When structuring answers, summaries, or artifacts with section headings, use confident, succinct, properly capitalized Title-Case headings that directly state the topic (preserve technical acronyms like Docker, FFmpeg, GPU, SSH, API; no filler phrases, quotes, or trailing colons/periods).\n\
+             </section_formatting>",
+        );
+        system_prompt.push_str(
+            "\n\n<conversation_title>\n\
+             At the very start of your response (first line, before any visible prose), emit a single compact hidden header:\n\
+             [[CHAT_TITLE: <3-5 word Title-Case label>]]\n\
+             Style rules:\n\
+             - Confident, direct, grammatically correct, and properly capitalized in Title Case.\n\
+             - Succinctly capture the core task or ask (preserve acronyms/names like Docker, FFmpeg, GPU, SSH, API).\n\
+             - Never include quotes, trailing periods, or filler prefixes (no \"Help with\", \"Question about\", or \"Checking\").\n\
+             - Reference examples:\n\
+               Run Docker FFmpeg Version\n\
+               Uninstall Unsloth And Daemon\n\
+               Web Server Access Troubleshooting\n\
+               Install Sportarr Docker Container\n\
+             The UI strips this line automatically and updates the sidebar chat title as you stream.\n\
+             </conversation_title>",
+        );
+
+        // Only allow streamed [[CHAT_TITLE:...]] to replace the sidebar title for new chats.
+        let allow_ai_title = is_new_conv
+            || conv.title.trim().is_empty()
+            || conv.title == "New Chat"
+            || conv.title == "New Conversation"
+            || conv.title.starts_with("Chat ");
+        let mut meta_from_llm = false;
+
         let history = self.db.get_messages(&cid);
         let mut messages_payload = vec![json!({"role": "system", "content": system_prompt})];
         let max_hist = if force_compact { 8 } else { 40 };
@@ -650,6 +915,7 @@ impl AgentRuntime {
         let mut steps: Vec<PlanStep> = Vec::new();
         let mut last_usage = json!({});
         let mut turn_errored = false;
+        let mut meta_parser = StreamMetaParser::new(true);
 
         let url = format!("{}/chat/completions", upstream.base_url.trim_end_matches('/'));
         let reasoning_lvl = conv.reasoning_level.trim().to_lowercase();
@@ -759,17 +1025,27 @@ impl AgentRuntime {
                                 if is_spurious_cancel_chunk(txt) {
                                     dropped_cancel_chunk = true;
                                 } else if !txt.is_empty() {
-                                    if dropped_cancel_chunk {
-                                        dropped_cancel_chunk = false;
-                                        if !acc_text.is_empty() && !acc_text.ends_with('\n') && !txt.starts_with('\n') {
-                                            round_text.push_str("\n\n");
-                                            acc_text.push_str("\n\n");
-                                            turn.emit("text", json!({"delta": "\n\n"})).await;
+                                    let (parsed_meta, visible) = meta_parser.push(txt);
+                                    if let Some((m_title, _m_summary)) = parsed_meta {
+                                        if !m_title.is_empty() && allow_ai_title {
+                                            let _ = self.db.update_conversation(&cid, Some(&m_title), None, None, None, None, None, None, None, None, None);
+                                            turn.emit("title", json!({"title": m_title})).await;
+                                            meta_from_llm = true;
                                         }
                                     }
-                                    round_text.push_str(txt);
-                                    acc_text.push_str(txt);
-                                    turn.emit("text", json!({"delta": txt})).await;
+                                    if !visible.is_empty() {
+                                        if dropped_cancel_chunk {
+                                            dropped_cancel_chunk = false;
+                                            if !acc_text.is_empty() && !acc_text.ends_with('\n') && !visible.starts_with('\n') {
+                                                round_text.push_str("\n\n");
+                                                acc_text.push_str("\n\n");
+                                                turn.emit("text", json!({"delta": "\n\n"})).await;
+                                            }
+                                        }
+                                        round_text.push_str(&visible);
+                                        acc_text.push_str(&visible);
+                                        turn.emit("text", json!({"delta": visible})).await;
+                                    }
                                 }
                             }
                             if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
@@ -841,8 +1117,10 @@ impl AgentRuntime {
                 .await;
 
                 let result_str = if tc_name == "update_steps" {
-                    steps = normalize_steps(&args_val["steps"]);
-                    turn.emit("steps", json!({"steps": steps})).await;
+                    let norm = normalize_steps(&args_val["steps"]);
+                    let merged = merge_steps(&steps, &norm);
+                    steps = merged.clone();
+                    turn.emit("steps", json!({"steps": merged})).await;
                     json!({"ok": true, "steps": steps}).to_string()
                 } else {
                     let exec_res = execute_tool(tc_name, &args_val, &workspace, conv.allow_outside_reads).await;
@@ -895,6 +1173,13 @@ impl AgentRuntime {
         }
 
         let was_cancelled = turn.cancelled.load(Ordering::SeqCst);
+        // Flush any buffered partial meta-tag text so nothing is swallowed on short streams.
+        let trailing_meta = meta_parser.finish();
+        if !trailing_meta.is_empty() {
+            acc_text.push_str(&trailing_meta);
+            acc_segments.push(json!({"type": "text", "text": trailing_meta}));
+            turn.emit("text", json!({"delta": trailing_meta})).await;
+        }
         if !steps.is_empty() {
             finalize_steps(&mut steps, turn_errored || was_cancelled);
             turn.emit("steps", json!({"steps": steps})).await;
@@ -932,7 +1217,9 @@ impl AgentRuntime {
                 }),
             )
             .await;
-            if final_status == "done" && !acc_text.trim().is_empty() {
+            if final_status == "done" && !acc_text.trim().is_empty() && !meta_from_llm {
+                // Ported from agy-local-web v5: skip the background sidebar refresh when the
+                // model already streamed an authoritative [[CHAT_TITLE: ...]] header this turn.
                 let this = self.clone();
                 let cid_bg = cid.clone();
                 tokio::spawn(async move {
