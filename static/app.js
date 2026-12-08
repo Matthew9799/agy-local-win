@@ -683,8 +683,8 @@
     try {
       const st = await api("/api/status");
       state.geminiConfigured = Boolean(st.gemini_configured);
-      if (st.model) state.liveModelName = String(st.model);
-      if (Array.isArray(st.models)) state.availableModels = st.models;
+      state.liveModelName = st.model ? String(st.model) : "";
+      state.availableModels = Array.isArray(st.models) ? st.models.map((x) => String(x)) : [];
       if (Array.isArray(st.reasoning_levels) && st.reasoning_levels.length) {
         state.reasoningLevels = st.reasoning_levels.map((x) => String(x).toLowerCase());
       } else {
@@ -1160,8 +1160,8 @@
     }
     const convModel = activeConv?.model && activeConv.model !== "auto" ? activeConv.model : "";
     const connModel = state.connection?.model && state.connection.model !== "auto" ? state.connection.model : "";
-    const liveName = state.liveModelName || "";
-    const raw = convModel || liveName || connModel || state.connection?.label || "Primary Model";
+    const liveName = state.liveModelName || state.availableModels?.[0] || "";
+    const raw = convModel || liveName || connModel || "No model loaded";
     const pretty = raw.split("/").pop().replace(/\.gguf$/i, "");
     return { name: pretty || raw, backend: state.connection?.type || backend };
   }
@@ -6130,33 +6130,28 @@
       const rLabel = formatReasoningLabel(state.reasoningLevel);
 
       const entries = [];
-      // 1. Active primary connection / live model
-      const primaryName = state.liveModelName || (state.connection?.model && state.connection.model !== "auto" ? state.connection.model : "") || state.connection?.label || "Primary Local Model";
-      entries.push({
-        key: "primary:auto",
-        name: primaryName.split("/").pop().replace(/\.gguf$/i, ""),
-        backend: "primary",
-        model: "auto",
-        brandHint: state.connection?.type || "strata",
-        badge: state.connection?.label || "Local",
-        active: activeBackend !== "gemini" && (!activeModel || activeModel === "auto"),
-      });
-
-      // 2. Any fetched models from the active provider
-      for (const mid of (state.availableModels || []).slice(0, 10)) {
-        if (!mid || mid === primaryName) continue;
+      const seen = new Set();
+      // 1. Only models reported by the active reachable server
+      const serverModels = Array.isArray(state.availableModels) ? [...state.availableModels] : [];
+      if (state.liveModelName && !serverModels.includes(state.liveModelName)) {
+        serverModels.unshift(state.liveModelName);
+      }
+      for (let i = 0; i < serverModels.slice(0, 12).length; i++) {
+        const mid = String(serverModels[i] || "").trim();
+        if (!mid || seen.has(mid)) continue;
+        seen.add(mid);
         entries.push({
           key: `primary:${mid}`,
-          name: String(mid).split("/").pop().replace(/\.gguf$/i, ""),
+          name: mid.split("/").pop().replace(/\.gguf$/i, ""),
           backend: "primary",
           model: mid,
-          brandHint: state.connection?.type || "",
-          badge: "",
-          active: activeBackend !== "gemini" && activeModel === mid,
+          brandHint: state.connection?.type || "llama_cpp",
+          badge: i === 0 && mid === state.liveModelName ? (state.connection?.label || "Active") : "",
+          active: activeBackend !== "gemini" && ((activeModel === "auto" && i === 0) || activeModel === mid),
         });
       }
 
-      // 3. Saved connection profiles
+      // 2. Saved connection profiles
       for (const prof of state.profiles || []) {
         entries.push({
           key: `profile:${prof.id}`,
@@ -6169,7 +6164,7 @@
         });
       }
 
-      // 4. Gemini Cloud fallback
+      // 3. Gemini Cloud fallback
       if (state.geminiConfigured) {
         entries.push({
           key: "gemini:cloud",
@@ -6183,6 +6178,13 @@
       }
 
       list.innerHTML = "";
+      if (!entries.length) {
+        const empty = document.createElement("div");
+        empty.className = "muted tiny";
+        empty.style.padding = "10px 4px";
+        empty.textContent = "No active model served yet. Load a local GGUF or configure a reachable server below.";
+        list.appendChild(empty);
+      }
       for (const item of entries) {
         const brand = resolveModelBrand(item.name, item.brandHint);
         const btn = document.createElement("button");

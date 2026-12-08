@@ -250,7 +250,8 @@ impl AppConfig {
         let cfg_path = dir.join("config.json");
         if cfg_path.exists() {
             let raw = std::fs::read_to_string(&cfg_path)?;
-            let mut cfg: AppConfig = serde_json::from_str(&raw).unwrap_or_else(|_| Self::fresh(dir.clone()));
+            let clean = raw.trim_start_matches('\u{FEFF}');
+            let mut cfg: AppConfig = serde_json::from_str(clean).unwrap_or_else(|_| Self::fresh(dir.clone()));
             cfg.data_dir = dir.clone();
             if cfg.engine.rocm_deps_dir.trim().is_empty() {
                 cfg.engine.rocm_deps_dir = dir.join("engines").join("rocm-deps").to_string_lossy().to_string();
@@ -290,7 +291,8 @@ impl AppConfig {
             return Ok(false);
         }
         let raw = std::fs::read_to_string(&cfg_path)?;
-        let mut next: AppConfig = serde_json::from_str(&raw)?;
+        let clean = raw.trim_start_matches('\u{FEFF}');
+        let mut next: AppConfig = serde_json::from_str(clean)?;
         next.data_dir = self.data_dir.clone();
         if next.engine.rocm_deps_dir.trim().is_empty() {
             next.engine.rocm_deps_dir = self.rocm_deps_dir().to_string_lossy().to_string();

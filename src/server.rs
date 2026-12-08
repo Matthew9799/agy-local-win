@@ -297,15 +297,31 @@ async fn run_with_listener(
     });
 
     let app = build_router(state.clone());
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            if let Some(rx) = shutdown_rx {
-                let _ = rx.await;
-            } else {
-                let _ = tokio::signal::ctrl_c().await;
+    let shutdown_engine = state.engine.clone();
+    let (tx_stopped, mut rx_stopped) = tokio::sync::oneshot::channel::<()>();
+    let srv_fut = axum::serve(listener, app).with_graceful_shutdown(async move {
+        if let Some(rx) = shutdown_rx {
+            let _ = rx.await;
+        } else {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        // Immediately stop llama-server before waiting on open WebView2/SSE keep-alive sockets
+        let _ = shutdown_engine.stop().await;
+        let _ = tx_stopped.send(());
+    });
+    tokio::select! {
+        res = srv_fut => {
+            if let Err(e) = res {
+                tracing::warn!("Server error: {}", e);
             }
-        })
-        .await?;
+        }
+        _ = async {
+            let _ = (&mut rx_stopped).await;
+            tokio::time::sleep(Duration::from_millis(800)).await;
+        } => {
+            tracing::info!("Shutdown drain timeout elapsed; forcing clean exit.");
+        }
+    }
 
     bg_task.abort();
     tracing::info!("Shutting down managed llama-server cleanly...");
@@ -581,23 +597,26 @@ async fn api_security_change_password(State(st): State<AppState>, headers: Heade
 }
 
 // ---------- Status, Config, Engine & Hardware ----------
-async fn gather_models_list(st: &AppState, conn_base_url: Option<&str>, conn_api_key: Option<&str>) -> Vec<String> {
+async fn gather_models_list(st: &AppState, conn_base_url: Option<&str>, conn_api_key: Option<&str>) -> (bool, Vec<String>) {
     let mut out = Vec::new();
+    let mut server_reachable = false;
     let cfg = st.cfg.lock().await.clone();
-    for m in list_local_models(&cfg.models_dir()) {
-        if !out.contains(&m.filename) {
-            out.push(m.filename);
-        }
-    }
-    let base = conn_base_url.map(|s| s.trim_end_matches('/')).filter(|s| !s.is_empty());
-    let target = base.map(|b| format!("{}/models", b)).unwrap_or_else(|| format!("{}/models", cfg.llama_base_url()));
-    if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_millis(1000)).build() {
+    let base = conn_base_url
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| cfg.llama_base_url());
+    let root = base.trim_end_matches("/v1");
+
+    if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_millis(1200)).build() {
+        let target = format!("{}/models", base);
         let mut req = client.get(&target);
         if let Some(k) = conn_api_key.filter(|s| !s.is_empty()) {
             req = req.bearer_auth(k);
         }
         if let Ok(resp) = req.send().await {
             if resp.status().is_success() {
+                server_reachable = true;
                 if let Ok(v) = resp.json::<Value>().await {
                     if let Some(arr) = v["data"].as_array() {
                         for item in arr {
@@ -611,8 +630,28 @@ async fn gather_models_list(st: &AppState, conn_base_url: Option<&str>, conn_api
                 }
             }
         }
+        // Ollama native /api/tags fallback if OpenAI /models yielded nothing
+        if out.is_empty() {
+            let tags_url = format!("{}/api/tags", root);
+            if let Ok(resp) = client.get(&tags_url).send().await {
+                if resp.status().is_success() {
+                    server_reachable = true;
+                    if let Ok(v) = resp.json::<Value>().await {
+                        if let Some(arr) = v["models"].as_array() {
+                            for item in arr {
+                                if let Some(nm) = item["name"].as_str().or_else(|| item["model"].as_str()).filter(|s| !s.is_empty()) {
+                                    if !out.contains(&nm.to_string()) {
+                                        out.push(nm.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
-    out
+    (server_reachable, out)
 }
 
 async fn api_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
@@ -627,17 +666,26 @@ async fn api_status(State(st): State<AppState>, headers: HeaderMap) -> Response 
     let conn_key = conn.as_ref().and_then(|c| c["api_key"].as_str()).unwrap_or("").to_string();
     let conn_model = conn.as_ref().and_then(|c| c["model"].as_str()).unwrap_or("").to_string();
 
-    let (eff_base, eff_key, eff_model, is_remote) = if !conn_url.trim().is_empty() && conn_type != "llama_cpp" {
-        (Some(conn_url.as_str()), Some(conn_key.as_str()), if conn_model.is_empty() { "auto".to_string() } else { conn_model }, true)
+    let is_remote = !conn_url.trim().is_empty() && conn_type != "llama_cpp";
+    let (eff_base, eff_key) = if is_remote {
+        (Some(conn_url.as_str()), Some(conn_key.as_str()))
     } else {
-        (None, None, if eng.model_name.is_empty() { "local-llama".to_string() } else { eng.model_name.clone() }, false)
+        (None, None)
     };
 
-    let models = gather_models_list(&st, eff_base, eff_key).await;
-    let resolved_model = if !is_remote && eng.model_name.is_empty() && !models.is_empty() {
+    let (server_reachable, models) = gather_models_list(&st, eff_base, eff_key).await;
+    let resolved_model = if is_remote {
+        if !conn_model.is_empty() && conn_model != "auto" && (models.is_empty() || models.contains(&conn_model)) {
+            conn_model
+        } else {
+            models.first().cloned().unwrap_or_default()
+        }
+    } else if !models.is_empty() {
         models[0].clone()
+    } else if eng.healthy && !eng.model_name.is_empty() {
+        eng.model_name.clone()
     } else {
-        eff_model
+        String::new()
     };
     let caps: ReasoningCapabilities = st.engine.probe_reasoning_capabilities(eff_base, eff_key).await;
     let idle_unload_minutes = st
@@ -650,14 +698,14 @@ async fn api_status(State(st): State<AppState>, headers: HeaderMap) -> Response 
     Json(json!({
         "provider_type": conn_type,
         "provider_label": if is_remote { "Custom OpenAI Endpoint" } else { "Built-in llama.cpp (Windows/Desktop)" },
-        "desktop_reachable": if is_remote { true } else { eng.healthy || eng.installed },
+        "desktop_reachable": if is_remote { server_reachable } else { eng.healthy || server_reachable || eng.installed },
         "auth_error": false,
         "http_status": 200,
         "host": st.cfg.lock().await.llama_host,
         "port": st.cfg.lock().await.llama_port,
         "engine": format!("llama.cpp ({})", eng.backend),
         "model": resolved_model,
-        "loaded": if is_remote { true } else { eng.healthy },
+        "loaded": if is_remote { server_reachable } else { eng.healthy },
         "loading": eng.loading,
         "context_native": eng.ctx_size,
         "gpu": {"name": hw.gpu_name, "vram_gib": hw.gpu_vram_gib, "vendor": hw.gpu_vendor, "rdna35": hw.is_rdna35},
@@ -770,8 +818,9 @@ async fn api_engine_config(State(st): State<AppState>, headers: HeaderMap) -> Re
     if require_user(&st, &headers).is_err() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let cfg = st.cfg.lock().await.clone();
-    Json(json!({"config_path": cfg.config_path(), "engine": cfg.engine, "app": cfg})).into_response()
+    let mut cfg = st.cfg.lock().await;
+    let _ = cfg.reload_from_disk();
+    Json(json!({"config_path": cfg.config_path(), "engine": cfg.engine, "app": &*cfg})).into_response()
 }
 
 async fn api_engine_config_update(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
@@ -781,6 +830,7 @@ async fn api_engine_config_update(State(st): State<AppState>, headers: HeaderMap
     let was_running = st.engine.status().await.running;
     let updated_engine = {
         let mut cfg = st.cfg.lock().await;
+        let _ = cfg.reload_from_disk();
         let eng_val = body.get("engine").unwrap_or(&body);
         if let Ok(mut parsed) = serde_json::from_value::<crate::config::EngineConfig>(eng_val.clone()) {
             if parsed.rocm_deps_dir.trim().is_empty() {
@@ -930,6 +980,7 @@ async fn api_models_select(State(st): State<AppState>, headers: HeaderMap, Json(
     }
     {
         let mut cfg = st.cfg.lock().await;
+        let _ = cfg.reload_from_disk();
         cfg.engine.model_path = req.path.clone();
         let _ = cfg.save();
     }

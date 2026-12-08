@@ -39,11 +39,15 @@ fn test_rdna35_optimizer_and_default_lazy_idle_config() {
     assert!(cfg.uploads_dir().is_dir());
     assert!(cfg.shared_skills_dir().is_dir());
 
-    // Edit config.json directly and verify reload_from_disk detects updates
+    // Edit config.json with UTF-8 BOM + no_mmap:false and verify reload_from_disk parses cleanly
     cfg.engine.ctx_size = 98304;
+    cfg.engine.no_mmap = false;
     cfg.save().unwrap();
+    let raw_cfg = std::fs::read_to_string(cfg.config_path()).unwrap();
+    std::fs::write(cfg.config_path(), format!("\u{FEFF}{}", raw_cfg)).unwrap();
     let mut reloaded = AppConfig::load_or_create(Some(tmp.path().to_path_buf())).unwrap();
     assert_eq!(reloaded.engine.ctx_size, 98304);
+    assert!(!reloaded.engine.no_mmap);
     assert!(!reloaded.reload_from_disk().unwrap());
 
     let hw_vk = HardwareProfile::rdna35_32gb_preset(false);
@@ -60,8 +64,14 @@ fn test_rdna35_optimizer_and_default_lazy_idle_config() {
     let mut custom_eng = rep_rocm.recommended.clone();
     custom_eng.extra_args = vec!["--split-mode".to_string(), "none".to_string()];
     let args = EngineManager::build_server_args(&custom_eng, "127.0.0.1", 8081);
-    assert!(args.contains(&"--no-mmap".to_string()));
+    assert!(args.windows(2).any(|w| w == ["--load-mode", "none"]), "must emit --load-mode none instead of removed --no-mmap");
+    assert!(!args.contains(&"--no-mmap".to_string()));
     assert!(args.contains(&"--split-mode".to_string()));
+
+    let mut cpu_eng = EngineConfig::default();
+    cpu_eng.no_mmap = false;
+    let cpu_args = EngineManager::build_server_args(&cpu_eng, "127.0.0.1", 8081);
+    assert!(!cpu_args.contains(&"--load-mode".to_string()));
 
     // Verify robust release matcher across real ggml-org/llama.cpp b13077 asset names
     let real_b13077 = json!({

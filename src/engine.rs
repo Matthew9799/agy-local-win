@@ -57,6 +57,8 @@ pub struct EngineManager {
     load_lock: Arc<Mutex<()>>,
     is_loading: Arc<Mutex<bool>>,
     last_activity_epoch: Arc<AtomicU64>,
+    #[cfg(windows)]
+    win_job: Arc<std::sync::Mutex<Option<isize>>>,
 }
 
 fn now_epoch() -> u64 {
@@ -64,6 +66,50 @@ fn now_epoch() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(windows)]
+fn create_kill_on_close_job() -> Option<isize> {
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job == 0 {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            return None;
+        }
+        Some(job)
+    }
+}
+
+#[cfg(windows)]
+fn assign_child_to_job(job: isize, raw_handle: isize) {
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    unsafe {
+        let _ = AssignProcessToJobObject(job, raw_handle);
+    }
+}
+
+#[cfg(windows)]
+fn taskkill_pid_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
 }
 
 impl EngineManager {
@@ -75,6 +121,8 @@ impl EngineManager {
             load_lock: Arc::new(Mutex::new(())),
             is_loading: Arc::new(Mutex::new(false)),
             last_activity_epoch: Arc::new(AtomicU64::new(now_epoch())),
+            #[cfg(windows)]
+            win_job: Arc::new(std::sync::Mutex::new(create_kill_on_close_job())),
         }
     }
 
@@ -191,8 +239,10 @@ impl EngineManager {
             "--metrics".to_string(),
             "--slots".to_string(),
         ];
-        if ec.no_mmap {
-            args.push("--no-mmap".to_string());
+        let has_load_mode = ec.extra_args.iter().any(|a| a == "--load-mode" || a == "-lm");
+        if ec.no_mmap && !has_load_mode {
+            args.push("--load-mode".to_string());
+            args.push("none".to_string());
         }
         if ec.jinja {
             args.push("--jinja".to_string());
@@ -549,6 +599,18 @@ impl EngineManager {
 
         match cmd.spawn() {
             Ok(child) => {
+                if let Some(pid) = child.id() {
+                    let pid_path = cfg.data_dir.join("llama-server.pid");
+                    let _ = std::fs::write(&pid_path, pid.to_string());
+                }
+                #[cfg(windows)]
+                {
+                    if let Some(job) = *self.win_job.lock().unwrap() {
+                        if let Some(h) = child.raw_handle() {
+                            assign_child_to_job(job, h as isize);
+                        }
+                    }
+                }
                 *guard = Some(child);
                 *self.last_error.lock().await = None;
                 self.touch_activity();
@@ -564,8 +626,24 @@ impl EngineManager {
     pub async fn stop(&self) -> Result<()> {
         let mut guard = self.child.lock().await;
         if let Some(mut ch) = guard.take() {
+            let pid_opt = ch.id();
             let _ = ch.kill().await;
+            #[cfg(windows)]
+            if let Some(pid) = pid_opt {
+                taskkill_pid_tree(pid);
+            }
             let _ = ch.wait().await;
+            let _ = pid_opt;
+        }
+        let pid_path = { self.cfg.lock().await.data_dir.join("llama-server.pid") };
+        if let Ok(raw) = std::fs::read_to_string(&pid_path) {
+            if let Ok(old_pid) = raw.trim().parse::<u32>() {
+                #[cfg(windows)]
+                taskkill_pid_tree(old_pid);
+                #[cfg(not(windows))]
+                let _ = old_pid;
+            }
+            let _ = std::fs::remove_file(&pid_path);
         }
         *self.is_loading.lock().await = false;
         Ok(())

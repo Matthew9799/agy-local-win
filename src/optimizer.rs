@@ -62,10 +62,10 @@ pub fn recommend_engine_config(
 
     // 2. Full GPU offload & UMA memory mapping
     cfg.n_gpu_layers = if backend == "cpu" { 0 } else { 999 };
-    cfg.no_mmap = hw.is_unified_memory || hw.is_rdna35;
+    cfg.no_mmap = backend != "cpu" && (hw.is_unified_memory || hw.is_rdna35);
     if cfg.no_mmap {
         rationale.push(
-            "Enabled --no-mmap: prevents lazy-page throttling on RDNA 3.5 DDR5 unified memory.".to_string(),
+            "Enabled --load-mode none: prevents lazy-page throttling on RDNA 3.5 DDR5 unified memory.".to_string(),
         );
     }
 
