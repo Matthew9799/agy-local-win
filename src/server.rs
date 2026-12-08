@@ -2227,19 +2227,31 @@ async fn api_git_diff(State(st): State<AppState>, headers: HeaderMap, Query(q): 
         .filter(|s| Path::new(s).is_dir())
         .map(PathBuf::from)
         .unwrap_or(def_ws);
-    let check = tokio::process::Command::new("git")
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .current_dir(&cwd)
-        .output()
-        .await;
+    #[allow(unused_mut)]
+    let mut chk_cmd = tokio::process::Command::new("git");
+    chk_cmd.args(["rev-parse", "--is-inside-work-tree"]).current_dir(&cwd);
+    #[cfg(windows)]
+    chk_cmd.creation_flags(0x0800_0000);
+    let check = chk_cmd.output().await;
     let Ok(chk) = check else {
         return Json(json!({"is_git_repo": false, "path": cwd, "status": "", "diff": ""})).into_response();
     };
     if !chk.status.success() {
         return Json(json!({"is_git_repo": false, "path": cwd, "status": "", "diff": ""})).into_response();
     }
-    let st_out = tokio::process::Command::new("git").args(["status", "--short"]).current_dir(&cwd).output().await;
-    let df_out = tokio::process::Command::new("git").args(["diff", "HEAD"]).current_dir(&cwd).output().await;
+    #[allow(unused_mut)]
+    let mut st_cmd = tokio::process::Command::new("git");
+    st_cmd.args(["status", "--short"]).current_dir(&cwd);
+    #[cfg(windows)]
+    st_cmd.creation_flags(0x0800_0000);
+    let st_out = st_cmd.output().await;
+
+    #[allow(unused_mut)]
+    let mut df_cmd = tokio::process::Command::new("git");
+    df_cmd.args(["diff", "HEAD"]).current_dir(&cwd);
+    #[cfg(windows)]
+    df_cmd.creation_flags(0x0800_0000);
+    let df_out = df_cmd.output().await;
     let status_s = st_out.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
     let diff_s = df_out.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
     Json(json!({"is_git_repo": true, "path": cwd, "status": status_s, "diff": diff_s})).into_response()

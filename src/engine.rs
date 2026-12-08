@@ -210,45 +210,83 @@ impl EngineManager {
         args
     }
 
-    /// Query GitHub Releases for `ggml-org/llama.cpp` and select the best release
-    /// archive(s) for the target OS + backend (`vulkan`, `rocm`, `cpu`).
-    pub async fn fetch_latest_release(backend: &str) -> Result<ReleaseAssetInfo> {
-        let client = reqwest::Client::builder()
-            .user_agent("agy-local-win/2.0")
-            .build()?;
-        let resp: serde_json::Value = client
-            .get("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest")
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+    /// Select the best release asset from a single GitHub release object cleanly.
+    pub fn select_best_release_asset(
+        release: &serde_json::Value,
+        backend: &str,
+        is_windows: bool,
+        is_arm64: bool,
+    ) -> Option<ReleaseAssetInfo> {
+        let tag = release["tag_name"].as_str().unwrap_or("latest").to_string();
+        let assets = release["assets"].as_array()?;
+        if assets.is_empty() {
+            return None;
+        }
+        let arch = if is_arm64 { "arm64" } else { "x64" };
+        let b_low = backend.trim().to_lowercase();
 
-        let tag = resp["tag_name"].as_str().unwrap_or("latest").to_string();
-        let assets = resp["assets"].as_array().cloned().unwrap_or_default();
-
-        let preferred_patterns: Vec<&str> = if cfg!(windows) {
-            match backend {
-                "rocm" | "hip" => vec!["bin-win-hip-radeon-x64.zip", "bin-win-rocm", "bin-win-vulkan-x64.zip"],
-                "cpu" => vec!["bin-win-avx2-x64.zip", "bin-win-cpu-x64.zip", "bin-win-vulkan-x64.zip"],
-                _ => vec!["bin-win-vulkan-x64.zip", "bin-win-hip-radeon-x64.zip"],
+        let preferred_patterns: Vec<String> = if is_windows {
+            match b_low.as_str() {
+                "rocm" | "hip" => vec![
+                    format!("bin-win-rocm-10.0-{}", arch),
+                    format!("bin-win-rocm"),
+                    format!("bin-win-hip-radeon-{}", arch),
+                    format!("bin-win-hip"),
+                    format!("bin-win-vulkan-{}", arch),
+                    format!("bin-win-cpu-{}", arch),
+                ],
+                "cuda" | "nvidia" => vec![
+                    format!("bin-win-cuda-12.4-{}", arch),
+                    format!("bin-win-cuda-13.5-{}", arch),
+                    "bin-win-cuda".to_string(),
+                    format!("bin-win-vulkan-{}", arch),
+                ],
+                "cpu" => vec![
+                    format!("bin-win-cpu-{}", arch),
+                    format!("bin-win-cpu"),
+                    format!("bin-win-avx2-{}", arch),
+                    format!("bin-win-noavx-{}", arch),
+                    format!("bin-win-avx-{}", arch),
+                    format!("bin-win-vulkan-{}", arch),
+                ],
+                _ => vec![
+                    format!("bin-win-vulkan-{}", arch),
+                    format!("bin-win-rocm"),
+                    format!("bin-win-hip-radeon-{}", arch),
+                    format!("bin-win-cpu-{}", arch),
+                ],
             }
         } else {
-            match backend {
-                "vulkan" => vec!["bin-ubuntu-vulkan-x64.zip", "bin-ubuntu-x64.zip", "ubuntu-vulkan"],
-                "rocm" | "hip" => vec!["bin-ubuntu-rocm", "bin-ubuntu-vulkan-x64.zip", "bin-ubuntu-x64.zip"],
-                _ => vec!["bin-ubuntu-x64.zip", "bin-ubuntu-vulkan-x64.zip"],
+            match b_low.as_str() {
+                "rocm" | "hip" => vec![
+                    format!("bin-ubuntu-rocm"),
+                    format!("bin-ubuntu-vulkan-{}", arch),
+                    format!("bin-ubuntu-{}", arch),
+                ],
+                "vulkan" => vec![
+                    format!("bin-ubuntu-vulkan-{}", arch),
+                    format!("bin-ubuntu-{}", arch),
+                    "ubuntu-vulkan".to_string(),
+                ],
+                _ => vec![
+                    format!("bin-ubuntu-vulkan-{}", arch),
+                    format!("bin-ubuntu-{}", arch),
+                    "ubuntu-cpu".to_string(),
+                ],
             }
         };
 
+        let is_archive = |name: &str| name.ends_with(".zip") || name.ends_with(".tar.gz");
+        let is_runtime_helper = |low: &str| low.starts_with("cudart-");
+
         let mut extra_assets = Vec::new();
-        for a in &assets {
-            let name = a["name"].as_str().unwrap_or("");
-            let low = name.to_lowercase();
-            if cfg!(windows) && (backend == "rocm" || backend == "hip") {
-                if (low.contains("hip") || low.contains("rocm") || low.contains("cudart") || low.contains("runtime"))
-                    && low.contains("win")
-                    && low.ends_with(".zip")
+        for a in assets {
+            let low = a["name"].as_str().unwrap_or("").to_lowercase();
+            let wants_cuda_rt = b_low == "cuda" || b_low == "nvidia";
+            let wants_rocm_rt = b_low == "rocm" || b_low == "hip";
+            if is_windows && is_archive(&low) {
+                if (wants_cuda_rt && low.starts_with("cudart-") && low.contains(arch))
+                    || (wants_rocm_rt && (low.contains("hip") || low.contains("rocm") || low.contains("runtime")) && low.contains("win") && low.contains(arch))
                 {
                     if let Some(u) = a["browser_download_url"].as_str() {
                         extra_assets.push(u.to_string());
@@ -257,14 +295,15 @@ impl EngineManager {
             }
         }
 
-        for pat in preferred_patterns {
+        // 1. Exact ordered backend patterns
+        for pat in &preferred_patterns {
             if let Some(a) = assets.iter().find(|a| {
-                let name = a["name"].as_str().unwrap_or("").to_lowercase();
-                name.contains(pat) && (name.ends_with(".zip") || name.ends_with(".tar.gz"))
+                let low = a["name"].as_str().unwrap_or("").to_lowercase();
+                low.contains(pat.as_str()) && is_archive(&low) && !is_runtime_helper(&low)
             }) {
                 let primary_url = a["browser_download_url"].as_str().unwrap_or("").to_string();
                 extra_assets.retain(|u| u != &primary_url);
-                return Ok(ReleaseAssetInfo {
+                return Some(ReleaseAssetInfo {
                     tag,
                     asset_name: a["name"].as_str().unwrap_or("").to_string(),
                     download_url: primary_url,
@@ -274,7 +313,66 @@ impl EngineManager {
                 });
             }
         }
-        anyhow::bail!("No matching llama.cpp release asset found for backend '{}'", backend)
+
+        // 2. Universal fallback: any binary archive for the host OS & arch
+        let os_marker = if is_windows { "bin-win-" } else { "bin-ubuntu-" };
+        if let Some(a) = assets.iter().find(|a| {
+            let low = a["name"].as_str().unwrap_or("").to_lowercase();
+            low.contains(os_marker) && low.contains(arch) && is_archive(&low) && !is_runtime_helper(&low)
+        }) {
+            let primary_url = a["browser_download_url"].as_str().unwrap_or("").to_string();
+            extra_assets.retain(|u| u != &primary_url);
+            return Some(ReleaseAssetInfo {
+                tag,
+                asset_name: a["name"].as_str().unwrap_or("").to_string(),
+                download_url: primary_url,
+                size_bytes: a["size"].as_u64().unwrap_or(0),
+                backend: backend.to_string(),
+                extra_assets,
+            });
+        }
+        None
+    }
+
+    /// Query GitHub Releases for `ggml-org/llama.cpp` across the newest releases
+    /// and select the best archive(s) for the host OS/arch + requested backend.
+    pub async fn fetch_latest_release(backend: &str) -> Result<ReleaseAssetInfo> {
+        let client = reqwest::Client::builder()
+            .user_agent("agy-local-win/2.0")
+            .timeout(Duration::from_secs(20))
+            .build()?;
+
+        let is_windows = cfg!(windows);
+        let is_arm64 = cfg!(target_arch = "aarch64");
+
+        // Query multiple recent releases so a newly tagged release still uploading assets never breaks installs
+        if let Ok(resp) = client
+            .get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(serde_json::Value::Array(releases)) = resp.json::<serde_json::Value>().await {
+                    for rel in &releases {
+                        if let Some(info) = Self::select_best_release_asset(rel, backend, is_windows, is_arm64) {
+                            return Ok(info);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback to /releases/latest
+        let resp: serde_json::Value = client
+            .get("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        Self::select_best_release_asset(&resp, backend, is_windows, is_arm64)
+            .with_context(|| format!("No matching llama.cpp release asset found for backend '{}'", backend))
     }
 
     async fn download_and_extract_zip(client: &reqwest::Client, url: &str, dest: &Path, archive_name: &str) -> Result<()> {

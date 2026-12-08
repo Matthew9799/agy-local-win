@@ -61,6 +61,27 @@ fn test_rdna35_optimizer_and_default_lazy_idle_config() {
     let args = EngineManager::build_server_args(&custom_eng, "127.0.0.1", 8081);
     assert!(args.contains(&"--no-mmap".to_string()));
     assert!(args.contains(&"--split-mode".to_string()));
+
+    // Verify robust release matcher across real ggml-org/llama.cpp b13077 asset names
+    let real_b13077 = json!({
+        "tag_name": "b13077",
+        "assets": [
+            {"name": "cudart-llama-bin-win-cuda-12.4-x64.zip", "size": 391443627, "browser_download_url": "https://example.com/cudart.zip"},
+            {"name": "llama-b13077-bin-win-cpu-arm64.zip", "size": 13569054, "browser_download_url": "https://example.com/cpu-arm64.zip"},
+            {"name": "llama-b13077-bin-win-cpu-x64.zip", "size": 25640500, "browser_download_url": "https://example.com/cpu-x64.zip"},
+            {"name": "llama-b13077-bin-win-cuda-12.4-x64.zip", "size": 376888367, "browser_download_url": "https://example.com/cuda-x64.zip"},
+            {"name": "llama-b13077-bin-win-rocm-10.0-x64.zip", "size": 315439574, "browser_download_url": "https://example.com/rocm-x64.zip"},
+            {"name": "llama-b13077-bin-win-vulkan-x64.zip", "size": 38722530, "browser_download_url": "https://example.com/vulkan-x64.zip"},
+            {"name": "llama-b13077-bin-ubuntu-vulkan-x64.tar.gz", "size": 36643404, "browser_download_url": "https://example.com/linux-vk.tar.gz"}
+        ]
+    });
+    assert_eq!(EngineManager::select_best_release_asset(&real_b13077, "cpu", true, false).unwrap().asset_name, "llama-b13077-bin-win-cpu-x64.zip");
+    assert_eq!(EngineManager::select_best_release_asset(&real_b13077, "vulkan", true, false).unwrap().asset_name, "llama-b13077-bin-win-vulkan-x64.zip");
+    assert_eq!(EngineManager::select_best_release_asset(&real_b13077, "rocm", true, false).unwrap().asset_name, "llama-b13077-bin-win-rocm-10.0-x64.zip");
+    let cuda_pick = EngineManager::select_best_release_asset(&real_b13077, "cuda", true, false).unwrap();
+    assert_eq!(cuda_pick.asset_name, "llama-b13077-bin-win-cuda-12.4-x64.zip");
+    assert!(!cuda_pick.extra_assets.is_empty(), "CUDA install must also pull cudart DLL archive");
+    assert_eq!(EngineManager::select_best_release_asset(&real_b13077, "vulkan", false, false).unwrap().asset_name, "llama-b13077-bin-ubuntu-vulkan-x64.tar.gz");
 }
 
 #[test]

@@ -1,9 +1,25 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use agy_local_win::{config, desktop, engine, hardware, models, optimizer, server, win_service};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
+
+#[cfg(windows)]
+fn attach_parent_console_if_cli() {
+    // Only attach to an existing terminal when invoked with explicit CLI arguments
+    // so GUI/installer launches never flash or spawn a console window.
+    if std::env::args_os().len() > 1 {
+        extern "system" {
+            fn AttachConsole(dwProcessId: u32) -> i32;
+        }
+        unsafe {
+            let _ = AttachConsole(0xFFFF_FFFF);
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -66,6 +82,9 @@ enum Commands {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    attach_parent_console_if_cli();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

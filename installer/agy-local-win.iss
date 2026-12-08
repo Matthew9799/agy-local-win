@@ -1,7 +1,7 @@
 [Setup]
 AppId={{8F9C2B3D-4E51-4A10-B7E2-119A6C442001}
 AppName=Antigravity Local
-AppVersion=2.0.0
+AppVersion=2.0.1
 AppPublisher=Antigravity Local
 DefaultDirName={localappdata}\Programs\AgyLocal
 DefaultGroupName=Antigravity Local
@@ -13,6 +13,7 @@ SolidCompression=yes
 WizardStyle=modern
 OutputDir=..\dist
 OutputBaseFilename=agy-local-win-setup-x64
+SetupIconFile=..\static\app.ico
 UninstallDisplayIcon={app}\agy-local-win.exe
 
 [Languages]

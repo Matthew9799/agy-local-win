@@ -1,6 +1,6 @@
 [package]
 name = "agy-local-win"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2021"
 description = "Self-contained standalone Rust Windows desktop app & service for local LLM inference (llama.cpp RDNA 3.5 / Vulkan / ROCm) with 1:1 Antigravity Local v4.2 UI parity"
 license = "LicenseRef-Proprietary"
@@ -49,6 +49,9 @@ zip = { version = "2.2", default-features = false, features = ["deflate"] }
 windows-service = "0.7"
 tao = "0.38"
 wry = "0.58"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [dev-dependencies]
 tempfile = "3.13"

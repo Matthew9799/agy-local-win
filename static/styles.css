@@ -4136,3 +4136,63 @@ body.sidebar-resizing * { pointer-events: none; }
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* =====================================================================
+   Windows Standalone Desktop App & Topbar Alignment Polish
+   ===================================================================== */
+@media (min-width: 901px) {
+  .mobile-only,
+  .agy-icon-btn.mobile-only {
+    display: none !important;
+  }
+}
+
+.sidebar-header {
+  height: 52px !important;
+  min-height: 52px !important;
+  padding: 0 12px 0 14px !important;
+  background: #000000 !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07) !important;
+  box-sizing: border-box;
+}
+
+.topbar {
+  height: 52px !important;
+  min-height: 52px !important;
+  padding: 0 14px 0 18px !important;
+  background: #000000 !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07) !important;
+  box-sizing: border-box;
+}
+
+.topbar-actions {
+  gap: 4px !important;
+}
+
+.topbar-actions .agy-icon-btn {
+  width: 32px;
+  height: 32px;
+  color: #a1a1aa !important;
+  border-radius: 8px !important;
+}
+
+.topbar-actions .agy-icon-btn:hover {
+  background: rgba(255, 255, 255, 0.08) !important;
+  color: #f4f4f5 !important;
+}
+
+html.win-desktop-app ::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+html.win-desktop-app ::-webkit-scrollbar-track {
+  background: transparent;
+}
+html.win-desktop-app ::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+}
+html.win-desktop-app ::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+

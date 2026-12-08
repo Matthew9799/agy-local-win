@@ -144,10 +144,22 @@ impl HardwareProfile {
 fn detect_gpu_info(total_ram_gib: f64) -> (String, f64) {
     #[cfg(windows)]
     {
-        // Query Windows WMI/PowerShell for VideoController name & AdapterRAM (and DXGI dedicated/shared)
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        // 1. Fast Registry probe (zero PowerShell/WMI popup overhead)
+        if let Some((reg_name, reg_gib)) = query_windows_registry_gpu() {
+            if !reg_name.is_empty() && !reg_name.to_lowercase().contains("basic display") {
+                let eff_gib = if reg_gib > 0.1 { reg_gib } else { (total_ram_gib * 0.5).min(32.0) };
+                return (reg_name, eff_gib);
+            }
+        }
+
+        // 2. Hidden PowerShell WMI fallback (CREATE_NO_WINDOW guarantees zero console flash)
         let ps = r#"Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM | ConvertTo-Json -Compress"#;
         if let Ok(out) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", ps])
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
         {
             if out.status.success() {
@@ -165,8 +177,6 @@ fn detect_gpu_info(total_ram_gib: f64) -> (String, f64) {
                         if name.is_empty() || name.to_lowercase().contains("basic display") {
                             continue;
                         }
-                        // Note: Win32_VideoController.AdapterRAM is uint32 and caps at 4 GiB;
-                        // for RDNA 3.5 iGPUs with 32GB BIOS UMA, check registry qwMemorySize too.
                         let raw_bytes = item["AdapterRAM"].as_f64().unwrap_or(0.0);
                         let mut gib = raw_bytes / (1024.0 * 1024.0 * 1024.0);
                         if gib >= 3.9 {
@@ -208,10 +218,51 @@ fn detect_gpu_info(total_ram_gib: f64) -> (String, f64) {
 }
 
 #[cfg(windows)]
+fn query_windows_registry_gpu() -> Option<(String, f64)> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("reg.exe")
+        .args([
+            "query",
+            r"HKLM\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}",
+            "/s",
+            "/v",
+            "DriverDesc",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let mut name = String::new();
+    for line in txt.lines() {
+        if let Some((_, rest)) = line.split_once("REG_SZ") {
+            let cand = rest.trim().to_string();
+            if !cand.is_empty() && !cand.to_lowercase().contains("basic display") {
+                if cand.to_lowercase().contains("radeon")
+                    || cand.to_lowercase().contains("nvidia")
+                    || cand.to_lowercase().contains("amd")
+                    || name.is_empty()
+                {
+                    name = cand;
+                }
+            }
+        }
+    }
+    if name.is_empty() {
+        return None;
+    }
+    let mem = query_windows_qw_memory_gib().unwrap_or(0.0);
+    Some((name, mem))
+}
+
+#[cfg(windows)]
 fn query_windows_qw_memory_gib() -> Option<f64> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let ps = r#"(Get-ItemProperty -Path 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -Name 'HardwareInformation.qwMemorySize' -ErrorAction SilentlyContinue | Measure-Object -Property 'HardwareInformation.qwMemorySize' -Maximum).Maximum"#;
     let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", ps])
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()?;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();

@@ -11,6 +11,8 @@ pub const SERVICE_DISPLAY_NAME: &str = "Antigravity Local AI Workspace (llama.cp
 pub fn install_service() -> Result<String> {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let exe = std::env::current_exe()?;
         let bin_path = format!("\"{}\" service run", exe.display());
         let out = std::process::Command::new("sc.exe")
@@ -22,6 +24,7 @@ pub fn install_service() -> Result<String> {
                 "auto",
                 &format!("DisplayName= {}", SERVICE_DISPLAY_NAME),
             ])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()?;
         if !out.status.success() {
             anyhow::bail!(
@@ -38,6 +41,7 @@ pub fn install_service() -> Result<String> {
                 "actions=",
                 "restart/5000/restart/15000/restart/30000",
             ])
+            .creation_flags(CREATE_NO_WINDOW)
             .output();
         Ok(format!(
             "Installed Windows Service '{}' (auto-start on boot, auto-restart on failure).",
@@ -56,8 +60,10 @@ pub fn install_service() -> Result<String> {
 pub fn uninstall_service() -> Result<String> {
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("sc.exe").args(["stop", SERVICE_NAME]).output();
-        let out = std::process::Command::new("sc.exe").args(["delete", SERVICE_NAME]).output()?;
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("sc.exe").args(["stop", SERVICE_NAME]).creation_flags(CREATE_NO_WINDOW).output();
+        let out = std::process::Command::new("sc.exe").args(["delete", SERVICE_NAME]).creation_flags(CREATE_NO_WINDOW).output()?;
         if !out.status.success() {
             anyhow::bail!("sc.exe delete failed: {}", String::from_utf8_lossy(&out.stderr));
         }
@@ -72,7 +78,9 @@ pub fn uninstall_service() -> Result<String> {
 pub fn control_service(action: &str) -> Result<String> {
     #[cfg(windows)]
     {
-        let out = std::process::Command::new("sc.exe").args([action, SERVICE_NAME]).output()?;
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = std::process::Command::new("sc.exe").args([action, SERVICE_NAME]).creation_flags(CREATE_NO_WINDOW).output()?;
         let combined = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
