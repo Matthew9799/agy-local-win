@@ -99,14 +99,66 @@ pub fn normalize_url_cmp(url: &str) -> String {
 
 /// Strip a trailing leaked tool-call fragment (`<tool_call>` / `<function=`) from
 /// streamed accumulated content so `content_sync` sends the cleaned text (web parity).
-fn strip_leaked_tool_call_text(content: &mut String) {
+pub fn strip_leaked_tool_call_text(content: &mut String) {
+    // rfind runs on the lowercased copy; clamp to a char boundary before truncating
+    // the original to avoid a panic when case folding shifts byte offsets.
     let low = content.to_ascii_lowercase();
     let pos = low.rfind("<tool_call>").or_else(|| low.rfind("<function="));
     if let Some(pos) = pos {
+        let pos = floor_char_boundary(content, pos);
         content.truncate(pos);
-        let trimmed_len = content.trim_end().len();
+        let trimmed_end = content.trim_end();
+        let trimmed_len = floor_char_boundary(trimmed_end, trimmed_end.len());
         content.truncate(trimmed_len);
     }
+}
+
+/// Return the largest prefix of `s` that ends on a UTF-8 char boundary at or before `pos`.
+/// `rfind` on a lowercased copy can yield indices that are not char boundaries in the
+/// original string — clamp instead of panicking on `String::truncate`.
+pub fn floor_char_boundary(s: &str, pos: usize) -> usize {
+    let mut p = pos.min(s.len());
+    while p > 0 && !s.is_char_boundary(p) {
+        p -= 1;
+    }
+    p
+}
+
+/// True when `text` contains a (possibly partial) leaked tool-call XML fragment.
+/// Pruning must never slice these mid-tag: a half-written tool-call open tag in
+/// persisted/replayed content is exactly what renders the false "Truncated /
+/// unparsed tool call" warning card in the UI.
+pub fn contains_leaked_tool_markup(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains("tool_call") || low.contains("<function=") || low.contains("<parameter=")
+}
+
+/// Remove COMPLETE leaked tool-call blocks from accumulated content so the UI never
+/// renders them as "Truncated / unparsed tool call" warnings. Incomplete fragments
+/// are left for `strip_leaked_tool_call_text` (re-issue nudge path).
+pub fn strip_complete_leaked_calls_text(content: &mut String) {
+    let open_tag = "<tool" .to_string() + "_call>";
+    let close_tag = "</" .to_string() + "tool_call>";
+    let mut buf = std::mem::take(content);
+    loop {
+        let low = buf.to_ascii_lowercase();
+        let Some(open_rel) = low.find(&open_tag) else { break };
+        let Some(close_rel) = low.find(&close_tag) else { break };
+        if close_rel + close_tag.len() <= open_rel {
+            break;
+        }
+        let open = floor_char_boundary(&buf, open_rel);
+        let close = floor_char_boundary(&buf, close_rel);
+        let end = floor_char_boundary(&buf, (close + close_tag.len()).min(buf.len()));
+        if open >= end {
+            break;
+        }
+        buf.drain(open..end);
+    }
+    let trimmed_end = buf.trim_end();
+    let trimmed_len = floor_char_boundary(trimmed_end, trimmed_end.len());
+    buf.truncate(trimmed_len);
+    *content = buf;
 }
 
 /// Rough token estimate for a chat-completions message list (ported from agy-local-web).
@@ -139,7 +191,10 @@ fn prune_old_tool_outputs(messages: &mut [serde_json::Value], target_tokens: usi
         let role = msg["role"].as_str().unwrap_or("");
         if role == "tool" {
             if let Some(c) = msg["content"].as_str() {
-                if c.len() > 500 && !c.starts_with("[Compacted earlier tool output") {
+                if c.len() > 500
+                    && !c.starts_with("[Compacted earlier tool output")
+                    && !contains_leaked_tool_markup(c)
+                {
                     let old_len = c.len();
                     let compacted = format!(
                         "[Compacted earlier tool output ({} chars): {}...]",
@@ -154,7 +209,7 @@ fn prune_old_tool_outputs(messages: &mut [serde_json::Value], target_tokens: usi
             }
         } else if role == "assistant" {
             if let Some(c) = msg["content"].as_str() {
-                if c.len() > 1200 {
+                if c.len() > 1200 && !contains_leaked_tool_markup(c) {
                     let old_len = c.len();
                     let compacted = format!("{}...[truncated]", truncate_chars(c, 600));
                     let new_len = compacted.len();
@@ -1330,7 +1385,12 @@ impl AgentRuntime {
             if round_tool_calls.is_empty() {
                 let (clean_text, leaked_calls) = extract_leaked_tool_calls(&round_text);
                 if !leaked_calls.is_empty() {
-                    let synced_len = round_text.chars().count();
+                    // v5.0.8: capture the FULL pre-recovery round length, not just the
+                    // current round's — earlier rounds' text also lives in acc_text, so
+                    // dropping only `synced_len` chars left the raw leaked XML tail in
+                    // acc_text (persisted + replayed), rendering the false "Truncated /
+                    // unparsed tool call" warning card in the UI.
+                    let synced_len = acc_text.chars().count();
                     let mut idx = 0usize;
                     for lc in leaked_calls {
                         let fname = lc["function"]["name"].as_str().unwrap_or("tool").to_string();
@@ -1360,6 +1420,24 @@ impl AgentRuntime {
                     if !round_text.is_empty() {
                         acc_segments.push(json!({"type": "text", "text": round_text}));
                         turn.emit("text", json!({"delta": round_text})).await;
+                    }
+                }
+            } else {
+                // v5.0.8: even when nothing was recovered, scrub COMPLETE leaked
+                // tool-call blocks that remain in accumulated/streamed content so the
+                // UI never renders a false "Truncated / unparsed tool call" warning
+                // for well-formed XML the parser could not (or need not) re-execute.
+                let open_tag = "<tool".to_string() + "_call>";
+                let close_tag = "</".to_string() + "tool_call>";
+                if round_text.contains(&open_tag) && round_text.contains(&close_tag) {
+                    let mut scrubbed = round_text.clone();
+                    strip_complete_leaked_calls_text(&mut scrubbed);
+                    if scrubbed != round_text {
+                        round_text = scrubbed;
+                        let mut acc = acc_text.clone();
+                        strip_complete_leaked_calls_text(&mut acc);
+                        acc_text = acc;
+                        turn.emit("content_sync", json!({"content": acc_text})).await;
                     }
                 }
             }

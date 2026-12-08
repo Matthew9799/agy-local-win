@@ -930,3 +930,42 @@ fn test_merge_steps_preserves_full_plan_across_partial_updates() {
     assert_eq!(merge_steps(&[], &existing).len(), 5);
     assert_eq!(merge_steps(&existing, &[]).len(), 5);
 }
+
+#[test]
+fn test_leaked_markup_helpers_v2_0_7() {
+    use agy_local_win::agent::{
+        contains_leaked_tool_markup, floor_char_boundary, strip_complete_leaked_calls_text,
+        strip_leaked_tool_call_text,
+    };
+
+    // floor_char_boundary clamps non-boundary indices instead of panicking
+    assert_eq!(floor_char_boundary("h\u{e9}llo", 2), 1);
+    assert_eq!(floor_char_boundary("abc", 99), 3);
+    assert_eq!(floor_char_boundary("abc", 1), 1);
+
+    // contains_leaked_tool_markup catches complete + partial fragments
+    let open_tag = "<tool".to_string() + "_call>";
+    assert!(contains_leaked_tool_markup(&format!("text {open_tag} ...")));
+    assert!(contains_leaked_tool_markup(&("partial fragment <fun".to_string() + "ction=")));
+    assert!(!contains_leaked_tool_markup("Normal reply with no markup."));
+
+    // strip_complete_leaked_calls_text removes well-formed blocks only
+    let close_tag = "</".to_string() + "tool_call>";
+    let mut content = format!(
+        "Before block.\n{open_tag}\n<function=view_file>\n<parameter=path>x.rs</parameter>\n</function>\n{close_tag}\nAfter."
+    );
+    strip_complete_leaked_calls_text(&mut content);
+    assert!(!content.contains("view_file"));
+    assert!(content.contains("Before block.") && content.contains("After."));
+
+    // Incomplete (unclosed) fragment survives for the nudge path
+    let mut partial = format!("Working... {open_tag}\n<function=run_command>");
+    let before = partial.clone();
+    strip_complete_leaked_calls_text(&mut partial);
+    assert_eq!(partial, before, "unclosed fragment must survive");
+
+    // strip_leaked_tool_call_text truncates at the LAST marker, char-boundary safe
+    let mut tail = format!("caf\u{e9} done {open_tag}\n<function=edit_file>trunc");
+    strip_leaked_tool_call_text(&mut tail);
+    assert!(tail.ends_with("caf\u{e9} done"), "got: {tail}");
+}
