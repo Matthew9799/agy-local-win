@@ -1,6 +1,6 @@
 use crate::config::AppConfig;
 use crate::db::Database;
-use crate::engine::EngineManager;
+use crate::engine::{clean_model_display_name, EngineManager};
 use crate::skills;
 use crate::tools::{
     detect_leaked_tool_call, execute_tool, finalize_steps, is_spurious_cancel_chunk, normalize_steps,
@@ -8,6 +8,7 @@ use crate::tools::{
 };
 use anyhow::Result;
 use futures_util::StreamExt;
+use regex::Regex;
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -86,6 +87,97 @@ pub struct ResolvedUpstream {
     pub is_local_managed: bool,
 }
 
+pub fn normalize_url_cmp(url: &str) -> String {
+    let mut s = url.trim().trim_end_matches('/').to_lowercase();
+    if let Some(stripped) = s.strip_suffix("/v1") {
+        s = stripped.to_string();
+    }
+    s
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    s.chars().take(max_chars).collect()
+}
+
+pub fn clean_sidebar_text(raw: &str, max_chars: usize) -> String {
+    let think_re = Regex::new(r"(?is)<think>[\s\S]*?</think>").unwrap();
+    let stripped = think_re.replace_all(raw, " ");
+    let mut flat = stripped
+        .replace("```json", " ")
+        .replace("```", " ")
+        .replace(['\r', '\n', '\t'], " ");
+    flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = flat
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+        .trim();
+    let without_prefix = if trimmed.to_lowercase().starts_with("summary:") {
+        trimmed[8..].trim()
+    } else {
+        trimmed
+    };
+    truncate_chars(without_prefix, max_chars)
+}
+
+pub fn parse_title_and_summary(raw: &str) -> (String, String) {
+    let think_re = Regex::new(r"(?is)<think>[\s\S]*?</think>").unwrap();
+    let no_think = think_re.replace_all(raw, "");
+    let fenced = no_think
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+
+    let mut title = String::new();
+    let mut summary = String::new();
+
+    if let (Some(start), Some(end)) = (fenced.find('{'), fenced.rfind('}')) {
+        if end > start {
+            if let Ok(obj) = serde_json::from_str::<serde_json::Value>(&fenced[start..=end]) {
+                if let Some(t) = obj.get("title").and_then(|v| v.as_str()) {
+                    title = clean_sidebar_text(t, 48).trim_end_matches('.').trim().to_string();
+                }
+                if let Some(s) = obj.get("summary").and_then(|v| v.as_str()) {
+                    summary = clean_sidebar_text(s, 115);
+                }
+            }
+        }
+    }
+
+    if title.is_empty() && summary.is_empty() {
+        for ln in fenced.lines() {
+            let low = ln.trim().to_lowercase();
+            if low.starts_with("title:") {
+                if let Some((_, rest)) = ln.split_once(':') {
+                    title = clean_sidebar_text(rest, 48).trim_end_matches('.').trim().to_string();
+                }
+            } else if low.starts_with("summary:") {
+                if let Some((_, rest)) = ln.split_once(':') {
+                    summary = clean_sidebar_text(rest, 115);
+                }
+            }
+        }
+    }
+
+    if title.is_empty() && summary.is_empty() {
+        if let Some(first_line) = fenced.lines().find(|l| !l.trim().is_empty()) {
+            title = clean_sidebar_text(first_line, 48).trim_end_matches('.').trim().to_string();
+        }
+    }
+
+    if !title.is_empty()
+        && !summary.is_empty()
+        && summary.trim_end_matches('.').eq_ignore_ascii_case(title.trim_end_matches('.'))
+    {
+        summary.clear();
+    }
+    (title, summary)
+}
+
 impl AgentRuntime {
     pub fn new(db: Arc<Database>, cfg: Arc<Mutex<AppConfig>>, engine: Arc<EngineManager>) -> Arc<Self> {
         let http_client = reqwest::Client::builder()
@@ -105,12 +197,15 @@ impl AgentRuntime {
 
     pub async fn resolve_upstream(&self, conv_model: &str) -> ResolvedUpstream {
         let cfg = self.cfg.lock().await.clone();
+        let local_base = cfg.llama_base_url();
         if let Some(conn) = self.db.get_setting("llm_connection") {
             let ptype = conn["type"].as_str().unwrap_or("llama_cpp");
             let url = conn["base_url"].as_str().unwrap_or("").trim().trim_end_matches('/').to_string();
             let api_key = conn["api_key"].as_str().unwrap_or("").to_string();
             let conn_model = conn["model"].as_str().unwrap_or("auto");
-            if !url.is_empty() && ptype != "llama_cpp" {
+            let is_custom = !url.is_empty()
+                && (ptype != "llama_cpp" || normalize_url_cmp(&url) != normalize_url_cmp(&local_base));
+            if is_custom {
                 let model = if !conv_model.is_empty() && conv_model != "auto" {
                     conv_model.to_string()
                 } else {
@@ -127,19 +222,156 @@ impl AgentRuntime {
         let fallback_model = if !conv_model.is_empty() && conv_model != "auto" {
             conv_model.to_string()
         } else if !cfg.engine.model_path.is_empty() {
-            PathBuf::from(&cfg.engine.model_path)
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "local-model".to_string())
+            let clean = clean_model_display_name(&cfg.engine.model_path);
+            if clean.is_empty() {
+                "auto".to_string()
+            } else {
+                clean
+            }
         } else {
             "auto".to_string()
         };
         ResolvedUpstream {
-            base_url: cfg.llama_base_url(),
+            base_url: local_base,
             api_key: String::new(),
             model: fallback_model,
             is_local_managed: true,
         }
+    }
+
+    async fn emit_live_event_if_open(&self, cid: &str, event: &str, data: serde_json::Value) {
+        let turn_opt = { self.active_turns.lock().await.get(cid).cloned() };
+        if let Some(t) = turn_opt {
+            if !t.finished.load(Ordering::SeqCst) {
+                t.emit(event, data).await;
+            }
+        }
+    }
+
+    async fn generate_initial_sidebar_meta(
+        &self,
+        cid: &str,
+        first_prompt: &str,
+        upstream: &ResolvedUpstream,
+        turn: &LiveTurn,
+    ) {
+        let text = first_prompt.trim();
+        if text.is_empty() || upstream.base_url.trim().is_empty() {
+            return;
+        }
+        let sys_msg = "You are naming a new chat in a sidebar that shows TWO distinct lines: a short header title and a very short subtitle summary underneath it. Return ONLY valid JSON with two keys: {\"title\": \"...\", \"summary\": \"...\"}. Rules: `title` must be a punchy 2-5 word header (max 42 chars, no trailing period). `summary` must be a very short 1-sentence subtitle (6-14 words, max 95 chars) describing what the user is asking for, and MUST NOT repeat the title verbatim. Plain text only, no markdown or emojis.";
+        let prompt_clip = truncate_chars(text, 700);
+        let user_msg = format!("Opening message:\n{}", prompt_clip);
+
+        let url = format!("{}/chat/completions", upstream.base_url.trim_end_matches('/'));
+        let body = json!({
+            "model": if upstream.model.is_empty() { "auto" } else { &upstream.model },
+            "messages": [
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": user_msg}
+            ],
+            "max_tokens": 256,
+            "temperature": 0.3,
+            "stream": false
+        });
+        let mut req = self.http_client.post(&url).timeout(std::time::Duration::from_secs(14)).json(&body);
+        if !upstream.api_key.is_empty() {
+            req = req.bearer_auth(&upstream.api_key);
+        }
+        if let Ok(resp) = req.send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<serde_json::Value>().await {
+                    let raw = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
+                    let (title, summary) = parse_title_and_summary(raw);
+                    if !title.is_empty() {
+                        let _ = self.db.update_conversation(cid, Some(&title), None, None, None, None, None, None, None, None, None);
+                        turn.emit("title", json!({"title": title})).await;
+                    }
+                    if !summary.is_empty() {
+                        let _ = self.db.set_conversation_summary(cid, &summary);
+                        turn.emit("summary", json!({"summary": summary})).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Generate or refresh the LLM-driven sidebar summary for a conversation.
+    pub async fn refresh_conversation_summary(&self, cid: &str, allow_heuristic_fallback: bool) -> Option<String> {
+        let conv = self.db.get_conversation(cid)?;
+        let msgs = self.db.get_messages(cid);
+        let turns: Vec<_> = msgs
+            .iter()
+            .filter(|m| (m.role == "user" || m.role == "assistant") && !m.content.trim().is_empty())
+            .collect();
+        if turns.is_empty() {
+            return None;
+        }
+        let start_idx = turns.len().saturating_sub(8);
+        let mut transcript_parts = Vec::new();
+        for m in &turns[start_idx..] {
+            let cleaned = clean_sidebar_text(&m.content, 650);
+            if cleaned.is_empty() {
+                continue;
+            }
+            let who = if m.role == "user" { "User" } else { "Assistant" };
+            transcript_parts.push(format!("{}: {}", who, cleaned));
+        }
+        let transcript = transcript_parts.join("\n");
+        if transcript.trim().is_empty() {
+            return None;
+        }
+
+        let upstream = self.resolve_upstream(&conv.model).await;
+        let can_call_llm = !upstream.base_url.trim().is_empty()
+            && (!upstream.is_local_managed || self.engine.status().await.healthy);
+
+        let mut summary = String::new();
+        if can_call_llm {
+            let sys_msg = "Summarize the conversation so far as ONE plain-text sentence for a sidebar preview (max 160 characters). No markdown, no quotes, no emojis, no leading 'Summary:'. State what the discussion is about or the current outcome. If an earlier summary is provided, fold in any new developments.";
+            let prev_note = if !conv.summary.trim().is_empty() {
+                format!("\n\nEarlier summary: {}", conv.summary.trim())
+            } else {
+                String::new()
+            };
+            let user_msg = format!("Conversation transcript:{}\n\n{}", prev_note, transcript);
+            let url = format!("{}/chat/completions", upstream.base_url.trim_end_matches('/'));
+            let body = json!({
+                "model": if upstream.model.is_empty() { "auto" } else { &upstream.model },
+                "messages": [
+                    {"role": "system", "content": sys_msg},
+                    {"role": "user", "content": user_msg}
+                ],
+                "max_tokens": 256,
+                "temperature": 0.3,
+                "stream": false
+            });
+            let mut req = self.http_client.post(&url).timeout(std::time::Duration::from_secs(20)).json(&body);
+            if !upstream.api_key.is_empty() {
+                req = req.bearer_auth(&upstream.api_key);
+            }
+            if let Ok(resp) = req.send().await {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<serde_json::Value>().await {
+                        let raw = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
+                        summary = clean_sidebar_text(raw, 160);
+                    }
+                }
+            }
+        }
+
+        if summary.is_empty() && allow_heuristic_fallback && conv.summary.trim().is_empty() {
+            if let Some(last) = turns.iter().rev().find(|m| m.role == "assistant").or_else(|| turns.last()) {
+                summary = clean_sidebar_text(&last.content, 160);
+            }
+        }
+
+        if summary.is_empty() || summary == conv.summary {
+            return if conv.summary.is_empty() { None } else { Some(conv.summary) };
+        }
+        let _ = self.db.set_conversation_summary(cid, &summary);
+        self.emit_live_event_if_open(cid, "summary", json!({"summary": summary})).await;
+        Some(summary)
     }
 
     pub async fn is_running(&self, cid: &str) -> bool {
@@ -309,8 +541,10 @@ impl AgentRuntime {
         };
         let msg_id = assistant_msg.id.clone();
 
+        let mut is_new_conv = false;
         if let Some(conv) = self.db.get_conversation(&cid) {
-            if conv.title == "New Conversation" || conv.title == "New Chat" || conv.title.trim().is_empty() {
+            is_new_conv = conv.title == "New Conversation" || conv.title == "New Chat" || conv.title.trim().is_empty();
+            if is_new_conv {
                 let first_part = prompt
                     .split("[Attached")
                     .next()
@@ -322,6 +556,7 @@ impl AgentRuntime {
                 let clean = snippet.trim();
                 if !clean.is_empty() {
                     let _ = self.db.update_conversation(&cid, Some(clean), None, None, None, None, None, None, None, None, None);
+                    turn.emit("title", json!({"title": clean})).await;
                 }
             }
         }
@@ -352,6 +587,17 @@ impl AgentRuntime {
             }
         }
         self.engine.touch_activity();
+
+        if is_new_conv && !prompt.trim().is_empty() {
+            let can_init_meta = !upstream.is_local_managed || self.engine.status().await.healthy;
+            if can_init_meta {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    self.generate_initial_sidebar_meta(&cid, &prompt, &upstream, &turn),
+                )
+                .await;
+            }
+        }
 
         let workspace = if conv.workspace.trim().is_empty() {
             self.cfg.lock().await.default_workspace.clone()
@@ -686,6 +932,13 @@ impl AgentRuntime {
                 }),
             )
             .await;
+            if final_status == "done" && !acc_text.trim().is_empty() {
+                let this = self.clone();
+                let cid_bg = cid.clone();
+                tokio::spawn(async move {
+                    let _ = this.refresh_conversation_summary(&cid_bg, true).await;
+                });
+            }
         }
     }
 

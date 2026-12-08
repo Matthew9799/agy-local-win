@@ -693,6 +693,7 @@
       state.defaultReasoningLevel = st.default_reasoning_level ? String(st.default_reasoning_level).toLowerCase() : "";
       const ptype = st.provider_type || "strata";
       const plabel = st.provider_label || st.engine || "LLM";
+      const displayModel = formatModelDisplayName(st.model || st.models?.[0] || "");
       applyProviderChrome(ptype, plabel);
       syncComposerModelChip();
 
@@ -703,13 +704,13 @@
       if (sideDot) sideDot.className = dotCls;
       if (st.desktop_reachable) {
         if (ptype === "strata") {
-          $("status-primary").textContent = `${st.model || "Strata"} · ${st.loaded ? "Loaded" : "Standby"}`;
+          $("status-primary").textContent = `${displayModel || "Strata"} · ${st.loaded ? "Loaded" : "Standby"}`;
           const gpu = st.gpu ? `${st.gpu.name} (${Math.round(st.gpu.used_mib)}/${Math.round(st.gpu.total_mib)} MiB · ${Math.round(st.gpu.temp_c)}°C)` : `${st.host}:${st.port}`;
           $("status-secondary").textContent = `Strata ${st.engine || ""} · ${gpu}`;
         } else {
           const ctxTxt = st.context_native ? ` · ${Math.round(st.context_native / 1024)}k ctx` : "";
-          $("status-primary").textContent = `${st.model || plabel} · Ready`;
-          $("status-secondary").textContent = `${plabel} · ${st.host || st.base_url || ""}${ctxTxt}`;
+          $("status-primary").textContent = `${displayModel || plabel} · ${st.loaded ? "Ready" : "Standby"}`;
+          $("status-secondary").textContent = `${plabel} · ${st.base_url || st.host || ""}${ctxTxt}`;
         }
       } else {
         $("status-primary").textContent = st.auth_error ? `${plabel} Auth Error` : `${plabel} Offline`;
@@ -1152,6 +1153,15 @@
   }
   let _onSelectReasoningLevel = null;
 
+  function formatModelDisplayName(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    const isPath = /^[a-zA-Z]:\\|^\/|\\|\.gguf$/i.test(s);
+    if (!isPath) return s;
+    const base = s.split(/[/\\]/).pop() || s;
+    return base.replace(/\.gguf$/i, "") || base;
+  }
+
   function getActiveModelDisplay() {
     const activeConv = state.conversations.find((c) => c.id === state.activeConvId);
     const backend = activeConv?.backend || $("backend-select")?.value || "primary";
@@ -1162,7 +1172,7 @@
     const connModel = state.connection?.model && state.connection.model !== "auto" ? state.connection.model : "";
     const liveName = state.liveModelName || state.availableModels?.[0] || "";
     const raw = convModel || liveName || connModel || "No model loaded";
-    const pretty = raw.split("/").pop().replace(/\.gguf$/i, "");
+    const pretty = formatModelDisplayName(raw);
     return { name: pretty || raw, backend: state.connection?.type || backend };
   }
 
@@ -3629,9 +3639,10 @@
             }
             settleLiveUi("done");
             // The backend refreshes the sidebar summary asynchronously after the
-            // turn settles (it may miss this stream's close) — re-sync the list
-            // so the preview line appears/updates without a manual reload.
+            // turn settles — re-sync cleanly at 1.2s and 3.8s so the LLM summary
+            // appears without needing a manual reload.
             setTimeout(() => { loadConversations($("conv-search").value).catch(() => {}); }, 1200);
+            setTimeout(() => { if (!state.streaming) loadConversations($("conv-search").value).catch(() => {}); }, 3800);
           } else if (evName === "error") {
             terminalEvent = "error";
             for (const t of asstMsg.tools) {
@@ -5640,6 +5651,33 @@
     return payload;
   }
 
+  function renderProbedModelPills(models) {
+    const wrap = $("conn-probed-models");
+    if (!wrap) return;
+    wrap.innerHTML = "";
+    const list = Array.isArray(models) ? models.map((m) => String(m || "").trim()).filter(Boolean) : [];
+    if (!list.length) {
+      wrap.classList.add("hidden");
+      return;
+    }
+    wrap.classList.remove("hidden");
+    const curVal = $("conn-model").value.trim();
+    for (const m of list.slice(0, 12)) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const clean = formatModelDisplayName(m);
+      const isSelected = curVal === m || (curVal && curVal !== "auto" && formatModelDisplayName(curVal) === clean);
+      btn.className = `btn btn-xs ${isSelected ? "btn-primary" : "btn-ghost"}`;
+      btn.title = m;
+      btn.textContent = clean;
+      btn.addEventListener("click", () => {
+        $("conn-model").value = m;
+        renderProbedModelPills(list);
+      });
+      wrap.appendChild(btn);
+    }
+  }
+
   async function runConnectionTest(populateOnly = false) {
     const box = $("conn-test-result");
     let payload;
@@ -5650,7 +5688,7 @@
       return;
     }
     box.className = "conn-test-result";
-    box.textContent = populateOnly ? "Fetching models…" : "Testing connection…";
+    box.textContent = populateOnly ? "Probing connected server models…" : "Testing connection…";
     box.classList.remove("hidden");
     try {
       const res = await api("/api/settings/connection/test", { method: "POST", body: JSON.stringify(payload) });
@@ -5661,16 +5699,23 @@
         opt.value = m;
         dl.appendChild(opt);
       }
+      renderProbedModelPills(res.models || []);
       if (res.ok) {
+        if (Array.isArray(res.models) && res.models.length) {
+          state.availableModels = res.models.map((x) => String(x));
+          if (!state.liveModelName) state.liveModelName = state.availableModels[0];
+          syncComposerModelChip();
+        }
         const ctxNote = res.context_native ? ` · Context: ${res.context_native.toLocaleString()} tok` : "";
         const latNote = res.latency_ms ? ` (${res.latency_ms}ms)` : "";
         const modelsNote = (res.models && res.models.length)
-          ? `Models (${res.models.length}): ${res.models.slice(0, 6).join(", ")}${res.models.length > 6 ? "…" : ""}`
+          ? `Models (${res.models.length}): ${res.models.slice(0, 6).map(formatModelDisplayName).join(", ")}${res.models.length > 6 ? "…" : ""}`
           : "Connected (no models listed on /v1/models)";
         box.className = "conn-test-result ok";
         box.textContent = `✓ Connected${latNote}${ctxNote} — ${modelsNote}`;
         if (populateOnly && res.models?.length && (!$("conn-model").value.trim() || $("conn-model").value.trim() === "auto")) {
           $("conn-model").value = res.models[0];
+          renderProbedModelPills(res.models);
         }
       } else {
         box.className = "conn-test-result err";
@@ -5717,6 +5762,9 @@
       state.providerPresets = connData.presets || state.providerPresets;
       state.connection = connData.connection;
       populateConnectionForm(connData.connection);
+      if (connData.connection?.base_url || connData.connection?.type === "llama_cpp") {
+        runConnectionTest(true).catch(() => {});
+      }
     }
     updateSecurityBadges();
     await Promise.all([loadSessions(), loadPasskeys(), loadMcpSettings(defaultTab === "mcp"), syncPushUiState()]);
@@ -6138,16 +6186,19 @@
       }
       for (let i = 0; i < serverModels.slice(0, 12).length; i++) {
         const mid = String(serverModels[i] || "").trim();
-        if (!mid || seen.has(mid)) continue;
-        seen.add(mid);
+        const cleanMid = formatModelDisplayName(mid);
+        if (!mid || seen.has(cleanMid)) continue;
+        seen.add(cleanMid);
+        const liveClean = formatModelDisplayName(state.liveModelName);
+        const activeClean = formatModelDisplayName(activeModel);
         entries.push({
           key: `primary:${mid}`,
-          name: mid.split("/").pop().replace(/\.gguf$/i, ""),
+          name: cleanMid,
           backend: "primary",
           model: mid,
           brandHint: state.connection?.type || "llama_cpp",
-          badge: i === 0 && mid === state.liveModelName ? (state.connection?.label || "Active") : "",
-          active: activeBackend !== "gemini" && ((activeModel === "auto" && i === 0) || activeModel === mid),
+          badge: i === 0 && cleanMid === liveClean ? (state.connection?.label || "Active") : "",
+          active: activeBackend !== "gemini" && ((activeModel === "auto" && i === 0) || activeModel === mid || (activeClean && activeClean === cleanMid)),
         });
       }
 
@@ -6155,7 +6206,7 @@
       for (const prof of state.profiles || []) {
         entries.push({
           key: `profile:${prof.id}`,
-          name: prof.model && prof.model !== "auto" ? prof.model : prof.name,
+          name: formatModelDisplayName(prof.model && prof.model !== "auto" ? prof.model : prof.name),
           backend: "profile",
           profileId: prof.id,
           brandHint: prof.type || "",
@@ -6250,13 +6301,27 @@
     }
     _onSelectReasoningLevel = setReasoningLevel;
 
+    async function probeServerModelsIntoSheet() {
+      const btn = $("btn-probe-server-models");
+      if (btn) btn.classList.add("spinning");
+      try {
+        await refreshStatus();
+        renderModelSheetList();
+        syncComposerModelChip();
+        refreshLiveContext(true);
+      } finally {
+        if (btn) btn.classList.remove("spinning");
+      }
+    }
+
     $("btn-model-picker")?.addEventListener("click", () => {
       syncComposerModelChip();
       renderModelSheetList();
       showModelSheetView("model");
       $("model-sheet-modal")?.classList.remove("hidden");
-      refreshLiveContext(true);
+      probeServerModelsIntoSheet();
     });
+    $("btn-probe-server-models")?.addEventListener("click", probeServerModelsIntoSheet);
     $("btn-close-model-sheet")?.addEventListener("click", () => $("model-sheet-modal")?.classList.add("hidden"));
     $("model-sheet-modal")?.addEventListener("click", (ev) => {
       if (ev.target === $("model-sheet-modal")) $("model-sheet-modal").classList.add("hidden");
@@ -6802,7 +6867,13 @@
       $("mcp-scan-dir-input").value = "";
       await loadMcpSettings(true);
     });
-    $("conn-type").addEventListener("change", (ev) => applyConnectionTypeUI(ev.target.value, true));
+    $("conn-type").addEventListener("change", (ev) => {
+      applyConnectionTypeUI(ev.target.value, true);
+      if (ev.target.value !== "gemini") runConnectionTest(true).catch(() => {});
+    });
+    $("conn-base-url").addEventListener("change", () => {
+      if ($("conn-base-url").value.trim()) runConnectionTest(true).catch(() => {});
+    });
     $("btn-conn-test").addEventListener("click", () => runConnectionTest(false));
     $("btn-conn-fetch").addEventListener("click", () => runConnectionTest(true));
     $("btn-conn-save").addEventListener("click", saveConnectionSettings);

@@ -608,8 +608,9 @@
                 <div class="inline-row">
                   <input id="conn-model" class="input-text mono" list="conn-model-datalist" type="text" placeholder="auto (or enter / fetch model ID)" />
                   <datalist id="conn-model-datalist"></datalist>
-                  <button id="btn-conn-fetch" type="button" class="btn btn-ghost btn-sm" title="Query /v1/models">↻ Fetch</button>
+                  <button id="btn-conn-fetch" type="button" class="btn btn-ghost btn-sm" title="Probe server models">↻ Fetch</button>
                 </div>
+                <div id="conn-probed-models" class="inline-row hidden" style="flex-wrap:wrap;gap:6px;margin-top:6px;"></div>
               </div>
 
               <div class="two-col">
@@ -1104,7 +1105,10 @@
       <div id="model-sheet-main">
         <div class="ms-head">
           <span class="ms-title">Model</span>
-          <button id="btn-close-model-sheet" type="button" class="icon-btn" title="Close" aria-label="Close">✕</button>
+          <div class="inline-row" style="gap:6px;">
+            <button id="btn-probe-server-models" type="button" class="icon-btn" title="Probe connected server for available models" aria-label="Probe server">↻</button>
+            <button id="btn-close-model-sheet" type="button" class="icon-btn" title="Close" aria-label="Close">✕</button>
+          </div>
         </div>
 
         <div class="ms-reasoning-row">

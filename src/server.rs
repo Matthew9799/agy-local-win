@@ -1,11 +1,11 @@
-use crate::agent::{AgentRuntime, SseFrame};
+use crate::agent::{normalize_url_cmp, AgentRuntime, SseFrame};
 use crate::auth::{
     extract_cookie, generate_session_token, hash_password, hash_token, is_setup_complete,
     setup_initial_user, verify_password, SESSION_COOKIE_NAME,
 };
 use crate::config::{ensure_within_workspace, AppConfig};
 use crate::db::Database;
-use crate::engine::{EngineManager, ReasoningCapabilities};
+use crate::engine::{clean_model_display_name, EngineManager, ReasoningCapabilities};
 use crate::extract::extract_document_text;
 use crate::hardware::HardwareProfile;
 use crate::models::{list_local_models, rdna35_presets, ModelDownloader};
@@ -597,52 +597,162 @@ async fn api_security_change_password(State(st): State<AppState>, headers: Heade
 }
 
 // ---------- Status, Config, Engine & Hardware ----------
-async fn gather_models_list(st: &AppState, conn_base_url: Option<&str>, conn_api_key: Option<&str>) -> (bool, Vec<String>) {
-    let mut out = Vec::new();
-    let mut server_reachable = false;
-    let cfg = st.cfg.lock().await.clone();
-    let base = conn_base_url
-        .map(|s| s.trim_end_matches('/'))
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| cfg.llama_base_url());
-    let root = base.trim_end_matches("/v1");
+fn provider_label_for_type(ptype: &str) -> &'static str {
+    match ptype.trim().to_lowercase().as_str() {
+        "llama_cpp" => "llama.cpp (llama-server)",
+        "ollama" => "Ollama",
+        "lm_studio" => "LM Studio",
+        "openai_compat" => "OpenAI-Compatible",
+        "strata" => "Strata Engine",
+        "gemini" => "Google Gemini Cloud",
+        _ => "Custom Endpoint",
+    }
+}
 
-    if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_millis(1200)).build() {
-        let target = format!("{}/models", base);
-        let mut req = client.get(&target);
-        if let Some(k) = conn_api_key.filter(|s| !s.is_empty()) {
-            req = req.bearer_auth(k);
+fn provider_presets_json(cfg: &AppConfig) -> Value {
+    json!({
+        "llama_cpp": {"label": "Built-in llama.cpp", "default_base_url": cfg.llama_base_url(), "default_model": "auto"},
+        "ollama": {"label": "Ollama Local", "default_base_url": "http://127.0.0.1:11434/v1", "default_model": "auto"},
+        "lm_studio": {"label": "LM Studio", "default_base_url": "http://127.0.0.1:1234/v1", "default_model": "auto"},
+        "openai_compat": {"label": "OpenAI-Compatible Server", "default_base_url": "https://api.openai.com/v1", "default_model": "auto"},
+    })
+}
+
+fn redact_connection(mut conn: Value) -> Value {
+    let ptype = conn["type"].as_str().unwrap_or("llama_cpp").to_string();
+    let has_key = conn["has_api_key"].as_bool().unwrap_or(false)
+        || !conn["api_key"].as_str().unwrap_or("").trim().is_empty();
+    if let Some(obj) = conn.as_object_mut() {
+        obj.remove("api_key");
+        obj.insert("has_api_key".to_string(), json!(has_key));
+        obj.entry("label".to_string()).or_insert_with(|| json!(provider_label_for_type(&ptype)));
+    }
+    conn
+}
+
+/// Format a model ID or filesystem path for display without leaking Windows/POSIX paths or `.gguf`.
+fn format_display_model_if_path(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let looks_like_file_path = t.contains('\\')
+        || t.starts_with('/')
+        || (t.len() >= 3 && t.as_bytes()[1] == b':')
+        || t.to_lowercase().ends_with(".gguf");
+    if looks_like_file_path {
+        clean_model_display_name(t)
+    } else {
+        t.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ServerProbeResult {
+    pub reachable: bool,
+    pub auth_error: bool,
+    pub http_status: u16,
+    pub models: Vec<String>,
+    pub model_alias: String,
+    pub context_native: Option<u64>,
+    pub latency_ms: u64,
+    pub error: Option<String>,
+}
+
+pub async fn probe_server_models_and_meta(
+    base_url: &str,
+    api_key: &str,
+    ptype: &str,
+    timeout_ms: u64,
+) -> ServerProbeResult {
+    let t0 = std::time::Instant::now();
+    let mut res = ServerProbeResult::default();
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        res.error = Some("Base URL is empty".to_string());
+        return res;
+    }
+    let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    let models_url = if trimmed.ends_with("/v1") {
+        format!("{}/models", trimmed)
+    } else {
+        format!("{}/v1/models", root)
+    };
+
+    let Ok(client) = reqwest::Client::builder().timeout(Duration::from_millis(timeout_ms)).build() else {
+        res.error = Some("HTTP client init failed".to_string());
+        return res;
+    };
+
+    let send_get = |url: String| {
+        let mut r = client.get(&url);
+        if !api_key.trim().is_empty() {
+            r = r.bearer_auth(api_key.trim());
         }
-        if let Ok(resp) = req.send().await {
-            if resp.status().is_success() {
-                server_reachable = true;
+        r.send()
+    };
+
+    // 1. OpenAI-compatible GET /v1/models (or /models)
+    match send_get(models_url.clone()).await {
+        Ok(resp) => {
+            res.http_status = resp.status().as_u16();
+            if res.http_status == 401 || res.http_status == 403 {
+                res.auth_error = true;
+                res.error = Some(format!("Authentication rejected (HTTP {})", res.http_status));
+            } else if resp.status().is_success() {
+                res.reachable = true;
                 if let Ok(v) = resp.json::<Value>().await {
-                    if let Some(arr) = v["data"].as_array() {
+                    let arr_opt = v["data"].as_array().or_else(|| v.as_array());
+                    if let Some(arr) = arr_opt {
                         for item in arr {
-                            if let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) {
-                                if !out.contains(&id.to_string()) {
-                                    out.push(id.to_string());
+                            let mid_raw = item["id"]
+                                .as_str()
+                                .or_else(|| item["model"].as_str())
+                                .or_else(|| item["name"].as_str())
+                                .unwrap_or("")
+                                .trim();
+                            if !mid_raw.is_empty() {
+                                let clean = format_display_model_if_path(mid_raw);
+                                if !clean.is_empty() && !res.models.contains(&clean) {
+                                    res.models.push(clean);
+                                }
+                            }
+                            if res.context_native.is_none() {
+                                let ctx = item["context_length"]
+                                    .as_u64()
+                                    .or_else(|| item["max_model_len"].as_u64())
+                                    .or_else(|| item["meta"]["n_ctx_train"].as_u64());
+                                if ctx.unwrap_or(0) > 0 {
+                                    res.context_native = ctx;
                                 }
                             }
                         }
                     }
                 }
+            } else {
+                res.error = Some(format!("HTTP {}", res.http_status));
             }
         }
-        // Ollama native /api/tags fallback if OpenAI /models yielded nothing
-        if out.is_empty() {
-            let tags_url = format!("{}/api/tags", root);
-            if let Ok(resp) = client.get(&tags_url).send().await {
-                if resp.status().is_success() {
-                    server_reachable = true;
-                    if let Ok(v) = resp.json::<Value>().await {
-                        if let Some(arr) = v["models"].as_array() {
-                            for item in arr {
-                                if let Some(nm) = item["name"].as_str().or_else(|| item["model"].as_str()).filter(|s| !s.is_empty()) {
-                                    if !out.contains(&nm.to_string()) {
-                                        out.push(nm.to_string());
-                                    }
+        Err(e) => {
+            res.error = Some(e.to_string());
+        }
+    }
+
+    // Fallback to literal {trimmed}/models if base did not end with /v1 and /v1/models did not succeed
+    if !res.reachable && !res.auth_error && !trimmed.ends_with("/v1") {
+        let fallback_url = format!("{}/models", trimmed);
+        if let Ok(resp) = send_get(fallback_url).await {
+            if resp.status().is_success() {
+                res.reachable = true;
+                res.http_status = resp.status().as_u16();
+                res.error = None;
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(arr) = v["data"].as_array() {
+                        for item in arr {
+                            if let Some(mid) = item["id"].as_str().filter(|s| !s.trim().is_empty()) {
+                                let clean = format_display_model_if_path(mid);
+                                if !clean.is_empty() && !res.models.contains(&clean) {
+                                    res.models.push(clean);
                                 }
                             }
                         }
@@ -651,37 +761,120 @@ async fn gather_models_list(st: &AppState, conn_base_url: Option<&str>, conn_api
             }
         }
     }
-    (server_reachable, out)
+
+    // 2. llama.cpp /props (gives exact n_ctx and model_alias / model_path)
+    if !res.auth_error && (ptype == "llama_cpp" || ptype == "auto" || ptype == "openai_compat" || res.models.is_empty()) {
+        let props_url = format!("{}/props", root);
+        if let Ok(resp) = send_get(props_url).await {
+            if resp.status().is_success() {
+                res.reachable = true;
+                if res.http_status == 0 {
+                    res.http_status = 200;
+                }
+                res.error = None;
+                if let Ok(pdata) = resp.json::<Value>().await {
+                    let n_ctx = pdata["default_generation_settings"]["n_ctx"]
+                        .as_u64()
+                        .or_else(|| pdata["n_ctx"].as_u64());
+                    if n_ctx.unwrap_or(0) > 0 {
+                        res.context_native = n_ctx;
+                    }
+                    let raw_alias = pdata["model_alias"]
+                        .as_str()
+                        .or_else(|| pdata["model_path"].as_str())
+                        .unwrap_or("");
+                    let alias = format_display_model_if_path(raw_alias);
+                    if !alias.is_empty() {
+                        res.model_alias = alias.clone();
+                        if !res.models.contains(&alias) {
+                            res.models.insert(0, alias);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Ollama /api/tags fallback
+    if res.models.is_empty() && !res.auth_error {
+        let tags_url = format!("{}/api/tags", root);
+        if let Ok(resp) = send_get(tags_url).await {
+            if resp.status().is_success() {
+                res.reachable = true;
+                res.http_status = 200;
+                res.error = None;
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(arr) = v["models"].as_array() {
+                        for item in arr {
+                            if let Some(nm) = item["name"].as_str().or_else(|| item["model"].as_str()).filter(|s| !s.is_empty()) {
+                                let clean = format_display_model_if_path(nm);
+                                if !clean.is_empty() && !res.models.contains(&clean) {
+                                    res.models.push(clean);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Health fallback so reachable llama-server without /models response still reports OK
+    if !res.reachable && !res.auth_error {
+        let health_url = format!("{}/health", root);
+        if let Ok(resp) = send_get(health_url).await {
+            if resp.status().is_success() {
+                res.reachable = true;
+                res.http_status = resp.status().as_u16();
+                res.error = None;
+            }
+        }
+    }
+
+    res.latency_ms = t0.elapsed().as_millis() as u64;
+    res
 }
 
 async fn api_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
     if require_user(&st, &headers).is_err() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let cfg = st.cfg.lock().await.clone();
+    let local_base = cfg.llama_base_url();
     let eng = st.engine.status().await;
     let hw = HardwareProfile::detect();
     let conn = st.db.get_setting("llm_connection");
     let conn_type = conn.as_ref().and_then(|c| c["type"].as_str()).unwrap_or("llama_cpp").to_string();
-    let conn_url = conn.as_ref().and_then(|c| c["base_url"].as_str()).unwrap_or("").to_string();
+    let conn_url = conn.as_ref().and_then(|c| c["base_url"].as_str()).unwrap_or("").trim().to_string();
     let conn_key = conn.as_ref().and_then(|c| c["api_key"].as_str()).unwrap_or("").to_string();
     let conn_model = conn.as_ref().and_then(|c| c["model"].as_str()).unwrap_or("").to_string();
 
-    let is_remote = !conn_url.trim().is_empty() && conn_type != "llama_cpp";
+    let is_remote = !conn_url.is_empty()
+        && (conn_type != "llama_cpp" || normalize_url_cmp(&conn_url) != normalize_url_cmp(&local_base));
+    let target_url = if is_remote { conn_url.as_str() } else { local_base.as_str() };
     let (eff_base, eff_key) = if is_remote {
         (Some(conn_url.as_str()), Some(conn_key.as_str()))
     } else {
         (None, None)
     };
 
-    let (server_reachable, models) = gather_models_list(&st, eff_base, eff_key).await;
+    let probe = probe_server_models_and_meta(target_url, if is_remote { &conn_key } else { "" }, &conn_type, 1500).await;
+    let mut models = probe.models;
+    if !is_remote && models.is_empty() && (eng.healthy || probe.reachable) && !eng.model_name.is_empty() {
+        models.push(eng.model_name.clone());
+    }
+
     let resolved_model = if is_remote {
-        if !conn_model.is_empty() && conn_model != "auto" && (models.is_empty() || models.contains(&conn_model)) {
-            conn_model
+        let clean_conn_model = format_display_model_if_path(&conn_model);
+        if !clean_conn_model.is_empty() && clean_conn_model != "auto" && (models.is_empty() || models.contains(&clean_conn_model)) {
+            clean_conn_model
         } else {
             models.first().cloned().unwrap_or_default()
         }
     } else if !models.is_empty() {
         models[0].clone()
+    } else if !probe.model_alias.is_empty() {
+        probe.model_alias.clone()
     } else if eng.healthy && !eng.model_name.is_empty() {
         eng.model_name.clone()
     } else {
@@ -694,22 +887,23 @@ async fn api_status(State(st): State<AppState>, headers: HeaderMap) -> Response 
         .and_then(|v| v.as_u64())
         .map(|v| v as u32)
         .unwrap_or(eng.idle_unload_minutes);
+    let ctx_native = probe.context_native.unwrap_or(eng.ctx_size as u64);
 
     Json(json!({
         "provider_type": conn_type,
-        "provider_label": if is_remote { "Custom OpenAI Endpoint" } else { "Built-in llama.cpp (Windows/Desktop)" },
-        "desktop_reachable": if is_remote { server_reachable } else { eng.healthy || server_reachable || eng.installed },
-        "auth_error": false,
-        "http_status": 200,
-        "host": st.cfg.lock().await.llama_host,
-        "port": st.cfg.lock().await.llama_port,
+        "provider_label": if is_remote { provider_label_for_type(&conn_type) } else { "Built-in llama.cpp (Windows/Desktop)" },
+        "desktop_reachable": if is_remote { probe.reachable } else { eng.healthy || probe.reachable || eng.installed },
+        "auth_error": probe.auth_error,
+        "http_status": if probe.http_status > 0 { probe.http_status } else { 200 },
+        "host": cfg.llama_host,
+        "port": cfg.llama_port,
         "engine": format!("llama.cpp ({})", eng.backend),
         "model": resolved_model,
-        "loaded": if is_remote { server_reachable } else { eng.healthy },
+        "loaded": if is_remote { probe.reachable } else { eng.healthy || probe.reachable },
         "loading": eng.loading,
-        "context_native": eng.ctx_size,
+        "context_native": ctx_native,
         "gpu": {"name": hw.gpu_name, "vram_gib": hw.gpu_vram_gib, "vendor": hw.gpu_vendor, "rdna35": hw.is_rdna35},
-        "base_url": eff_base.unwrap_or(&eng.base_url),
+        "base_url": target_url,
         "models": models,
         "reasoning_levels": caps.reasoning_levels,
         "default_reasoning_level": caps.default_reasoning_level,
@@ -738,11 +932,12 @@ async fn api_config(State(st): State<AppState>, headers: HeaderMap) -> Response 
         .and_then(|v| v.as_u64())
         .map(|v| v as u32)
         .unwrap_or(cfg.engine.idle_unload_minutes);
-    let conn = st.db.get_setting("llm_connection").unwrap_or_else(|| {
+    let conn = st.db.get_setting("llm_connection").map(redact_connection).unwrap_or_else(|| {
         json!({
             "type": "llama_cpp",
+            "label": provider_label_for_type("llama_cpp"),
             "base_url": cfg.llama_base_url(),
-            "model": Path::new(&cfg.engine.model_path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "auto".to_string()),
+            "model": "auto",
             "has_api_key": false,
         })
     });
@@ -753,11 +948,7 @@ async fn api_config(State(st): State<AppState>, headers: HeaderMap) -> Response 
         "connection": conn,
         "profiles": profiles,
         "needs_setup": false,
-        "presets": {
-            "llama_cpp": {"label": "Built-in llama.cpp", "default_base_url": cfg.llama_base_url(), "default_model": "auto"},
-            "openai_compat": {"label": "OpenAI-Compatible Server", "default_base_url": "http://127.0.0.1:11434/v1", "default_model": "auto"},
-            "ollama": {"label": "Ollama Local", "default_base_url": "http://127.0.0.1:11434/v1", "default_model": "auto"},
-        },
+        "presets": provider_presets_json(&cfg),
         "workspaces": [ws.clone()],
         "default_workspace": ws,
         "host_exec": true,
@@ -1062,57 +1253,112 @@ async fn api_connection_get(State(st): State<AppState>, headers: HeaderMap) -> R
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let cfg = st.cfg.lock().await.clone();
-    let conn = st.db.get_setting("llm_connection").unwrap_or_else(|| {
-        json!({"type": "llama_cpp", "base_url": cfg.llama_base_url(), "model": "auto", "has_api_key": false})
-    });
-    Json(json!({"connection": conn})).into_response()
+    let conn = st
+        .db
+        .get_setting("llm_connection")
+        .map(redact_connection)
+        .unwrap_or_else(|| {
+            json!({
+                "type": "llama_cpp",
+                "label": provider_label_for_type("llama_cpp"),
+                "base_url": cfg.llama_base_url(),
+                "model": "auto",
+                "has_api_key": false
+            })
+        });
+    Json(json!({"connection": conn, "presets": provider_presets_json(&cfg)})).into_response()
 }
 
-async fn api_connection_put(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+async fn api_connection_put(State(st): State<AppState>, headers: HeaderMap, Json(mut body): Json<Value>) -> Response {
     if require_user(&st, &headers).is_err() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let existing = st.db.get_setting("llm_connection");
+    let clear_key = body["clear_api_key"].as_bool().unwrap_or(false);
+    let incoming_key = body["api_key"].as_str().unwrap_or("").trim().to_string();
+    let resolved_key = if clear_key {
+        String::new()
+    } else if !incoming_key.is_empty() {
+        incoming_key
+    } else {
+        existing
+            .as_ref()
+            .and_then(|c| c["api_key"].as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let ptype = body["type"].as_str().unwrap_or("llama_cpp").to_string();
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("clear_api_key");
+        obj.insert("api_key".to_string(), json!(resolved_key));
+        obj.insert("has_api_key".to_string(), json!(!resolved_key.is_empty()));
+        obj.insert("label".to_string(), json!(provider_label_for_type(&ptype)));
+    }
     let _ = st.db.set_setting("llm_connection", &body);
-    Json(json!({"ok": true, "connection": body})).into_response()
+    Json(json!({"ok": true, "connection": redact_connection(body)})).into_response()
 }
 
 async fn api_connection_test(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if require_user(&st, &headers).is_err() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let cfg = st.cfg.lock().await.clone();
+    let ptype = body["type"].as_str().unwrap_or("llama_cpp");
     let base_url = body["base_url"]
         .as_str()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
-        .unwrap_or_else(|| st.cfg.try_lock().map(|c| c.llama_base_url()).unwrap_or_default());
-    let api_key = body["api_key"].as_str().unwrap_or("");
-    let target = format!("{}/models", base_url.trim_end_matches('/'));
-    let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(4)).build() else {
-        return Json(json!({"ok": false, "error": "Client init failed"})).into_response();
+        .unwrap_or_else(|| cfg.llama_base_url());
+    let clear_key = body["clear_api_key"].as_bool().unwrap_or(false);
+    let existing_key = st
+        .db
+        .get_setting("llm_connection")
+        .and_then(|c| c["api_key"].as_str().map(String::from))
+        .unwrap_or_default();
+    let api_key = if clear_key {
+        String::new()
+    } else {
+        body["api_key"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or(existing_key)
     };
-    let mut req = client.get(&target);
-    if !api_key.is_empty() {
-        req = req.bearer_auth(api_key);
-    }
-    match req.send().await {
-        Ok(r) if r.status().is_success() => {
-            let v: Value = r.json().await.unwrap_or_else(|_| json!({}));
-            let models: Vec<String> = v["data"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())
-                .unwrap_or_default();
-            Json(json!({"ok": true, "models": models})).into_response()
-        }
-        Ok(r) => Json(json!({"ok": false, "http_status": r.status().as_u16(), "error": "Endpoint returned error"})).into_response(),
-        Err(e) => Json(json!({"ok": false, "error": e.to_string()})).into_response(),
-    }
+    let probe = probe_server_models_and_meta(&base_url, &api_key, ptype, 5000).await;
+    let caps = if probe.reachable {
+        st.engine
+            .probe_reasoning_capabilities(Some(&base_url), if api_key.is_empty() { None } else { Some(&api_key) })
+            .await
+    } else {
+        ReasoningCapabilities::default()
+    };
+    Json(json!({
+        "ok": probe.reachable && !probe.auth_error,
+        "auth_error": probe.auth_error,
+        "http_status": probe.http_status,
+        "models": probe.models,
+        "context_native": probe.context_native,
+        "latency_ms": probe.latency_ms,
+        "reasoning_levels": caps.reasoning_levels,
+        "error": probe.error,
+    }))
+    .into_response()
 }
 
 async fn api_profiles_list(State(st): State<AppState>, headers: HeaderMap) -> Response {
     if require_user(&st, &headers).is_err() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let arr = st.db.get_setting("connection_profiles").unwrap_or_else(|| json!([]));
+    let arr: Vec<Value> = st
+        .db
+        .get_setting("connection_profiles")
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .map(redact_connection)
+        .collect();
     Json(json!({"profiles": arr})).into_response()
 }
 
@@ -1121,13 +1367,41 @@ async fn api_profiles_save(State(st): State<AppState>, headers: HeaderMap, Json(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let mut profiles = st.db.get_setting("connection_profiles").and_then(|v| v.as_array().cloned()).unwrap_or_default();
-    let mut entry = body.clone();
-    if entry.get("id").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
-        entry["id"] = json!(uuid::Uuid::new_v4().to_string()[..10].to_string());
-    }
-    profiles.push(entry.clone());
+    let conn_obj = if body.get("connection").and_then(|v| v.as_object()).is_some() {
+        body["connection"].clone()
+    } else {
+        body.clone()
+    };
+    let name = body["name"].as_str().unwrap_or("Saved Profile").trim().to_string();
+    let existing_key = st
+        .db
+        .get_setting("llm_connection")
+        .and_then(|c| c["api_key"].as_str().map(String::from))
+        .unwrap_or_default();
+    let clear_key = conn_obj["clear_api_key"].as_bool().unwrap_or(false);
+    let incoming_key = conn_obj["api_key"].as_str().unwrap_or("").trim().to_string();
+    let api_key = if clear_key {
+        String::new()
+    } else if !incoming_key.is_empty() {
+        incoming_key
+    } else {
+        existing_key
+    };
+    let mut entry = conn_obj.as_object().cloned().unwrap_or_default();
+    entry.remove("clear_api_key");
+    entry.insert("id".to_string(), json!(uuid::Uuid::new_v4().to_string()[..8].to_string()));
+    entry.insert("name".to_string(), json!(name));
+    entry.insert("api_key".to_string(), json!(api_key));
+    entry.insert("has_api_key".to_string(), json!(!api_key.is_empty()));
+    let ptype = entry.get("type").and_then(|v| v.as_str()).unwrap_or("llama_cpp").to_string();
+    entry.insert("label".to_string(), json!(provider_label_for_type(&ptype)));
+    let entry_val = Value::Object(entry);
+
+    profiles.retain(|p| !p["name"].as_str().unwrap_or("").eq_ignore_ascii_case(&name));
+    profiles.push(entry_val.clone());
     let _ = st.db.set_setting("connection_profiles", &json!(profiles));
-    Json(json!({"profile": entry})).into_response()
+    let redacted: Vec<Value> = profiles.into_iter().map(redact_connection).collect();
+    Json(json!({"ok": true, "profile": redact_connection(entry_val), "profiles": redacted})).into_response()
 }
 
 async fn api_profiles_delete(State(st): State<AppState>, headers: HeaderMap, AxumPath(pid): AxumPath<String>) -> Response {
@@ -1137,7 +1411,8 @@ async fn api_profiles_delete(State(st): State<AppState>, headers: HeaderMap, Axu
     let mut profiles = st.db.get_setting("connection_profiles").and_then(|v| v.as_array().cloned()).unwrap_or_default();
     profiles.retain(|p| p["id"].as_str() != Some(&pid));
     let _ = st.db.set_setting("connection_profiles", &json!(profiles));
-    Json(json!({"ok": true})).into_response()
+    let redacted: Vec<Value> = profiles.into_iter().map(redact_connection).collect();
+    Json(json!({"ok": true, "profiles": redacted})).into_response()
 }
 
 async fn api_profiles_activate(State(st): State<AppState>, headers: HeaderMap, AxumPath(pid): AxumPath<String>) -> Response {
@@ -1146,8 +1421,9 @@ async fn api_profiles_activate(State(st): State<AppState>, headers: HeaderMap, A
     }
     let profiles = st.db.get_setting("connection_profiles").and_then(|v| v.as_array().cloned()).unwrap_or_default();
     if let Some(p) = profiles.into_iter().find(|x| x["id"].as_str() == Some(&pid)) {
+        let profile_name = p["name"].as_str().unwrap_or("Profile").to_string();
         let _ = st.db.set_setting("llm_connection", &p);
-        return Json(json!({"ok": true, "connection": p})).into_response();
+        return Json(json!({"ok": true, "profile_name": profile_name, "connection": redact_connection(p)})).into_response();
     }
     (StatusCode::NOT_FOUND, Json(json!({"detail": "Profile not found"}))).into_response()
 }
@@ -1647,13 +1923,11 @@ async fn api_conversation_summary(State(st): State<AppState>, headers: HeaderMap
     if require_user(&st, &headers).is_err() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if let Some(snip) = st.db.build_conversation_context_snippet(&cid, 2000) {
-        let text = snip["snippet"].as_str().unwrap_or("");
-        let first_lines: String = text.lines().take(6).collect::<Vec<_>>().join(" ");
-        let _ = st.db.set_conversation_summary(&cid, &first_lines);
-        return Json(json!({"summary": first_lines})).into_response();
+    if st.db.get_conversation(&cid).is_none() {
+        return (StatusCode::NOT_FOUND, Json(json!({"detail": "Conversation not found"}))).into_response();
     }
-    (StatusCode::NOT_FOUND, Json(json!({"detail": "Conversation not found"}))).into_response()
+    let summary = st.agent.refresh_conversation_summary(&cid, true).await.unwrap_or_default();
+    Json(json!({"summary": summary})).into_response()
 }
 
 #[derive(Deserialize)]

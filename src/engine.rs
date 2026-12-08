@@ -50,6 +50,20 @@ pub struct ReasoningCapabilities {
     pub native_reasoning_effort: bool,
 }
 
+/// Convert a model path or OpenAI model ID (POSIX `/` or Windows `\`) into a clean display name.
+pub fn clean_model_display_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
+    if base.to_lowercase().ends_with(".gguf") && base.len() > 5 {
+        base[..base.len() - 5].to_string()
+    } else {
+        base.to_string()
+    }
+}
+
 pub struct EngineManager {
     pub cfg: Arc<Mutex<AppConfig>>,
     child: Arc<Mutex<Option<Child>>>,
@@ -239,6 +253,14 @@ impl EngineManager {
             "--metrics".to_string(),
             "--slots".to_string(),
         ];
+        let has_alias = ec.extra_args.iter().any(|a| a == "--alias" || a == "-a");
+        if !has_alias {
+            let clean_alias = clean_model_display_name(&ec.model_path);
+            if !clean_alias.is_empty() {
+                args.push("--alias".to_string());
+                args.push(clean_alias);
+            }
+        }
         let has_load_mode = ec.extra_args.iter().any(|a| a == "--load-mode" || a == "-lm");
         if ec.no_mmap && !has_load_mode {
             args.push("--load-mode".to_string());
@@ -764,10 +786,7 @@ impl EngineManager {
             false
         };
 
-        let model_name = Path::new(&cfg.engine.model_path)
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
+        let model_name = clean_model_display_name(&cfg.engine.model_path);
 
         EngineStatus {
             installed: bin.is_some(),
