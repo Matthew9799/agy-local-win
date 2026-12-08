@@ -2,7 +2,11 @@ use crate::config::ensure_within_workspace;
 use crate::extract::extract_document_text;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
+use std::process::{Command as StdCommand, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as SyncMutex};
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -192,29 +196,536 @@ pub fn finalize_steps(steps: &mut [PlanStep], turn_errored: bool) {
     }
 }
 
-/// Detect leaked XML `<function=...>` tool-call syntax that small local models sometimes emit as text.
-pub fn detect_leaked_tool_call(text: &str) -> Option<(String, serde_json::Value)> {
-    let re = Regex::new(r"(?s)<function=([a-zA-Z0-9_]+)>(.*?)</function>").ok()?;
-    let cap = re.captures(text)?;
-    let name = cap.get(1)?.as_str().trim().to_string();
-    let body = cap.get(2)?.as_str();
-    let p_re = Regex::new(r"(?s)<parameter=([a-zA-Z0-9_]+)>(.*?)</parameter>").ok()?;
-    let mut args = serde_json::Map::new();
-    for p in p_re.captures_iter(body) {
-        let k = p[1].trim().to_string();
-        let v = p[2].trim();
-        let val = if v == "true" {
-            serde_json::Value::Bool(true)
-        } else if v == "false" {
-            serde_json::Value::Bool(false)
-        } else if let Ok(n) = v.parse::<i64>() {
-            serde_json::Value::Number(n.into())
-        } else {
-            serde_json::Value::String(v.to_string())
-        };
-        args.insert(k, val);
+/// Parse complete leaked `<tool_call>...</tool_call>` blocks (both Qwen/Hermes XML
+/// `<function=name><parameter=k>v</parameter>...</function>` and JSON `{"name": ..., "arguments": ...}`)
+/// when an upstream server's XML parser choked on large/nested arguments and leaked them into `text`.
+/// Returns `(cleaned_text, recovered_openai_tool_calls)`.
+pub fn extract_leaked_tool_calls(text: &str) -> (String, Vec<serde_json::Value>) {
+    let low_all = text.to_ascii_lowercase();
+    let has_tc = low_all.contains("<tool_call>");
+    let has_bare_fn = low_all.contains("<function=") && low_all.contains("<parameter=");
+    if !has_tc && !has_bare_fn {
+        return (text.to_string(), Vec::new());
     }
-    Some((name, serde_json::Value::Object(args)))
+
+    let mut recovered: Vec<serde_json::Value> = Vec::new();
+    let mut remove_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    let fn_re = Regex::new(r"(?is)^<function=([^>\s]+)>").unwrap();
+    let param_open_re = Regex::new(r"(?is)^\s*<parameter=([^>\s]+)>").unwrap();
+    let param_close_re = Regex::new(r"(?is)^\s*</parameter>").unwrap();
+    let fn_close_re = Regex::new(r"(?is)^\s*</function>").unwrap();
+    let tc_close_re = Regex::new(r"(?is)^\s*</tool_call>").unwrap();
+    let boundary_close_re =
+        Regex::new(r"(?is)(</parameter>)\s*(?:<parameter=|</function>|</tool_call>|$)").unwrap();
+
+    loop {
+        let rem_low = text[cursor..].to_ascii_lowercase();
+        let next_match = match (rem_low.find("<tool_call>"), rem_low.find("<function=")) {
+            (Some(tc), Some(f)) => {
+                if tc <= f {
+                    Some((cursor + tc, true))
+                } else {
+                    Some((cursor + f, false))
+                }
+            }
+            (Some(tc), None) => Some((cursor + tc, true)),
+            (None, Some(f)) => Some((cursor + f, false)),
+            (None, None) => None,
+        };
+        let Some((blk_start, is_tc_wrapped)) = next_match else {
+            break;
+        };
+        let after_open = blk_start + if is_tc_wrapped { "<tool_call>".len() } else { 0 };
+        let fallback_advance = blk_start + if is_tc_wrapped { "<tool_call>".len() } else { "<function=".len() };
+        let tail = &text[after_open..];
+        let tail_trim = tail.trim_start();
+        let trim_offset = tail.len() - tail_trim.len();
+
+        // Format B: JSON object <tool_call>{...}</tool_call>
+        if is_tc_wrapped && tail_trim.starts_with('{') {
+            if let Some(Ok(val)) = serde_json::Deserializer::from_str(tail_trim)
+                .into_iter::<serde_json::Value>()
+                .next()
+            {
+                let rest_after_ws = after_open + trim_offset;
+                if let Some(rel_end) = text[rest_after_ws..].to_ascii_lowercase().find("</tool_call>") {
+                    let blk_end = rest_after_ws + rel_end + "</tool_call>".len();
+                    if let Some(name) = val.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        let args_val = val.get("arguments").cloned().unwrap_or_else(|| serde_json::json!({}));
+                        let args_str = match args_val {
+                            serde_json::Value::String(s) => s,
+                            other => other.to_string(),
+                        };
+                        let id = format!("call_rec_{}", recovered.len() + 1);
+                        recovered.push(serde_json::json!({
+                            "id": id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": args_str},
+                        }));
+                        remove_ranges.push((blk_start, blk_end));
+                        cursor = blk_end;
+                        continue;
+                    }
+                }
+            }
+            cursor = fallback_advance;
+            continue;
+        }
+
+        // Format A: XML <function=NAME> ... <parameter=KEY>VAL</parameter> ... </function> [</tool_call>]
+        let Some(fn_cap) = fn_re.captures(tail_trim) else {
+            cursor = fallback_advance;
+            continue;
+        };
+        let fn_name = fn_cap.get(1).map(|m| m.as_str().trim()).unwrap_or("").to_string();
+        if fn_name.is_empty() {
+            cursor = fallback_advance;
+            continue;
+        }
+
+        let mut p_cursor = after_open + trim_offset + fn_cap.get(0).unwrap().end();
+        let mut args_map = serde_json::Map::new();
+        let mut parsed_fn_end: Option<usize> = None;
+
+        loop {
+            let rem = &text[p_cursor..];
+            if let Some(fc) = fn_close_re.captures(rem) {
+                parsed_fn_end = Some(p_cursor + fc.get(0).unwrap().end());
+                break;
+            }
+            let Some(po) = param_open_re.captures(rem) else {
+                break;
+            };
+            let key = po.get(1).unwrap().as_str().trim().to_string();
+            let val_start = p_cursor + po.get(0).unwrap().end();
+            let after_key = &text[val_start..];
+            let after_trim = after_key.trim_start();
+            let ws_before = after_key.len() - after_trim.len();
+
+            let is_structured_key = matches!(
+                key.as_str(),
+                "Edits"
+                    | "ReplacementChunks"
+                    | "steps"
+                    | "tasks"
+                    | "Overwrite"
+                    | "Append"
+                    | "StartLine"
+                    | "EndLine"
+                    | "RunPersistent"
+                    | "WaitMsBeforeAsync"
+                    | "ReadOnly"
+                    | "Terminate"
+                    | "WaitDurationSeconds"
+                    | "MatchPerLine"
+                    | "mcp_servers"
+            );
+
+            let mut val_parsed_opt: Option<(serde_json::Value, usize)> = None;
+            if is_structured_key && (after_trim.starts_with('[') || after_trim.starts_with('{')) {
+                let mut de = serde_json::Deserializer::from_str(after_trim).into_iter::<serde_json::Value>();
+                if let Some(Ok(v)) = de.next() {
+                    let json_end_rel = val_start + ws_before + de.byte_offset();
+                    if let Some(close_m) = param_close_re.find(&text[json_end_rel..]) {
+                        val_parsed_opt = Some((v, json_end_rel + close_m.end()));
+                    }
+                }
+            }
+            if let Some((v, next_pos)) = val_parsed_opt {
+                args_map.insert(key, v);
+                p_cursor = next_pos;
+                continue;
+            }
+
+            let Some(cm_cap) = boundary_close_re.captures(after_key) else {
+                break;
+            };
+            let close_tag = cm_cap.get(1).unwrap();
+            let raw_slice = &after_key[..close_tag.start()];
+            let clean_str = raw_slice
+                .strip_prefix("\r\n")
+                .or_else(|| raw_slice.strip_prefix('\n'))
+                .unwrap_or(raw_slice);
+            let clean_str = clean_str
+                .strip_suffix("\r\n")
+                .or_else(|| clean_str.strip_suffix('\n'))
+                .unwrap_or(clean_str);
+            let final_val = if is_structured_key {
+                serde_json::from_str::<serde_json::Value>(clean_str.trim())
+                    .unwrap_or_else(|_| serde_json::Value::String(clean_str.to_string()))
+            } else {
+                serde_json::Value::String(clean_str.to_string())
+            };
+            args_map.insert(key, final_val);
+            p_cursor = val_start + close_tag.end();
+        }
+
+        if let Some(mut blk_end) = parsed_fn_end {
+            if is_tc_wrapped {
+                if let Some(tc_m) = tc_close_re.find(&text[blk_end..]) {
+                    blk_end += tc_m.end();
+                }
+            }
+            let id = format!("call_rec_{}", recovered.len() + 1);
+            recovered.push(serde_json::json!({
+                "id": id,
+                "type": "function",
+                "function": {
+                    "name": fn_name,
+                    "arguments": serde_json::Value::Object(args_map).to_string(),
+                }
+            }));
+            remove_ranges.push((blk_start, blk_end));
+            cursor = blk_end;
+        } else {
+            cursor = fallback_advance;
+        }
+    }
+
+    if recovered.is_empty() {
+        return (text.to_string(), Vec::new());
+    }
+
+    let mut cleaned = String::with_capacity(text.len());
+    let mut prev = 0usize;
+    for (s, e) in remove_ranges {
+        if s > prev {
+            cleaned.push_str(&text[prev..s]);
+        }
+        prev = e;
+    }
+    if prev < text.len() {
+        cleaned.push_str(&text[prev..]);
+    }
+    (cleaned.trim().to_string(), recovered)
+}
+
+pub fn detect_leaked_tool_call(text: &str) -> Option<String> {
+    let low = text.to_ascii_lowercase();
+    let has_tc = low.contains("<tool_call>");
+    let has_fn_param = low.contains("<function=") && low.contains("<parameter=");
+    if !has_tc && !has_fn_param {
+        return None;
+    }
+    if let Ok(re) = Regex::new(r"(?is)<function=([^>\s]+)>") {
+        if let Some(m) = re.captures_iter(text).last() {
+            return Some(m.get(1).map(|g| g.as_str().trim()).unwrap_or("tool").to_string());
+        }
+    }
+    if let Ok(re_json) = Regex::new(r#"(?is)<tool_call>\s*\{[^}]*"name"\s*:\s*"([^"]+)""#) {
+        if let Some(m) = re_json.captures_iter(text).last() {
+            return Some(m.get(1).map(|g| g.as_str().trim()).unwrap_or("tool").to_string());
+        }
+    }
+    Some("tool".to_string())
+}
+
+#[allow(dead_code)]
+fn extract_edits_list(args: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    let raw = args.get("Edits").or_else(|| args.get("ReplacementChunks"))?;
+    match raw {
+        serde_json::Value::Array(a) => Some(a.clone()),
+        serde_json::Value::String(s) => serde_json::from_str::<Vec<serde_json::Value>>(s.trim()).ok(),
+        _ => None,
+    }
+}
+
+/// Truncate a string to at most `max_chars` characters (UTF-8 safe).
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    s.chars().take(max_chars).collect()
+}
+
+#[derive(Default)]
+struct BgCmdState {
+    done: bool,
+    exit_code: Option<i32>,
+    output: String,
+    pid: Option<u32>,
+}
+
+struct BgTask {
+    state: Arc<SyncMutex<BgCmdState>>,
+    stdin: Arc<SyncMutex<Option<std::process::ChildStdin>>>,
+}
+
+/// Tracks background shell commands spawned by `run_command` so the agent loop can
+/// auto-wait on them and query them later (ported from agy-local-web v5.0.6).
+#[derive(Default, Clone)]
+pub struct ShellPool {
+    bg_tasks: Arc<SyncMutex<HashMap<String, Arc<BgTask>>>>,
+    bg_counter: Arc<AtomicU64>,
+}
+
+impl ShellPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn spawn_reader<R: std::io::Read + Send + 'static>(reader: R, state: Arc<SyncMutex<BgCmdState>>) {
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let mut lines = std::io::BufReader::new(reader).lines();
+            loop {
+                match lines.next() {
+                    Some(Ok(line)) => {
+                        let mut g = state.lock().unwrap();
+                        if !g.output.is_empty() {
+                            g.output.push('\n');
+                        }
+                        g.output.push_str(&line);
+                    }
+                    _ => break,
+                }
+            }
+        });
+    }
+
+    /// Execute a shell command with wait-then-background semantics. Returns `(output_text,
+    /// bg_id_when_still_running)`. Commands that finish within the wait window are returned
+    /// synchronously; longer ones keep streaming in the background under a CommandId.
+    pub fn run(&self, args: &serde_json::Value, workspace: &str) -> (String, Option<String>) {
+        let cmd = args
+            .get("CommandLine")
+            .or_else(|| args.get("command"))
+            .or_else(|| args.get("command_line"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if cmd.is_empty() {
+            return ("Error: empty command".to_string(), None);
+        }
+        let cwd = args
+            .get("Cwd")
+            .or_else(|| args.get("cwd"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(workspace);
+        let wait_ms = args
+            .get("WaitMsBeforeAsync")
+            .or_else(|| args.get("wait_ms"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(45_000)
+            .clamp(200, 180_000);
+
+        let bg_id = format!("bg_{}", self.bg_counter.fetch_add(1, Ordering::SeqCst));
+        let state = Arc::new(SyncMutex::new(BgCmdState::default()));
+        let stdin_slot: Arc<SyncMutex<Option<std::process::ChildStdin>>> =
+            Arc::new(SyncMutex::new(None));
+
+        let mut child_cmd = if cfg!(windows) {
+            let mut c = StdCommand::new("cmd.exe");
+            c.args(["/C", &cmd]);
+            #[cfg(windows)]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                c.creation_flags(CREATE_NO_WINDOW);
+            }
+            c
+        } else {
+            let mut c = StdCommand::new("sh");
+            c.args(["-c", &cmd]);
+            c
+        };
+        child_cmd
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = match child_cmd.spawn() {
+            Ok(ch) => ch,
+            Err(e) => return (format!("Error spawning command: {e}"), None),
+        };
+        let pid = child.id();
+        state.lock().unwrap().pid = Some(pid);
+        if let Some(stdin) = child.stdin.take() {
+            *stdin_slot.lock().unwrap() = Some(stdin);
+        }
+        if let Some(out) = child.stdout.take() {
+            Self::spawn_reader(out, state.clone());
+        }
+        if let Some(err) = child.stderr.take() {
+            Self::spawn_reader(err, state.clone());
+        }
+
+        self.bg_tasks
+            .lock()
+            .unwrap()
+            .insert(bg_id.clone(), Arc::new(BgTask { state: state.clone(), stdin: stdin_slot }));
+
+        // Reaper thread: wait for exit, record status, release the stdin handle.
+        {
+            let tasks = self.bg_tasks.clone();
+            let state2 = state.clone();
+            let id2 = bg_id.clone();
+            std::thread::spawn(move || {
+                let status = child.wait();
+                let mut g = state2.lock().unwrap();
+                g.done = true;
+                g.exit_code = status.ok().and_then(|s| s.code());
+                drop(g);
+                if let Some(task) = tasks.lock().unwrap().get(&id2).cloned() {
+                    *task.stdin.lock().unwrap() = None;
+                }
+            });
+        }
+
+        // Wait up to wait_ms for completion.
+        let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
+        loop {
+            {
+                let g = state.lock().unwrap();
+                if g.done {
+                    let code = g.exit_code.unwrap_or(-1);
+                    let mut text = format!("Command exited with status {code}.\n");
+                    if g.output.is_empty() {
+                        text.push_str("(no output)");
+                    } else {
+                        text.push_str(&truncate_chars(&g.output, 32_000));
+                    }
+                    return (text, None);
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                let g = state.lock().unwrap();
+                let preview = truncate_chars(&g.output, 16_000);
+                return (
+                    format!(
+                        "Command still running in background (CommandId: {bg_id}). Use `command_status` to check progress.\nOutput so far:\n{preview}"
+                    ),
+                    None,
+                );
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Poll a background command's state, optionally waiting up to `wait_secs` for completion.
+    pub fn command_status(&self, args: &serde_json::Value) -> String {
+        let id = args
+            .get("CommandId")
+            .or_else(|| args.get("command_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if id.is_empty() {
+            return "Error: CommandId is required".to_string();
+        }
+        let Some(task) = self.bg_tasks.lock().unwrap().get(&id).cloned() else {
+            return format!("unknown CommandId '{id}'");
+        };
+        let state = task.state.clone();
+        let wait_secs = args
+            .get("WaitDurationSeconds")
+            .or_else(|| args.get("wait_duration_seconds"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(15)
+            .min(120);
+        if wait_secs > 0 {
+            let deadline = std::time::Instant::now() + Duration::from_secs(wait_secs);
+            while std::time::Instant::now() < deadline {
+                {
+                    let g = state.lock().unwrap();
+                    if g.done {
+                        let code = g.exit_code.unwrap_or(-1);
+                        let mut out = format!("Status: done (exit code {code})\n");
+                        if g.output.is_empty() {
+                            out.push_str("(no output)");
+                        } else {
+                            out.push_str(&truncate_chars(&g.output, 24_000));
+                        }
+                        return out;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let g = state.lock().unwrap();
+        let mut out = if g.done {
+            format!("Status: done (exit code {})\n", g.exit_code.unwrap_or(-1))
+        } else {
+            "Status: still running\n".to_string()
+        };
+        if g.output.is_empty() {
+            out.push_str("(no output)");
+        } else {
+            out.push_str(&truncate_chars(&g.output, 24_000));
+        }
+        out
+    }
+
+    /// Send stdin input to (or terminate) a background command.
+    pub fn send_command_input(&self, args: &serde_json::Value) -> String {
+        let id = args
+            .get("CommandId")
+            .or_else(|| args.get("command_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if id.is_empty() {
+            return "Error: CommandId is required".to_string();
+        }
+        let input = args.get("Input").and_then(|v| v.as_str()).unwrap_or("");
+        let terminate = args
+            .get("Terminate")
+            .or_else(|| args.get("terminate"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let Some(task) = self.bg_tasks.lock().unwrap().get(&id).cloned() else {
+            return format!("unknown CommandId '{id}'");
+        };
+        if terminate {
+            self.terminate_bg(&id);
+            return format!("Terminated command {id}.");
+        }
+        let mut wrote = false;
+        if let Some(stdin) = task.stdin.lock().unwrap().as_mut() {
+            use std::io::Write;
+            let _ = stdin.write_all(input.as_bytes());
+            let _ = stdin.flush();
+            wrote = true;
+        }
+        if wrote {
+            return format!("Sent {} bytes to command {id}.", input.len());
+        }
+        format!("Command {id} stdin is closed.")
+    }
+
+    pub fn bg_status_snapshot(&self, id: &str) -> Option<(bool, Option<i32>, String)> {
+        let task = self.bg_tasks.lock().unwrap().get(id).cloned()?;
+        let g = task.state.lock().unwrap();
+        Some((g.done, g.exit_code, truncate_chars(&g.output, 24_000)))
+    }
+
+    pub fn terminate_bg(&self, id: &str) {
+        let Some(task) = self.bg_tasks.lock().unwrap().get(id).cloned() else {
+            return;
+        };
+        let mut g = task.state.lock().unwrap();
+        if !g.done {
+            if let Some(pid) = g.pid {
+                #[cfg(windows)]
+                {
+                    let _ = StdCommand::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .status();
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = StdCommand::new("kill").arg("-TERM").arg(pid.to_string()).status();
+                }
+            }
+            g.done = true;
+            g.exit_code = Some(-1);
+        }
+    }
 }
 
 pub fn openai_tool_definitions() -> Vec<serde_json::Value> {
@@ -339,13 +850,46 @@ pub fn openai_tool_definitions() -> Vec<serde_json::Value> {
             "type": "function",
             "function": {
                 "name": "run_command",
-                "description": "Execute a shell command in the active workspace directory.",
+                "description": "Execute a shell command in the active workspace directory. Waits up to WaitMsBeforeAsync ms for completion, then keeps long-running commands in the background and returns a CommandId to poll with `command_status`.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "command": {"type": "string"}
+                        "command": {"type": "string", "description": "Shell command to execute"},
+                        "Cwd": {"type": "string", "description": "Optional working directory override"},
+                        "WaitMsBeforeAsync": {"type": "integer", "description": "Milliseconds to wait synchronously (200-180000, default 45000). For long builds/tests, poll `command_status` until Status is `done` before finishing."}
                     },
                     "required": ["command"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "command_status",
+                "description": "Check status and wait for output of a background run_command by CommandId. Always wait until Status is `done` for test/build commands.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "CommandId": {"type": "string"},
+                        "WaitDurationSeconds": {"type": "integer", "description": "Seconds to wait for completion (default 15, max 120)"}
+                    },
+                    "required": ["CommandId"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "send_command_input",
+                "description": "Send stdin input or terminate a running background command.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "CommandId": {"type": "string"},
+                        "Input": {"type": "string"},
+                        "Terminate": {"type": "boolean"}
+                    },
+                    "required": ["CommandId"]
                 }
             }
         }),
@@ -404,6 +948,7 @@ pub async fn execute_tool(
     args: &serde_json::Value,
     workspace: &Path,
     allow_outside_reads: bool,
+    shell_pool: &ShellPool,
 ) -> ToolExecResult {
     match name {
         "view_file" | "read_file" => {
@@ -556,12 +1101,21 @@ pub async fn execute_tool(
                 Err(e) => ToolExecResult { output: format!("Error writing file: {}", e), file_change: None },
             }
         }
-        "run_command" => {
-            let cmd_str = args["command"].as_str().unwrap_or("");
-            let out = match run_shell_command(cmd_str, workspace).await {
-                Ok(s) => s,
-                Err(e) => e,
-            };
+        "run_command" | "command_status" | "send_command_input" => {
+            let pool = shell_pool.clone();
+            let args_owned = args.clone();
+            let ws_str = workspace.to_string_lossy().to_string();
+            let nm = name.to_string();
+            let out = tokio::task::spawn_blocking(move || match nm.as_str() {
+                "run_command" => {
+                    let (text, _bg) = pool.run(&args_owned, &ws_str);
+                    text
+                }
+                "command_status" => pool.command_status(&args_owned),
+                _ => pool.send_command_input(&args_owned),
+            })
+            .await
+            .unwrap_or_else(|e| format!("Shell pool task failed: {e}"));
             ToolExecResult { output: out, file_change: None }
         }
         other => ToolExecResult {

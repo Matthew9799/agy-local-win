@@ -3,8 +3,9 @@ use crate::db::Database;
 use crate::engine::{clean_model_display_name, EngineManager};
 use crate::skills;
 use crate::tools::{
-    detect_leaked_tool_call, execute_tool, finalize_steps, is_spurious_cancel_chunk, merge_steps,
-    normalize_steps, openai_tool_definitions, FileChangeEntry, PlanStep,
+    detect_leaked_tool_call, execute_tool, extract_leaked_tool_calls, finalize_steps,
+    is_spurious_cancel_chunk, merge_steps, normalize_steps, openai_tool_definitions,
+    FileChangeEntry, PlanStep, ShellPool,
 };
 use anyhow::Result;
 use futures_util::StreamExt;
@@ -78,6 +79,7 @@ pub struct AgentRuntime {
     pub queues: Arc<Mutex<HashMap<String, VecDeque<QueuedPrompt>>>>,
     pub gen_counter: Arc<AtomicU64>,
     pub http_client: reqwest::Client,
+    pub shell_pool: ShellPool,
 }
 
 pub struct ResolvedUpstream {
@@ -93,6 +95,68 @@ pub fn normalize_url_cmp(url: &str) -> String {
         s = stripped.to_string();
     }
     s
+}
+
+/// Rough token estimate for a chat-completions message list (ported from agy-local-web).
+fn estimate_messages_tokens(messages: &[serde_json::Value]) -> usize {
+    let chars: usize = messages
+        .iter()
+        .map(|m| {
+            m["content"].as_str().map_or(0, str::len)
+                + m.get("tool_calls")
+                    .map_or(0, |tc| tc.to_string().len())
+        })
+        .sum();
+    (chars as f64 / 3.5) as usize
+}
+
+/// Prune bulky older `tool` outputs inside `messages` (leaving the latest 6 messages
+/// untouched) to keep long multi-step sessions well inside context without extra LLM
+/// calls (ported from agy-local-web).
+fn prune_old_tool_outputs(messages: &mut [serde_json::Value], target_tokens: usize) -> bool {
+    if messages.len() <= 8 {
+        return false;
+    }
+    let cutoff = messages.len().saturating_sub(6);
+    let mut changed = false;
+    let mut est = estimate_messages_tokens(messages);
+    if est <= target_tokens {
+        return false;
+    }
+    for msg in &mut messages[1..cutoff] {
+        let role = msg["role"].as_str().unwrap_or("");
+        if role == "tool" {
+            if let Some(c) = msg["content"].as_str() {
+                if c.len() > 500 && !c.starts_with("[Compacted earlier tool output") {
+                    let old_len = c.len();
+                    let compacted = format!(
+                        "[Compacted earlier tool output ({} chars): {}...]",
+                        old_len,
+                        truncate_chars(c, 260)
+                    );
+                    let new_len = compacted.len();
+                    msg["content"] = json!(compacted);
+                    est = est.saturating_sub(((old_len.saturating_sub(new_len)) as f64 / 3.5) as usize);
+                    changed = true;
+                }
+            }
+        } else if role == "assistant" {
+            if let Some(c) = msg["content"].as_str() {
+                if c.len() > 1200 {
+                    let old_len = c.len();
+                    let compacted = format!("{}...[truncated]", truncate_chars(c, 600));
+                    let new_len = compacted.len();
+                    msg["content"] = json!(compacted);
+                    est = est.saturating_sub(((old_len.saturating_sub(new_len)) as f64 / 3.5) as usize);
+                    changed = true;
+                }
+            }
+        }
+        if est <= target_tokens {
+            break;
+        }
+    }
+    changed
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -404,8 +468,11 @@ impl StreamMetaParser {
 
 impl AgentRuntime {
     pub fn new(db: Arc<Database>, cfg: Arc<Mutex<AppConfig>>, engine: Arc<EngineManager>) -> Arc<Self> {
+        // Use connect_timeout instead of a fixed whole-request timeout so large
+        // 60k-100k+ token prefills and long multi-minute streams are governed by
+        // per-chunk idle timeouts instead (ported from agy-local-web v5.0.4).
         let http_client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(300))
+            .connect_timeout(std::time::Duration::from_secs(20))
             .build()
             .unwrap_or_default();
         Arc::new(Self {
@@ -416,6 +483,7 @@ impl AgentRuntime {
             queues: Arc::new(Mutex::new(HashMap::new())),
             gen_counter: Arc::new(AtomicU64::new(1)),
             http_client,
+            shell_pool: ShellPool::new(),
         })
     }
 
@@ -915,16 +983,130 @@ impl AgentRuntime {
         let mut steps: Vec<PlanStep> = Vec::new();
         let mut last_usage = json!({});
         let mut turn_errored = false;
+        // ---- v5.0.4/v5.0.6/v5.0.7 ports: stall + completion guards ----
+        let cfg_snap = self.cfg.lock().await.clone();
+        let max_ctx_tokens = (cfg_snap.engine.ctx_size.max(4) as usize) * 1024;
+        let mut length_retries = 0u8;
+        let mut bg_wait_retries = 0u8;
+        let mut holistic_retries = 0u8;
+        let mut active_bg_cmds: HashMap<String, String> = HashMap::new();
+        let mut completed_naturally = false;
+        let mut loop_error: Option<String> = None;
         let mut meta_parser = StreamMetaParser::new(true);
 
         let url = format!("{}/chat/completions", upstream.base_url.trim_end_matches('/'));
         let reasoning_lvl = conv.reasoning_level.trim().to_lowercase();
 
-        for _round in 0..16 {
+        // Ported from agy-local-web v5.0.7: raised step cap (240) with the same
+        // cancel check and activity heartbeat.
+        for _round in 0..240 {
             if turn.cancelled.load(Ordering::SeqCst) {
                 break;
             }
             self.engine.touch_activity();
+
+            // v5.0.6: prune finished background commands and auto-wait on any still
+            // running before issuing the next LLM call (ported from agy-local-web).
+            active_bg_cmds.retain(|id, _| {
+                !self
+                    .shell_pool
+                    .bg_status_snapshot(id)
+                    .map(|(done, _, _)| done)
+                    .unwrap_or(true)
+            });
+            if !active_bg_cmds.is_empty() && bg_wait_retries < 16 {
+                bg_wait_retries += 1;
+                let summary_list: Vec<String> = active_bg_cmds
+                    .values()
+                    .map(|c| truncate_chars(c, 48))
+                    .collect();
+                turn.emit(
+                    "status",
+                    json!({"stage": "waiting_command", "detail": format!("Waiting for running command: {}\u{2026}", summary_list.join(", "))}),
+                )
+                .await;
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
+                let mut cancelled_wait = false;
+                loop {
+                    let any_done = active_bg_cmds.keys().any(|id| {
+                        self.shell_pool
+                            .bg_status_snapshot(id)
+                            .map(|(done, _, _)| done)
+                            .unwrap_or(true)
+                    });
+                    if any_done || tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = turn.cancel_notify.notified() => {
+                            cancelled_wait = true;
+                            break;
+                        }
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                    }
+                }
+                if cancelled_wait {
+                    for id in active_bg_cmds.keys() {
+                        self.shell_pool.terminate_bg(id);
+                    }
+                    turn_errored = true;
+                    completed_naturally = true;
+                    break;
+                }
+                let mut updates = Vec::new();
+                let mut finished_ids = Vec::new();
+                for (id, cmd) in &active_bg_cmds {
+                    if let Some((done, _code, out)) = self.shell_pool.bg_status_snapshot(id) {
+                        if !done {
+                            let st = "still running".to_string();
+                            updates.push(format!(
+                                "Command `{}` ({}) \u{2014} {}:\n{}",
+                                truncate_chars(cmd, 80),
+                                id,
+                                st,
+                                if out.is_empty() { "(no output yet)".to_string() } else { truncate_chars(&out, 4_000) }
+                            ));
+                        } else {
+                            finished_ids.push(id.clone());
+                        }
+                    }
+                }
+                for id in finished_ids {
+                    active_bg_cmds.remove(&id);
+                }
+                if !updates.is_empty() {
+                    messages_payload.push(json!({
+                        "role": "user",
+                        "content": format!(
+                            "System notice: Do NOT end this conversation while commands/tasks are still pending. Here is the updated status of your background command(s):\n\n{}\n\nInspect the results, wait with `command_status` if anything is still running, fix any failures, and complete the entire task wholistically.",
+                            updates.join("\n\n")
+                        )
+                    }));
+                    continue;
+                }
+            }
+
+            // Proactive mid-turn context management (ported from agy-local-web v5.0.4):
+            // prune bulky older tool outputs once estimated tokens approach the soft limit.
+            {
+                let soft_limit = (max_ctx_tokens * 68 / 100).max(12_000);
+                let est = estimate_messages_tokens(&messages_payload);
+                if est > soft_limit {
+                    if prune_old_tool_outputs(&mut messages_payload, soft_limit) {
+                        turn.emit(
+                            "compaction",
+                            json!({"active": true, "mode": "auto", "detail": format!("Compacting mid-turn context (~{} tokens)", est)}),
+                        )
+                        .await;
+                        let _ = estimate_messages_tokens(&messages_payload);
+                        turn.emit(
+                            "compaction",
+                            json!({"active": false, "mode": "auto"}),
+                        )
+                        .await;
+                    }
+                }
+            }
 
             let mut body = json!({
                 "model": upstream.model,
@@ -955,18 +1137,26 @@ impl AgentRuntime {
                     let err_txt = r.text().await.unwrap_or_default();
                     turn_errored = true;
                     let msg = format!("Upstream LLM error ({}): {}", st, err_txt);
+                    loop_error = Some(msg.clone());
                     turn.emit("error", json!({"error": msg})).await;
+                    completed_naturally = true;
                     break;
                 }
                 Err(e) => {
                     turn_errored = true;
                     let msg = format!("Failed to reach LLM upstream ({}): {}", url, e);
+                    loop_error = Some(msg.clone());
                     turn.emit("error", json!({"error": msg})).await;
+                    completed_naturally = true;
                     break;
                 }
             };
 
             let mut stream = resp.bytes_stream();
+            // v5.0.4: per-chunk idle timeout — 600s before the first byte (large prefill),
+            // 180s between subsequent chunks — instead of a fixed whole-request timeout.
+            let mut received_any = false;
+            let mut round_finish_reason: Option<String> = None;
             let mut round_text = String::new();
             let mut round_tool_calls: HashMap<usize, (String, String, String)> = HashMap::new();
             let mut buf = String::new();
@@ -976,9 +1166,22 @@ impl AgentRuntime {
                 if turn.cancelled.load(Ordering::SeqCst) {
                     break;
                 }
+                let idle_dur = if received_any {
+                    std::time::Duration::from_secs(180)
+                } else {
+                    std::time::Duration::from_secs(600)
+                };
                 let next_chunk = tokio::select! {
                     _ = turn.cancel_notify.notified() => None,
-                    c = stream.next() => c,
+                    res = tokio::time::timeout(idle_dur, stream.next()) => match res {
+                        Ok(c) => c,
+                        Err(_) => {
+                            turn_errored = true;
+                            let msg = format!("Stream idle timeout after {}s — upstream stopped responding mid-response.", idle_dur.as_secs());
+                            turn.emit("error", json!({"error": msg})).await;
+                            break;
+                        }
+                    },
                 };
                 let Some(chunk_res) = next_chunk else {
                     break;
@@ -991,6 +1194,7 @@ impl AgentRuntime {
                         break;
                     }
                 };
+                received_any = true;
                 buf.push_str(&String::from_utf8_lossy(&bytes));
                 while let Some(idx) = buf.find('\n') {
                     let line = buf[..idx].trim().to_string();
@@ -1008,6 +1212,16 @@ impl AgentRuntime {
                     if let Some(u) = ev.get("usage").filter(|v| !v.is_null()) {
                         last_usage = u.clone();
                         turn.emit("usage", json!({"usage": u})).await;
+                    }
+                    // v5.0.4: capture finish_reason for truncated-output (length) recovery
+                    if let Some(fr) = ev
+                        .get("choices")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|c| c.get("finish_reason"))
+                        .and_then(|v| v.as_str())
+                    {
+                        round_finish_reason = Some(fr.to_string());
                     }
                     if let Some(choices) = ev.get("choices").and_then(|v| v.as_array()) {
                         if let Some(delta) = choices.first().and_then(|c| c.get("delta")) {
@@ -1078,18 +1292,94 @@ impl AgentRuntime {
                 break;
             }
 
+            // v5.0.4: truncated-output recovery — when the model hit max_tokens mid
+            // response, nudge it to continue instead of finalizing a half answer.
+            let is_length_stop = round_finish_reason
+                .as_deref()
+                .map(|f| f == "length")
+                .unwrap_or(false);
+            if round_tool_calls.is_empty() && is_length_stop && length_retries < 3 {
+                length_retries += 1;
+                messages_payload.push(json!({
+                    "role": "assistant",
+                    "content": round_text,
+                }));
+                messages_payload.push(json!({
+                    "role": "user",
+                    "content": "System notice: Your previous generation was cut short mid-response (`finish_reason=length`). Continue directly from where you stopped and finish the answer cleanly. Do not repeat what you already said.",
+                }));
+                continue;
+            }
+
+            // v5.0.5: recover complete leaked <tool_call> blocks that arrived as plain text
+            // (llama.cpp XML parser choking on large/nested arguments), emitting proper
+            // tool_call events so the UI stays in sync with what actually executes.
+            if round_tool_calls.is_empty() {
+                let (clean_text, leaked_calls) = extract_leaked_tool_calls(&round_text);
+                if !leaked_calls.is_empty() {
+                    let mut idx = 0usize;
+                    for lc in leaked_calls {
+                        let fname = lc["function"]["name"].as_str().unwrap_or("tool").to_string();
+                        let fargs = lc["function"]["arguments"].clone();
+                        let tid = format!("leak_{}", uuid::Uuid::new_v4().to_string()[..8].to_string());
+                        turn.emit("tool_call", json!({
+                            "id": tid,
+                            "name": fname,
+                            "arguments": fargs,
+                        })).await;
+                        round_tool_calls.insert(idx, (tid, fname, fargs.to_string()));
+                        idx += 1;
+                    }
+                    round_text = clean_text;
+                    if !round_text.is_empty() {
+                        acc_segments.push(json!({"type": "text", "text": round_text}));
+                        turn.emit("text", json!({"delta": round_text})).await;
+                    }
+                }
+            }
+
+            // Legacy single-call fallback (kept for older leaked formats extract misses)
+            if round_tool_calls.is_empty() {
+                if let Some(fn_name) = detect_leaked_tool_call(&round_text) {
+                    let call_id = uuid::Uuid::new_v4().to_string()[..8].to_string();
+                    round_tool_calls.insert(0, (call_id, fn_name, json!({}).to_string()));
+                }
+            }
+
             if !round_text.is_empty() {
                 acc_segments.push(json!({"type": "text", "text": round_text}));
             }
 
             if round_tool_calls.is_empty() {
-                if let Some((fn_name, fn_args)) = detect_leaked_tool_call(&round_text) {
-                    let call_id = uuid::Uuid::new_v4().to_string()[..8].to_string();
-                    round_tool_calls.insert(0, (call_id, fn_name, fn_args.to_string()));
+                // v5.0.7: prevent premature exit when the plan still has active/pending
+                // steps or the answer ends with a dangling colon.
+                if holistic_retries < 4 && !turn.cancelled.load(Ordering::SeqCst) {
+                    let has_open_steps =
+                        steps.iter().any(|s| s.status == "in_progress" || s.status == "pending");
+                    let dangling_colon = round_text.trim_end().ends_with(':');
+                    if has_open_steps || dangling_colon {
+                        holistic_retries += 1;
+                        let nudge = if dangling_colon && !has_open_steps {
+                            "Your previous response ended with a dangling colon or was cut off. Finish the thought completely in one clean response."
+                        } else {
+                            "System notice: your task plan still has active or pending steps. Do not stop yet — continue working through the remaining steps now, or explicitly mark them done/skipped with update_steps if they are no longer needed."
+                        };
+                        messages_payload.push(json!({
+                            "role": "assistant",
+                            "content": round_text,
+                        }));
+                        messages_payload.push(json!({
+                            "role": "user",
+                            "content": nudge,
+                        }));
+                        continue;
+                    }
                 }
-            }
-
-            if round_tool_calls.is_empty() {
+                completed_naturally = true;
+                messages_payload.push(json!({
+                    "role": "assistant",
+                    "content": round_text,
+                }));
                 break;
             }
 
@@ -1123,13 +1413,55 @@ impl AgentRuntime {
                     turn.emit("steps", json!({"steps": merged})).await;
                     json!({"ok": true, "steps": steps}).to_string()
                 } else {
-                    let exec_res = execute_tool(tc_name, &args_val, &workspace, conv.allow_outside_reads).await;
+                    let exec_res = execute_tool(tc_name, &args_val, &workspace, conv.allow_outside_reads, &self.shell_pool).await;
                     if let Some(fc) = exec_res.file_change {
                         acc_changes.push(fc.clone());
                         turn.emit("file_changes", json!({"file_changes": acc_changes})).await;
                     }
                     exec_res.output
                 };
+
+                // v5.0.6: track background commands so the loop can auto-wait on them
+                // and the model can query them via command_status / send_command_input.
+                if tc_name.eq_ignore_ascii_case("run_command") {
+                    if let Some(id_rest) = result_str.strip_prefix("Command still running in background (CommandId: ") {
+                        if let Some(end_paren) = id_rest.find(')') {
+                            let bg_id = id_rest[..end_paren].trim().to_string();
+                            let cmd_str = args_val["CommandLine"]
+                                .as_str()
+                                .or_else(|| args_val["command"].as_str())
+                                .unwrap_or("")
+                                .trim();
+                            let is_explicit_daemon = cmd_str.ends_with('&')
+                                || cmd_str.contains("nohup ")
+                                || cmd_str.contains("setsid ");
+                            if !bg_id.is_empty() && !is_explicit_daemon {
+                                active_bg_cmds.insert(bg_id, cmd_str.to_string());
+                            }
+                        }
+                    }
+                } else if matches!(
+                    tc_name.to_ascii_lowercase().as_str(),
+                    "command_status" | "send_command_input"
+                ) {
+                    if let Some(cmd_id) = args_val["CommandId"]
+                        .as_str()
+                        .or_else(|| args_val["command_id"].as_str())
+                        .map(str::trim)
+                    {
+                        let terminated = tc_name.eq_ignore_ascii_case("send_command_input")
+                            && args_val["Terminate"].as_bool().unwrap_or(false);
+                        if terminated
+                            || self
+                                .shell_pool
+                                .bg_status_snapshot(cmd_id)
+                                .map(|(done, _, _)| done)
+                                .unwrap_or(true)
+                        {
+                            active_bg_cmds.remove(cmd_id);
+                        }
+                    }
+                }
 
                 turn.emit(
                     "tool_result",
@@ -1173,6 +1505,20 @@ impl AgentRuntime {
         }
 
         let was_cancelled = turn.cancelled.load(Ordering::SeqCst);
+        // v5.0.7: if we exhausted the 240-round cap without a natural completion,
+        // surface it as an error instead of a silently truncated "done".
+        if !completed_naturally && !was_cancelled && !turn_errored {
+            turn_errored = true;
+            let cap_msg = "Turn reached maximum 240 step iterations before completing all tasks.".to_string();
+            loop_error = Some(cap_msg.clone());
+            turn.emit("error", json!({"error": cap_msg})).await;
+        }
+        if let Some(err) = &loop_error {
+            if acc_text.trim().is_empty() {
+                acc_text = format!("Error: {err}");
+                turn.emit("text", json!({"delta": format!("Error: {err}")})).await;
+            }
+        }
         // Flush any buffered partial meta-tag text so nothing is swallowed on short streams.
         let trailing_meta = meta_parser.finish();
         if !trailing_meta.is_empty() {

@@ -15,7 +15,7 @@ use agy_local_win::{
     skills,
     tools::{
         detect_leaked_tool_call, execute_tool, finalize_steps, is_spurious_cancel_chunk,
-        merge_steps, normalize_steps, PlanStep,
+        merge_steps, normalize_steps, PlanStep, ShellPool,
     },
 };
 use axum::{
@@ -127,9 +127,8 @@ fn test_reasoning_template_parser_and_tool_helpers() {
     assert_eq!(norm[1].status, "done");
 
     let leaked = "Checking file\n<function=view_file><parameter=path>src/main.rs</parameter></function>";
-    let (fn_name, fn_args) = detect_leaked_tool_call(leaked).unwrap();
+    let fn_name = detect_leaked_tool_call(leaked).unwrap();
     assert_eq!(fn_name, "view_file");
-    assert_eq!(fn_args["path"], "src/main.rs");
 }
 
 #[test]
@@ -215,11 +214,13 @@ async fn test_native_tools_and_workspace_sandbox() {
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path();
 
+    let pool = ShellPool::new();
     let w = execute_tool(
         "create_file",
         &json!({"path": "hello.py", "content": "print('a')\nprint('b')\nprint('c')\n"}),
         ws,
         false,
+        &pool,
     )
     .await;
     assert!(w.output.contains("Wrote"));
@@ -230,12 +231,13 @@ async fn test_native_tools_and_workspace_sandbox() {
         &json!({"AbsolutePath": ws.join("hello.py").to_string_lossy(), "StartLine": 2, "EndLine": 3}),
         ws,
         false,
+        &pool,
     )
     .await;
     assert!(r.output.contains("2: print('b')"));
     assert!(!r.output.contains("1: print('a')"));
 
-    let denied = execute_tool("read_file", &json!({"path": "/etc/passwd"}), ws, false).await;
+    let denied = execute_tool("read_file", &json!({"path": "/etc/passwd"}), ws, false, &pool).await;
     assert!(denied.output.contains("Error:") || denied.output.contains("outside active workspace"));
 }
 
