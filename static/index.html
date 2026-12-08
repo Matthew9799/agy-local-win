@@ -646,13 +646,13 @@
           <section id="desktop-engine-block" class="sec-block hidden">
             <div class="sec-head">
               <h4>Built-in Local Engine (llama.cpp / ROCm / Vulkan)</h4>
-              <span id="eng-status-badge" class="pill-badge">Checking…</span>
+              <span id="eng-status-badge" class="badge">Checking…</span>
             </div>
-            <p id="eng-dir-info" class="muted tiny"></p>
-            <div class="conn-grid">
+            <p id="eng-dir-info" class="muted tiny" style="word-break:break-all;margin-bottom:10px;"></p>
+            <div class="two-col">
               <div class="field-group">
                 <label class="field-label" for="eng-backend-select">GPU Backend</label>
-                <select id="eng-backend-select" class="input-field">
+                <select id="eng-backend-select" class="input-select">
                   <option value="auto">Auto (ROCm / Vulkan)</option>
                   <option value="vulkan">Vulkan (AMD Adrenalin / Cross-GPU)</option>
                   <option value="rocm">ROCm / HIP (hipBLASLt)</option>
@@ -661,26 +661,61 @@
               </div>
               <div class="field-group">
                 <label class="field-label" for="eng-idle-unload">Idle Unload (minutes, 0 = never)</label>
-                <input id="eng-idle-unload" type="number" class="input-field" value="30" min="0" max="1440" />
-              </div>
-              <div class="field-group">
-                <label class="field-label" for="eng-ctx-size">Context Window</label>
-                <input id="eng-ctx-size" type="number" class="input-field" value="65536" step="1024" min="2048" />
-              </div>
-              <div class="field-group" style="display:flex;align-items:flex-end;gap:8px;">
-                <label class="inline-row tiny" style="gap:6px;margin-bottom:8px;">
-                  <input id="eng-lazy-load" type="checkbox" checked /> Lazy-load on first chat
-                </label>
+                <input id="eng-idle-unload" type="number" class="input-text mono" value="30" min="0" max="1440" />
               </div>
             </div>
-            <div class="inline-row" style="gap: 8px; flex-wrap: wrap; margin-top: 8px;">
+            <div class="two-col" style="align-items:end;margin-top:8px;">
+              <div class="field-group">
+                <label class="field-label" for="eng-ctx-size">Context Window (tokens)</label>
+                <input id="eng-ctx-size" type="number" class="input-text mono" value="65536" step="1024" min="2048" />
+              </div>
+              <label class="toggle-item" style="margin-bottom:6px;">
+                <input id="eng-lazy-load" type="checkbox" checked />
+                <span>Lazy-load on first chat message</span>
+              </label>
+            </div>
+            <div class="inline-row" style="gap: 8px; flex-wrap: wrap; margin-top: 10px;">
               <button id="btn-eng-install" type="button" class="btn btn-ghost btn-sm">Install / Update llama.cpp</button>
               <button id="btn-eng-optimize" type="button" class="btn btn-ghost btn-sm">Auto-Optimize Hardware</button>
+              <button id="btn-eng-start" type="button" class="btn btn-ghost btn-sm">Load Engine</button>
               <button id="btn-eng-restart" type="button" class="btn btn-ghost btn-sm">Restart Engine</button>
               <button id="btn-eng-stop" type="button" class="btn btn-ghost btn-sm">Unload Now</button>
               <button id="btn-eng-save" type="button" class="btn btn-primary btn-sm">Save config.json</button>
             </div>
             <div id="eng-msg-box" class="conn-test-result hidden"></div>
+
+            <div class="sec-divider" style="margin:14px 0;border-top:1px solid rgba(255,255,255,0.07);"></div>
+            <div class="sec-head">
+              <h4>Local GGUF Models &amp; Hugging Face Downloader</h4>
+              <button id="btn-models-refresh" type="button" class="btn btn-ghost btn-xs">↻ Refresh</button>
+            </div>
+            <p class="muted tiny" id="models-active-label" style="word-break:break-all;margin-bottom:8px;">No local GGUF model selected.</p>
+            <div id="local-models-list" class="sessions-list" style="margin-bottom:10px;"></div>
+            <div id="model-downloads-list" class="sessions-list hidden" style="margin-bottom:10px;"></div>
+
+            <div class="sec-head" style="margin-top:8px;">
+              <h4>Curated Presets &amp; Hugging Face Hub</h4>
+            </div>
+            <div id="model-presets-list" class="sessions-list" style="margin-bottom:10px;"></div>
+            <div class="inline-row" style="gap:6px;margin-bottom:8px;">
+              <input id="hf-search-input" type="text" class="input-text" placeholder="Search Hugging Face GGUF (e.g. qwen3, llama, deepseek)…" />
+              <button id="btn-hf-search" type="button" class="btn btn-ghost btn-sm">Search HF</button>
+            </div>
+            <div id="hf-search-results" class="sessions-list hidden" style="margin-bottom:10px;"></div>
+            <div class="two-col">
+              <div class="field-group">
+                <label class="field-label" for="hf-repo-input">Hugging Face Repo ID</label>
+                <input id="hf-repo-input" type="text" class="input-text mono" placeholder="unsloth/Qwen3-30B-A3B-GGUF" />
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="hf-file-input">GGUF Filename</label>
+                <input id="hf-file-input" type="text" class="input-text mono" placeholder="Qwen3-30B-A3B-UD-IQ4_XS.gguf" />
+              </div>
+            </div>
+            <div class="inline-row" style="justify-content:flex-end;gap:8px;margin-top:8px;">
+              <button id="btn-hf-browse-files" type="button" class="btn btn-ghost btn-sm">List Repo GGUFs</button>
+              <button id="btn-hf-download" type="button" class="btn btn-primary btn-sm">Download GGUF</button>
+            </div>
           </section>
         </div>
 
@@ -1095,6 +1130,15 @@
               <circle class="usage-ring-bg" cx="12" cy="12" r="9"/>
               <circle id="usage-mini-ring" class="usage-ring-fg ctx-ring-green" cx="12" cy="12" r="9" stroke-dasharray="56.55" stroke-dashoffset="0"/>
             </svg>
+            <svg class="agy-ic agy-ic-xs muted" viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+          </span>
+        </button>
+        <button id="btn-open-model-manager" type="button" class="ms-usage-trigger">
+          <span class="ms-usage-trigger-left">
+            <svg class="agy-ic agy-ic-md" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span>Manage / Download Local Models</span>
+          </span>
+          <span class="ms-usage-trigger-right">
             <svg class="agy-ic agy-ic-xs muted" viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
           </span>
         </button>

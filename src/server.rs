@@ -124,6 +124,8 @@ pub fn build_router(state: AppState) -> Router {
         // Models
         .route("/api/models", get(api_models_list))
         .route("/api/models/presets", get(api_models_presets))
+        .route("/api/models/search", get(api_models_search))
+        .route("/api/models/repo-files", get(api_models_repo_files))
         .route("/api/models/download", post(api_models_download))
         .route("/api/models/downloads", get(api_models_downloads))
         .route("/api/models/select", post(api_models_select))
@@ -890,8 +892,37 @@ async fn api_models_downloads(State(st): State<AppState>, headers: HeaderMap) ->
     Json(json!({"downloads": st.downloader.list().await})).into_response()
 }
 #[derive(Deserialize)]
+struct HfSearchQ {
+    q: Option<String>,
+}
+async fn api_models_search(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HfSearchQ>) -> Response {
+    if require_user(&st, &headers).is_err() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let query = q.q.unwrap_or_else(|| "qwen gguf".to_string());
+    match crate::models::search_hf_gguf(&query).await {
+        Ok(repos) => Json(json!({"repos": repos})).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"detail": e.to_string()}))).into_response(),
+    }
+}
+#[derive(Deserialize)]
+struct HfRepoQ {
+    repo: String,
+}
+async fn api_models_repo_files(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HfRepoQ>) -> Response {
+    if require_user(&st, &headers).is_err() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match crate::models::list_hf_repo_files(&q.repo).await {
+        Ok(files) => Json(json!({"repo": q.repo, "files": files})).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"detail": e.to_string()}))).into_response(),
+    }
+}
+#[derive(Deserialize)]
 struct SelectModelReq {
     path: String,
+    #[serde(default)]
+    load: bool,
 }
 async fn api_models_select(State(st): State<AppState>, headers: HeaderMap, Json(req): Json<SelectModelReq>) -> Response {
     if require_user(&st, &headers).is_err() {
@@ -902,7 +933,18 @@ async fn api_models_select(State(st): State<AppState>, headers: HeaderMap, Json(
         cfg.engine.model_path = req.path.clone();
         let _ = cfg.save();
     }
-    Json(json!({"ok": true, "model_path": req.path})).into_response()
+    if req.load {
+        let was_running = st.engine.status().await.running;
+        let res = if was_running {
+            st.engine.restart().await
+        } else {
+            st.engine.ensure_loaded().await
+        };
+        if let Err(e) = res {
+            return (StatusCode::BAD_REQUEST, Json(json!({"detail": e.to_string(), "model_path": req.path}))).into_response();
+        }
+    }
+    Json(json!({"ok": true, "model_path": req.path, "loaded": req.load})).into_response()
 }
 
 // ---------- Settings & Connections ----------

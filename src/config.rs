@@ -235,7 +235,7 @@ impl AppConfig {
     }
 
     pub fn ensure_subdirs(dir: &Path) -> Result<()> {
-        for sub in ["engines", "engines/rocm-deps", "models", "logs", "uploads", "artifacts", "shared_skills", "sdk_sessions"] {
+        for sub in ["engines", "engines/rocm-deps", "models", "downloads", "logs", "uploads", "artifacts", "shared_skills", "sdk_sessions"] {
             std::fs::create_dir_all(dir.join(sub))
                 .with_context(|| format!("create subdir {}/{}", dir.display(), sub))?;
         }
@@ -329,6 +329,10 @@ impl AppConfig {
 
     pub fn models_dir(&self) -> PathBuf {
         self.data_dir.join("models")
+    }
+
+    pub fn downloads_dir(&self) -> PathBuf {
+        self.data_dir.join("downloads")
     }
 
     pub fn uploads_dir(&self) -> PathBuf {

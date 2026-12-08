@@ -35,6 +35,7 @@ fn test_rdna35_optimizer_and_default_lazy_idle_config() {
     assert!(cfg.config_path().is_file(), "config.json must be created automatically");
     assert!(cfg.rocm_deps_dir().is_dir(), "engines/rocm-deps dir must exist");
     assert!(cfg.models_dir().is_dir());
+    assert!(cfg.downloads_dir().is_dir());
     assert!(cfg.uploads_dir().is_dir());
     assert!(cfg.shared_skills_dir().is_dir());
 

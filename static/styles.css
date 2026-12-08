@@ -4181,18 +4181,39 @@ body.sidebar-resizing * { pointer-events: none; }
   color: #f4f4f5 !important;
 }
 
+html,
+body {
+  color-scheme: dark;
+  scrollbar-color: #27272a #09090b;
+  scrollbar-width: thin;
+}
+
+* {
+  scrollbar-color: #27272a #09090b;
+  scrollbar-width: thin;
+}
+
+*::-webkit-scrollbar,
 html.win-desktop-app ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
 }
+*::-webkit-scrollbar-track,
 html.win-desktop-app ::-webkit-scrollbar-track {
-  background: transparent;
+  background: #09090b;
 }
+*::-webkit-scrollbar-thumb,
 html.win-desktop-app ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.14);
+  background: #27272a;
   border-radius: 999px;
+  border: 2px solid #09090b;
 }
+*::-webkit-scrollbar-thumb:hover,
 html.win-desktop-app ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.24);
+  background: #3f3f46;
+}
+*::-webkit-scrollbar-corner,
+html.win-desktop-app ::-webkit-scrollbar-corner {
+  background: #09090b;
 }
 

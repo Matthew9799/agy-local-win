@@ -375,9 +375,16 @@ impl EngineManager {
             .with_context(|| format!("No matching llama.cpp release asset found for backend '{}'", backend))
     }
 
-    async fn download_and_extract_zip(client: &reqwest::Client, url: &str, dest: &Path, archive_name: &str) -> Result<()> {
+    async fn download_and_extract_zip(
+        client: &reqwest::Client,
+        url: &str,
+        downloads_dir: &Path,
+        dest: &Path,
+        archive_name: &str,
+    ) -> Result<()> {
+        std::fs::create_dir_all(downloads_dir)?;
         std::fs::create_dir_all(dest)?;
-        let zip_path = dest.join(archive_name);
+        let zip_path = downloads_dir.join(archive_name);
         let mut stream = client
             .get(url)
             .send()
@@ -419,25 +426,30 @@ impl EngineManager {
         Ok(())
     }
 
-    /// Download and extract the latest `llama.cpp` binary bundle + ROCm/Vulkan deps into `<data_dir>/engines/`.
+    /// Download and extract the latest `llama.cpp` binary bundle + ROCm/Vulkan deps into `<data_dir>/engines/`,
+    /// staging archives safely in `<data_dir>/downloads/`.
     pub async fn install_latest(&self, backend: &str) -> Result<PathBuf> {
         let info = Self::fetch_latest_release(backend).await?;
-        let (dest_root, rocm_deps_dir) = {
+        let (dest_root, rocm_deps_dir, downloads_dir) = {
             let cfg = self.cfg.lock().await;
-            (cfg.engines_dir().join(format!("{}-{}", info.tag, backend)), cfg.rocm_deps_dir())
+            (
+                cfg.engines_dir().join(format!("{}-{}", info.tag, backend)),
+                cfg.rocm_deps_dir(),
+                cfg.downloads_dir(),
+            )
         };
 
         let client = reqwest::Client::builder()
             .user_agent("agy-local-win/2.0")
             .build()?;
 
-        Self::download_and_extract_zip(&client, &info.download_url, &dest_root, &info.asset_name).await?;
+        Self::download_and_extract_zip(&client, &info.download_url, &downloads_dir, &dest_root, &info.asset_name).await?;
 
         // Extract companion runtime dependency archives (e.g. ROCm HIP/rocBLAS DLL bundles on Windows)
         if !info.extra_assets.is_empty() {
             std::fs::create_dir_all(&rocm_deps_dir)?;
             for (idx, dep_url) in info.extra_assets.iter().enumerate() {
-                let _ = Self::download_and_extract_zip(&client, dep_url, &rocm_deps_dir, &format!("deps-{}.zip", idx)).await;
+                let _ = Self::download_and_extract_zip(&client, dep_url, &downloads_dir, &rocm_deps_dir, &format!("deps-{}.zip", idx)).await;
             }
         }
 

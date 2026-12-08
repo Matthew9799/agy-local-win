@@ -1,7 +1,7 @@
 [Setup]
 AppId={{8F9C2B3D-4E51-4A10-B7E2-119A6C442001}
 AppName=Antigravity Local
-AppVersion=2.0.1
+AppVersion=2.0.2
 AppPublisher=Antigravity Local
 DefaultDirName={localappdata}\Programs\AgyLocal
 DefaultGroupName=Antigravity Local
@@ -21,6 +21,16 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription: "Additional shortcuts:"
+
+[Dirs]
+; Reserve dedicated data, engine, download staging, and protected model directories
+Name: "{localappdata}\AgyLocal"; Flags: uninsneveruninstall
+Name: "{localappdata}\AgyLocal\models"; Flags: uninsneveruninstall
+Name: "{localappdata}\AgyLocal\downloads"; Flags: uninsneveruninstall
+Name: "{localappdata}\AgyLocal\engines"; Flags: uninsneveruninstall
+Name: "{localappdata}\AgyLocal\engines\rocm-deps"; Flags: uninsneveruninstall
+Name: "{localappdata}\AgyLocal\logs"; Flags: uninsneveruninstall
+Name: "{localappdata}\AgyLocal\shared_skills"; Flags: uninsneveruninstall
 
 [Files]
 Source: "..\target\x86_64-pc-windows-msvc\release\agy-local-win.exe"; DestDir: "{app}"; Flags: ignoreversion

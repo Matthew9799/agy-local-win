@@ -184,8 +184,13 @@ impl ModelDownloader {
             .to_string_lossy()
             .to_string();
         std::fs::create_dir_all(&models_dir)?;
+        let downloads_dir = models_dir
+            .parent()
+            .map(|p| p.join("downloads"))
+            .unwrap_or_else(|| models_dir.clone());
+        std::fs::create_dir_all(&downloads_dir)?;
         let dest_path = models_dir.join(&safe_name);
-        let part_path = models_dir.join(format!("{}.part", safe_name));
+        let part_path = downloads_dir.join(format!("{}.part", safe_name));
         let id = uuid::Uuid::new_v4().to_string()[..10].to_string();
 
         let initial = DownloadProgress {
