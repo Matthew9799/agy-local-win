@@ -84,23 +84,37 @@ fn safe_component(raw: &str) -> String {
     if cleaned.is_empty() {
         "conv".to_string()
     } else if cleaned.len() > 96 {
-        format!("{}{}", &cleaned[..96], &Uuid::new_v4().simple().to_string()[..6])
+        let mut cut = 96;
+        while cut > 0 && !cleaned.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}{}", &cleaned[..cut], &Uuid::new_v4().simple().to_string()[..6])
     } else {
         cleaned.to_string()
     }
 }
 
 /// Map an absolute file path to a flat, filesystem-safe backup directory name.
-/// Both '/' and Windows '\' are mapped to '%'.
+/// Windows-illegal filename characters (`< > : " / \ | ? *` and control chars,
+/// including the drive-letter colon in `C:\...`) are mapped to '%'; everything
+/// else survives. Truncation is char-boundary safe (UTF-8 paths).
 pub fn path_component(path: &Path) -> String {
     let s = path.to_string_lossy();
     let flat: String = s
         .chars()
-        .map(|c| if c == '/' || c == '\\' { '%' } else { c })
+        .map(|c| match c {
+            '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*' => '%',
+            c if (c as u32) < 0x20 => '%',
+            c => c,
+        })
         .collect();
     let mut flat = flat;
     if flat.len() > 180 {
-        flat = format!("{}{}", &flat[..150], &Uuid::new_v4().simple().to_string()[..8]);
+        let mut cut = 150;
+        while cut > 0 && !flat.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        flat = format!("{}{}", &flat[..cut], &Uuid::new_v4().simple().to_string()[..8]);
     }
     flat
 }
@@ -162,7 +176,14 @@ pub fn record_backup(
         "ts": ts,
     });
     let meta_path = set_dir.join(format!("{name}.meta.json"));
-    let _ = std::fs::write(&meta_path, serde_json::to_string_pretty(&entry).unwrap_or_default());
+    // The meta sidecar is mandatory: without it the set is useless, and a
+    // half-written set dir would be worse than no backup at all. On Windows
+    // the pre-sanitization path_component could leave ':' in the file name
+    // (drive letter), which NTFS rejects — hence this hard failure check.
+    if std::fs::write(&meta_path, serde_json::to_string_pretty(&entry).unwrap_or_default()).is_err() {
+        let _ = std::fs::remove_dir_all(&set_dir);
+        return None;
+    }
 
     // Ledger entry (append). Ledger is the source of truth for pruning.
     let mut ledger: Vec<Value> = db
@@ -407,6 +428,23 @@ mod tests {
         assert!(!c.contains('/'));
         let short = path_component(Path::new("/tmp/x.rs"));
         assert_eq!(short, "%tmp%x.rs");
+    }
+
+    #[test]
+    fn path_component_windows_illegal_chars() {
+        // Windows rejects < > : " / \ | ? * in file names — including the
+        // drive-letter colon in C:\... paths (this was the Windows CI failure:
+        // unsanitized ':' made every .orig/.meta.json write fail silently).
+        let win = Path::new("C:\\Users\\matt\\proj\\notes.txt");
+        let c = path_component(win);
+        assert!(!c.contains(':'), "drive-letter colon must be sanitized: {c}");
+        assert!(!c.contains('\\'), "backslash must be flattened: {c}");
+        assert!(c.contains('%'), "separator placeholders expected: {c}");
+        let nasty = Path::new("a<b>c|d?e*f\"g");
+        let c2 = path_component(nasty);
+        for bad in ['<', '>', '|', '?', '*', '"'] {
+            assert!(!c2.contains(bad), "illegal char {bad} must be sanitized: {c2}");
+        }
     }
 
     #[test]
