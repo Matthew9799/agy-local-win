@@ -231,6 +231,152 @@ fn compact_messages_payload(messages: &mut Vec<serde_json::Value>, system_prompt
     *messages = new_vec;
 }
 
+/// Rough char cost of one persisted message as rendered by `build_resume_history`
+/// (role header + tool lines + content). Used for cold-start cap arithmetic.
+fn estimate_msg_chars(m: &serde_json::Value) -> usize {
+    let mut n = 12; // "### USER" / "### ASSISTANT" + newline
+    if let Some(tools) = m["tools"].as_array() {
+        for t in tools {
+            n += t["name"].as_str().unwrap_or("tool").len()
+                + t["args"].to_string().len()
+                + t["result"].as_str().unwrap_or("").len()
+                + t["error"].as_str().unwrap_or("").len()
+                + 12;
+        }
+    }
+    n + m["content"].as_str().unwrap_or("").trim().len()
+}
+
+/// v2.2.0 cold-resume history builder (ported from agy-local-web v5.1.2):
+/// replay prior DB messages into a single transcript block, honoring any
+/// persisted compaction anchor, then — when `cold_start_cap_tokens` > 0 — trim
+/// OLDEST messages back until the transcript fits the cap (a fraction of the
+/// UI-set compaction limit) so resuming a large, already-compacted conversation
+/// never exceeds context on the first upstream request. The compaction snapshot
+/// (index 0 after the anchor splice) is always preserved.
+pub fn build_resume_history(
+    msgs: &[serde_json::Value],
+    anchor: Option<&serde_json::Value>,
+    cold_start_cap_tokens: usize,
+) -> (String, usize, usize) {
+    let mut msgs: Vec<serde_json::Value> = msgs.to_vec();
+    if let Some(a) = anchor {
+        if let (Some(aid), Some(sum)) = (
+            a.get("after_msg_id").and_then(|v| v.as_str()),
+            a.get("summary").and_then(|v| v.as_str()),
+        ) {
+            if let Some(pos) = msgs.iter().position(|m| m["id"].as_str() == Some(aid)) {
+                let mut sliced = vec![json!({
+                    "role": "assistant",
+                    "content": format!("[COMPACTED STATE SNAPSHOT]\n{sum}"),
+                    "tools": [],
+                })];
+                sliced.extend(msgs.into_iter().skip(pos + 1));
+                msgs = sliced;
+            }
+        }
+    }
+    if msgs.is_empty() {
+        return (String::new(), 0, 0);
+    }
+    let total_for_omission = msgs.len();
+
+    // Cold-start cap: keep the newest messages that fit, always preserving the
+    // compacted-state snapshot when present so resumed sessions never lose
+    // their compressed state.
+    if cold_start_cap_tokens > 0 {
+        const CHARS_PER_TOK: f64 = 3.3;
+        // Reserve room for the fixed resume wrapper (~250 chars) + join
+        // separators so the FINAL estimated token count stays under the cap.
+        let cap_chars = (((cold_start_cap_tokens as f64) * CHARS_PER_TOK) as usize).saturating_sub(420);
+        let anchor_present = msgs.len() > 1
+            && msgs[0]["role"].as_str() == Some("assistant")
+            && msgs[0]["content"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("[COMPACTED STATE SNAPSHOT]");
+        let mut used = if anchor_present {
+            estimate_msg_chars(&msgs[0]) + 4
+        } else {
+            0
+        };
+        let mut kept_tail = 0usize;
+        for m in msgs.iter().rev().skip(if anchor_present { 1 } else { 0 }) {
+            let block = estimate_msg_chars(m) + 4;
+            if used + block > cap_chars {
+                break;
+            }
+            used += block;
+            kept_tail += 1;
+        }
+        // Rebuild explicitly: keep the snapshot (index 0) plus the newest
+        // kept_tail messages, or simply the newest kept_tail messages when there
+        // is no snapshot.
+        let keep_from = msgs.len().saturating_sub(kept_tail);
+        let mut trimmed: Vec<serde_json::Value> = if anchor_present {
+            let mut v = vec![msgs[0].clone()];
+            if keep_from < msgs.len() {
+                v.extend_from_slice(&msgs[keep_from..]);
+            }
+            v
+        } else if keep_from < msgs.len() {
+            msgs[keep_from..].to_vec()
+        } else {
+            Vec::new()
+        };
+        if !trimmed.is_empty() {
+            msgs = std::mem::take(&mut trimmed);
+        }
+    }
+
+    let chars_per_tok = 3.3f64;
+    let mut selected_rev: Vec<String> = Vec::new();
+    for m in msgs.iter().rev() {
+        let role = if m["role"].as_str() == Some("user") {
+            "USER"
+        } else {
+            "ASSISTANT"
+        };
+        let mut parts = vec![format!("### {role}")];
+        if let Some(tools) = m["tools"].as_array() {
+            for t in tools {
+                let tname = t["name"].as_str().unwrap_or("tool");
+                let targs = t["args"].to_string();
+                let tres = t["result"].as_str().unwrap_or("");
+                let terr = t["error"].as_str().unwrap_or("");
+                let mut line = format!("[Tool `{tname}` args={targs}");
+                if !tres.is_empty() {
+                    line.push_str(&format!(" -> {tres}"));
+                }
+                if !terr.is_empty() {
+                    line.push_str(&format!(" ERROR={terr}"));
+                }
+                line.push(']');
+                parts.push(line);
+            }
+        }
+        let content = m["content"].as_str().unwrap_or("").trim();
+        if !content.is_empty() {
+            parts.push(content.to_string());
+        }
+        selected_rev.push(parts.join("\n"));
+    }
+    let selected: Vec<String> = selected_rev.into_iter().rev().collect();
+    let count = selected.len();
+    let omitted = total_for_omission.saturating_sub(count);
+    let omit_note = if omitted > 0 {
+        format!(", {omitted} older message(s) omitted to stay under the cold-start compaction cap")
+    } else {
+        String::new()
+    };
+    let full = format!(
+        "The user is resuming an existing conversation. Below is the prior conversation history ({count} message(s){omit_note}). Continue naturally from this context without repeating prior answers.\n\n<prior_conversation_history>\n{}\n</prior_conversation_history>",
+        selected.join("\n\n")
+    );
+    let est_toks = ((full.len() as f64) / chars_per_tok) as usize;
+    (full, count, est_toks)
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
@@ -1151,20 +1297,57 @@ impl AgentRuntime {
             || conv.title.starts_with("Chat ");
         let mut meta_from_llm = false;
 
-        let history = self.db.get_messages(&cid);
-        let mut messages_payload = vec![json!({"role": "system", "content": system_prompt})];
-        let max_hist = if force_compact { 8 } else { 40 };
-        let hist_slice: Vec<_> = history
+        // v2.2.0 (ported from agy-local-web v5.1.2): cold-resume guard. When a turn
+        // starts by reconstructing history from the DB (picking a conversation back
+        // up cold), replay it verbatim but cap the replay at 75% of the UI-set
+        // compaction limit so the first request always leaves headroom for the
+        // system prompt, tool schemas, the new prompt, and generation before the
+        // mid-turn threshold compaction takes over at 100%.
+        let compaction_limit = self
+            .db
+            .get_setting("llm_connection")
+            .and_then(|c| c["compaction_token_threshold"].as_i64())
+            .filter(|t| *t >= 4_000)
+            .unwrap_or(96_000) as usize;
+        let cold_start_cap = (compaction_limit / 4) * 3;
+
+        let history_raw = self.db.get_messages(&cid);
+        let history: Vec<serde_json::Value> = history_raw
             .iter()
-            .filter(|m| m.id != msg_id && !m.content.trim().is_empty())
+            .filter(|m| {
+                // Only completed turns replay: a previously interrupted (error /
+                // cancelled) assistant row is exactly the kind of dead weight that
+                // pushes a cold resume over the context limit.
+                m.id != msg_id
+                    && m.status == "done"
+                    && (m.role == "user" || m.role == "assistant")
+                    && !m.content.trim().is_empty()
+            })
+            .map(|m| {
+                json!({
+                    "id": m.id,
+                    "role": m.role,
+                    "content": m.content,
+                    "tools": m.tools,
+                })
+            })
             .collect();
-        let skip = hist_slice.len().saturating_sub(max_hist);
-        for m in hist_slice.into_iter().skip(skip) {
-            messages_payload.push(json!({
-                "role": if m.role == "user" { "user" } else { "assistant" },
-                "content": m.content
-            }));
+        // The Windows build has no persisted compaction anchors yet (compaction is
+        // payload-only), so the anchor parameter stays None; the cold-start cap
+        // still applies to the raw transcript.
+        let (history_text, _hist_count, _) = build_resume_history(&history, None, cold_start_cap);
+        let mut messages_payload = vec![json!({"role": "system", "content": system_prompt})];
+        if !history_text.is_empty() {
+            messages_payload.push(json!({"role": "user", "content": history_text}));
+            messages_payload.push(json!({"role": "assistant", "content": "Understood. I have reviewed the prior conversation context and will continue from here."}));
         }
+        messages_payload.push(json!({"role": "user", "content": prompt}));
+        // No SSE compaction event here: the cold-start cap only trims the DB
+        // replay (the persisted history is never rewritten), so firing the
+        // compaction banner would misrepresent what happened. If the capped
+        // payload still exceeds the full limit, the mid-turn threshold
+        // compaction inside the step loop below collapses it before the first
+        // upstream request — exactly the same safety net as the web build.
 
         let tools_schema = openai_tool_definitions();
         let mut acc_text = String::new();
@@ -1185,12 +1368,6 @@ impl AgentRuntime {
         // (soft-limit tool-output pruning, leaked-retry pruning), because in-place
         // rewrites of tool outputs / assistant text change the conversation prefix
         // and break upstream KV/prompt-cache reuse.
-        let compaction_limit = self
-            .db
-            .get_setting("llm_connection")
-            .and_then(|c| c["compaction_token_threshold"].as_i64())
-            .filter(|t| *t >= 4_000)
-            .unwrap_or(96_000) as usize;
         let mut length_retries = 0u8;
         let mut bg_wait_retries = 0u8;
         let mut holistic_retries = 0u8;

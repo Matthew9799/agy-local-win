@@ -1,7 +1,7 @@
 use agy_local_win::{
     agent::{
-        format_clean_chat_title, parse_chat_meta_tag, parse_title_and_summary, strip_thinking_blocks,
-        StreamMetaParser,
+        build_resume_history, format_clean_chat_title, parse_chat_meta_tag, parse_title_and_summary,
+        strip_thinking_blocks, StreamMetaParser,
     },
     auth,
     config::{AppConfig, EngineConfig},
@@ -1271,4 +1271,110 @@ async fn test_files_api_confined_and_approval_roundtrip_v2_1_0() {
         .unwrap()
         .to_string();
     assert!(!cookie_str.contains("Secure"), "default cookie must not carry Secure: {cookie_str}");
+}
+
+// ---------------------------------------------------------------------------
+// v2.2.0 cold-start resume cap (ported from agy-local-web v5.1.2)
+// ---------------------------------------------------------------------------
+
+fn resume_msg(id: &str, role: &str, content: &str) -> Value {
+    json!({"id": id, "role": role, "content": content, "tools": []})
+}
+
+#[test]
+fn test_build_resume_history_cap_trims_oldest_messages() {
+    // 40 messages, each ~500 chars (~150 tokens at 3.3 chars/tok). A small cap
+    // must keep only the newest window and report the omission.
+    let msgs: Vec<Value> = (0..40)
+        .map(|i| {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            resume_msg(&format!("m{i}"), role, &format!("msg {i} {}", "x".repeat(500)))
+        })
+        .collect();
+
+    // Uncapped: everything replays verbatim.
+    let (uncapped, uncapped_count, _) = build_resume_history(&msgs, None, 0);
+    assert_eq!(uncapped_count, 40);
+    assert!(uncapped.contains("msg 0"));
+    assert!(uncapped.contains("msg 39"));
+    assert!(!uncapped.contains("omitted"));
+
+    // Capped at ~600 tokens (~2k chars): only the newest few messages fit.
+    let cap_tokens = 600usize;
+    let (capped, capped_count, capped_toks) = build_resume_history(&msgs, None, cap_tokens);
+    assert!(capped.contains("msg 39"), "newest message must survive the cap");
+    assert!(capped_count < 40, "older messages must be trimmed: {capped_count}");
+    assert!(capped_toks <= cap_tokens + 600, "estimate must stay near the cap: {capped_toks}");
+    assert!(!capped.contains("msg 0 "), "oldest message must be dropped");
+    assert!(capped.contains("older message(s) omitted"), "omission note expected");
+}
+
+#[test]
+fn test_build_resume_history_cap_preserves_compaction_snapshot() {
+    // Anchor splices everything up to and including the anchored message into a
+    // snapshot; the cold-start cap must ALWAYS keep that snapshot even when the
+    // tail alone would exceed the cap.
+    let mut msgs: Vec<Value> = Vec::new();
+    for i in 0..6 {
+        msgs.push(resume_msg(
+            &format!("old{i}"),
+            if i % 2 == 0 { "user" } else { "assistant" },
+            &format!("old msg {i} {}", "a".repeat(400)),
+        ));
+    }
+    let anchor_id = "old5";
+    for i in 0..30 {
+        msgs.push(resume_msg(
+            &format!("new{i}"),
+            if i % 2 == 0 { "user" } else { "assistant" },
+            &format!("new msg {i} {}", "b".repeat(500)),
+        ));
+    }
+    let anchor = json!({"after_msg_id": anchor_id, "summary": "STATE=v9-compacted"});
+
+    // Small cap: the 30-message tail alone exceeds it, but the snapshot must
+    // survive regardless (it is the compressed state of everything before it).
+    // 1200 tokens * 3.3 = ~3960 chars, minus 420 wrapper reserve = ~3540 usable,
+    // which fits the ~44-char snapshot plus several ~512-char tail messages.
+    let (capped, capped_count, _) = build_resume_history(&msgs, Some(&anchor), 1200);
+    assert!(capped.contains("STATE=v9-compacted"), "snapshot must always survive");
+    assert!(capped.contains("new msg 29"), "newest message must survive");
+    assert!(capped_count >= 1);
+    assert!(!capped.contains("old msg 0"), "pre-anchor messages are replaced by the snapshot");
+}
+
+#[test]
+fn test_resume_history_end_to_end_with_db_messages() {
+    // Wire-level check: messages loaded from a real DB and filtered exactly the
+    // way run_turn_loop filters them feed build_resume_history correctly.
+    let tmp = TempDir::new().unwrap();
+    let db = Database::open(&tmp.path().join("cold.db")).unwrap();
+    let conv = db
+        .create_conversation("Cold", "", "", "", "", "", false, false, false)
+        .unwrap();
+    let cid = conv.id.clone();
+
+    let _ = db.add_message(&cid, "user", "first", "done").unwrap();
+    for i in 0..5 {
+        let _ = db
+            .add_message(&cid, "assistant", &format!("reply {i}"), "done")
+            .unwrap();
+    }
+    db.add_message(&cid, "assistant", "partial", "streaming").unwrap(); // excluded
+    db.add_message(&cid, "assistant", "broken", "error").unwrap(); // excluded
+
+    let history: Vec<Value> = db
+        .get_messages(&cid)
+        .iter()
+        .filter(|m| m.status == "done" && (m.role == "user" || m.role == "assistant") && !m.content.trim().is_empty())
+        .map(|m| json!({"id": m.id, "role": m.role, "content": m.content, "tools": m.tools}))
+        .collect();
+    assert_eq!(history.len(), 6);
+
+    let (text, count, _) = build_resume_history(&history, None, 0);
+    assert_eq!(count, 6);
+    assert!(text.contains("first"));
+    assert!(text.contains("reply 4"));
+    assert!(!text.contains("partial"));
+    assert!(!text.contains("broken"));
 }
