@@ -259,7 +259,7 @@ async fn run_with_listener(
     shutdown_rx: Option<oneshot::Receiver<()>>,
 ) -> Result<()> {
     let addr = listener.local_addr()?;
-    tracing::info!("Antigravity Local Server v2.0.0 listening on http://{}", addr);
+    tracing::info!("Antigravity Local Server v{} listening on http://{}", env!("CARGO_PKG_VERSION"), addr);
 
     // Honor auto_start if configured, otherwise leave unloaded until first message (lazy loading)
     {

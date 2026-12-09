@@ -13,7 +13,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, Notify, oneshot};
 
@@ -116,6 +116,34 @@ pub struct AgentRuntime {
     pub shell_pool: ShellPool,
     /// Audit H1 (v2.1.0): pending tool-approval requests keyed by approval id.
     pub approvals: Arc<Mutex<HashMap<String, PendingApproval>>>,
+    /// v2.2.1: one-shot LLM helper requests (sidebar titles, summaries) must never
+    /// evict the main conversation's KV prefix from Strata's single slot. Each
+    /// in-flight helper increments this counter; the main turn path checks it
+    /// before calling engine ensure_loaded (which would POST /v1/load and can reset
+    /// the slot, dumping the whole conversation out of engine memory).
+    pub helper_llm_inflight: Arc<AtomicUsize>,
+}
+
+/// v2.2.1: RAII guard that marks a background one-shot LLM helper call
+/// (sidebar title, summary) as in-flight for the lifetime of the request.
+/// The main turn path checks this counter before calling engine ensure_loaded —
+/// a POST /v1/load while a helper is mid-request can reset the single inference
+/// slot and evict the whole conversation's KV prefix from engine memory (the
+/// "brand new 20-200 token chat right after I finish" symptom). Decrements on
+/// drop, even on panic or cancellation, so the counter can never leak.
+pub struct HelperLlmGuard<'a>(&'a AtomicUsize);
+
+impl<'a> HelperLlmGuard<'a> {
+    pub fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for HelperLlmGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 pub struct ResolvedUpstream {
@@ -703,6 +731,7 @@ impl AgentRuntime {
             http_client,
             shell_pool: ShellPool::new(),
             approvals: Arc::new(Mutex::new(HashMap::new())),
+            helper_llm_inflight: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -766,6 +795,11 @@ impl AgentRuntime {
         upstream: &ResolvedUpstream,
         turn: &LiveTurn,
     ) {
+        // v2.2.1: mark this helper request in-flight so the main turn path
+        // skips its Strata ensure_loaded probe (which POSTs /v1/load and can
+        // reset the single slot, evicting the conversation's KV prefix).
+        let _guard = HelperLlmGuard::new(&self.helper_llm_inflight);
+
         let text = first_prompt.trim();
         if text.is_empty() || upstream.base_url.trim().is_empty() {
             return;
@@ -809,6 +843,11 @@ impl AgentRuntime {
 
     /// Generate or refresh the LLM-driven sidebar summary for a conversation.
     pub async fn refresh_conversation_summary(&self, cid: &str, allow_heuristic_fallback: bool) -> Option<String> {
+        // v2.2.1: mark this helper request in-flight so the main turn path
+        // skips its Strata ensure_loaded probe (which POSTs /v1/load and can
+        // reset the single slot, evicting the conversation's KV prefix).
+        let _guard = HelperLlmGuard::new(&self.helper_llm_inflight);
+
         let conv = self.db.get_conversation(cid)?;
         let msgs = self.db.get_messages(cid);
         let turns: Vec<_> = msgs
@@ -1207,15 +1246,31 @@ impl AgentRuntime {
 
         // Lazy-load managed llama.cpp on first inference message!
         if upstream.is_local_managed {
-            let cfg_snap = self.cfg.lock().await.clone();
-            if cfg_snap.engine.lazy_load {
-                turn.emit("thought", json!({"delta": "Waking local llama.cpp engine..."})).await;
-                if let Err(e) = self.engine.ensure_loaded().await {
-                    let err = format!("Engine load failed: {}", e);
-                    let _ = self.db.update_message(&msg_id, &err, "", &json!([]), &json!([]), &json!({}), &json!([]), "error");
-                    turn.emit("error", json!({"error": err})).await;
-                    return;
+            // v2.2.1: never POST /v1/load while a background one-shot helper (sidebar
+            // title / summary) is in flight. A load can reset the single inference slot
+            // and evict the main conversation's KV prefix — the exact mechanism behind
+            // "brand new 20-200 token chat right after I finish" dumping the whole
+            // conversation out of engine memory. Wait briefly instead; if a helper is
+            // still running, skip the probe (the model is evidently up — the helper
+            // just talked to it) and let the turn proceed warm.
+            let mut waited = 0;
+            while self.helper_llm_inflight.load(Ordering::SeqCst) > 0 && waited < 40 {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                waited += 1;
+            }
+            if self.helper_llm_inflight.load(Ordering::SeqCst) == 0 {
+                let cfg_snap = self.cfg.lock().await.clone();
+                if cfg_snap.engine.lazy_load {
+                    turn.emit("thought", json!({"delta": "Waking local llama.cpp engine..."})).await;
+                    if let Err(e) = self.engine.ensure_loaded().await {
+                        let err = format!("Engine load failed: {}", e);
+                        let _ = self.db.update_message(&msg_id, &err, "", &json!([]), &json!([]), &json!({}), &json!([]), "error");
+                        turn.emit("error", json!({"error": err})).await;
+                        return;
+                    }
                 }
+            } else {
+                tracing::info!("turn start: helper LLM call still in flight; skipping engine load probe to protect KV slot");
             }
         }
         self.engine.touch_activity();
@@ -2026,11 +2081,32 @@ impl AgentRuntime {
             if final_status == "done" && !acc_text.trim().is_empty() && !meta_from_llm {
                 // Ported from agy-local-web v5: skip the background sidebar refresh when the
                 // model already streamed an authoritative [[CHAT_TITLE: ...]] header this turn.
-                let this = self.clone();
-                let cid_bg = cid.clone();
-                tokio::spawn(async move {
-                    let _ = this.refresh_conversation_summary(&cid_bg, true).await;
-                });
+                // v2.2.1: also throttle — only refresh when >= 2 new messages landed since
+                // the last summary (or there is no summary yet). Without this, EVERY turn
+                // fired a one-shot LLM summary request right after the main turn finished,
+                // which hit Strata as a stray 20-200 token "brand new chat" and could evict
+                // the conversation's KV prefix (the reported memory-dump symptom).
+                let needs_summary = match self.db.get_conversation(&cid) {
+                    Some(c) => {
+                        if c.summary.trim().is_empty() {
+                            true
+                        } else {
+                            let msgs = self.db.get_messages(&cid);
+                            let new_since = msgs.iter()
+                                .filter(|m| m.created_at > c.summary_updated_at)
+                                .count();
+                            new_since >= 2
+                        }
+                    }
+                    None => false,
+                };
+                if needs_summary {
+                    let this = self.clone();
+                    let cid_bg = cid.clone();
+                    tokio::spawn(async move {
+                        let _ = this.refresh_conversation_summary(&cid_bg, true).await;
+                    });
+                }
             }
         }
     }
