@@ -1149,6 +1149,19 @@ impl Database {
         Ok(())
     }
 
+    /// v2.2.2: parent conversation id for a child conversation (subagent runs
+    /// only). Returns None when the conversation is not a subagent child.
+    pub fn subagent_parent_of(&self, child_cid: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT parent_conversation_id FROM subagent_runs WHERE child_conversation_id = ?1 ORDER BY created_at DESC LIMIT 1",
+            params![child_cid],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .filter(|p| !p.is_empty())
+    }
+
     pub fn subagent_run_get(&self, id: &str) -> Option<serde_json::Value> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(

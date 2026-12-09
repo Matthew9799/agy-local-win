@@ -1378,3 +1378,165 @@ fn test_resume_history_end_to_end_with_db_messages() {
     assert!(!text.contains("partial"));
     assert!(!text.contains("broken"));
 }
+
+// ---------- v2.2.2: backup-before-write (port of agy-local-web v5.1.4) ----------
+
+#[tokio::test]
+async fn test_file_backups_ops_api_and_lifecycle_v2_2_2() {
+    // Hermetic: backups_root() honors AGY_DATA_DIR; pin it to this test's temp dir.
+    std::env::remove_var("AGY_WEB_DB_PATH");
+    let tmp = TempDir::new().unwrap();
+    std::env::set_var("AGY_DATA_DIR", tmp.path());
+
+    let cfg = AppConfig::load_or_create(Some(tmp.path().to_path_buf())).unwrap();
+    let state = build_state(cfg).unwrap();
+    let app = build_router(state.clone());
+
+    // First login bootstraps the operator account and returns the session cookie.
+    let login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"username":"matt","password":"password123"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Ops endpoint requires auth.
+    let unauth = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/ops/file-backups").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Record an edit backup directly through the backups module (same code path
+    // the agent turn loop uses before execute_tool).
+    let conv = state.db.create_conversation("Backup Ops", "", "", "", "", "", false, true, false).unwrap();
+    let cid = conv.id.clone();
+    let target = tmp.path().join("notes.txt");
+    std::fs::write(&target, "original content\n").unwrap();
+    let set_dir = agy_local_win::backups::record_backup(
+        &state.db,
+        &cid,
+        "turn1",
+        "edit",
+        &target,
+        Some("original content\n"),
+        None,
+    )
+    .expect("record_backup should succeed");
+    let files: Vec<String> = std::fs::read_dir(&set_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(files.iter().any(|f| f.ends_with(".orig")), "set should hold the .orig copy: {files:?}");
+    assert!(files.iter().any(|f| f.ends_with(".meta.json")), "set should hold a .meta.json sidecar: {files:?}");
+
+    // GET /api/ops/file-backups reports the set.
+    let status_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/ops/file-backups")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_bytes = axum::body::to_bytes(status_resp.into_body(), 64 * 1024).await.unwrap();
+    let status_val: Value = serde_json::from_slice(&status_bytes).unwrap();
+    assert_eq!(status_val["backup_sets_on_disk"].as_u64(), Some(1));
+    assert_eq!(status_val["ledger_entries"].as_u64(), Some(1));
+
+    // Fresh + unconfirmed: sweep keeps it.
+    let sweep1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/ops/file-backups/sweep")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sweep1.status(), StatusCode::OK);
+    let sweep1_bytes = axum::body::to_bytes(sweep1.into_body(), 64 * 1024).await.unwrap();
+    let sweep1_val: Value = serde_json::from_slice(&sweep1_bytes).unwrap();
+    assert_eq!(sweep1_val["removed_sets"].as_u64(), Some(0), "fresh unconfirmed set must survive sweep");
+    assert!(set_dir.exists());
+
+    // Age the ledger entry past the grace window, then land a NEW user message
+    // (the post-confirmation signal) and sweep again.
+    {
+        let ledger: Vec<Value> = state.db
+            .get_setting("file_backups:ledger")
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let aged: Vec<Value> = ledger
+            .into_iter()
+            .map(|mut e| {
+                let aged_ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0)
+                    - 25.0 * 3600.0;
+                e["created_at"] = json!(aged_ts);
+                e
+            })
+            .collect();
+        let _ = state.db.set_setting("file_backups:ledger", &json!(aged));
+    }
+    state.db.add_message(&cid, "user", "looks good, next task", "done").unwrap();
+    let sweep2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/ops/file-backups/sweep")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sweep2.status(), StatusCode::OK);
+    let sweep2_bytes = axum::body::to_bytes(sweep2.into_body(), 64 * 1024).await.unwrap();
+    let sweep2_val: Value = serde_json::from_slice(&sweep2_bytes).unwrap();
+    assert_eq!(sweep2_val["removed_sets"].as_u64(), Some(1), "aged confirmed set should be pruned");
+    assert!(!set_dir.exists(), "pruned set directory should be gone");
+
+    // Conversation deletion purges any remaining backup sets.
+    let conv2 = state.db.create_conversation("Purge", "", "", "", "", "", false, true, false).unwrap();
+    let cid2 = conv2.id.clone();
+    let t2 = tmp.path().join("notes2.txt");
+    std::fs::write(&t2, "second file\n").unwrap();
+    let _ = agy_local_win::backups::record_backup(&state.db, &cid2, "turn9", "edit", &t2, Some("second file\n"), None);
+    assert!(agy_local_win::backups::turn_set_dir(&cid2, "turn9").is_dir());
+    state.db.delete_conversation(&cid2).unwrap();
+    let removed = agy_local_win::backups::purge_conversation(&state.db, &cid2);
+    assert_eq!(removed, 1);
+    assert!(!agy_local_win::backups::turn_set_dir(&cid2, "turn9").exists());
+
+    std::env::remove_var("AGY_DATA_DIR");
+}

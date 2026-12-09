@@ -48,6 +48,49 @@ pub fn is_file_modify_tool(name: &str) -> bool {
         .any(|k| n.contains(k))
 }
 
+/// v2.2.2 (ported from agy-local-web v5.1.4): classify a file-modifying tool
+/// call for backup recording. Returns Some(op) for operations that can destroy
+/// or replace existing content, None for read-only/unknown tools. `op` is one
+/// of "delete" | "create" | "overwrite" | "edit".
+///
+/// Windows parity note: the create_file tool here has no Append/Overwrite
+/// arguments — it always writes the whole file — so the op is decided by
+/// whether the target already exists (existing file = overwrite, which needs
+/// an .orig copy; missing file = create, meta sidecar only).
+pub fn file_modify_op(name: &str, target: &Path) -> Option<&'static str> {
+    let n = name.to_ascii_lowercase();
+    if n == "delete_file" || n == "remove_file" {
+        return Some("delete");
+    }
+    if n == "create_file" || n == "write_to_file" || n == "write_file" {
+        return if target.is_file() { Some("overwrite") } else { Some("create") };
+    }
+    if n == "edit_file" || n == "replace_file_content" {
+        return Some("edit");
+    }
+    // Generic fallbacks for exotic aliases that still mutate files.
+    if is_file_modify_tool(name) {
+        return Some("edit");
+    }
+    None
+}
+
+/// v2.2.2 (ported from agy-local-web v5.1.4): resolve the file path a tool
+/// call targets against the conversation workspace (tilde expanded).
+pub fn extract_file_path_from_args(args: &serde_json::Value, workspace: &Path) -> Option<PathBuf> {
+    let raw = ["path", "Path", "TargetFile", "file_path", "AbsolutePath", "FilePath"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(|v| v.as_str()).map(str::trim))
+        .filter(|s| !s.is_empty())?;
+    let p = expand_tilde(raw);
+    let full = if p.is_absolute() {
+        p
+    } else {
+        workspace.join(p)
+    };
+    Some(std::fs::canonicalize(&full).unwrap_or(full))
+}
+
 /// Audit H1 (v2.1.0): in "standard" approval mode, file-modifying tools and
 /// run_command / send_command_input require human approval. In "yolo" mode
 /// (auto-approve on) only review_file_edits still gates file modifications.

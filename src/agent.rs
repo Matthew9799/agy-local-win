@@ -1,11 +1,13 @@
+use crate::backups;
 use crate::config::AppConfig;
 use crate::db::Database;
 use crate::engine::{clean_model_display_name, EngineManager};
 use crate::skills;
 use crate::tools::{
-    compute_approval_diff, detect_leaked_tool_call, execute_tool, extract_leaked_tool_calls,
-    finalize_steps, is_file_modify_tool, is_spurious_cancel_chunk, merge_steps, needs_approval,
-    normalize_steps, openai_tool_definitions, FileChangeEntry, PlanStep, ShellPool,
+    compute_approval_diff, detect_leaked_tool_call, execute_tool, extract_file_path_from_args,
+    extract_leaked_tool_calls, file_modify_op, finalize_steps, is_file_modify_tool,
+    is_spurious_cancel_chunk, merge_steps, needs_approval, normalize_steps,
+    openai_tool_definitions, read_text_snapshot, FileChangeEntry, PlanStep, ShellPool,
 };
 use anyhow::Result;
 use futures_util::StreamExt;
@@ -64,6 +66,9 @@ pub struct LiveTurn {
     pub cancelled: AtomicBool,
     pub cancel_notify: Notify,
     pub finished: AtomicBool,
+    /// v2.2.2: backup sets written for this turn (set dirs). The undo trail;
+    /// pruned post-confirmation by the next user message's sweep.
+    pub backup_sets: std::sync::Mutex<Vec<String>>,
 }
 
 impl LiveTurn {
@@ -76,6 +81,7 @@ impl LiveTurn {
             cancelled: AtomicBool::new(false),
             cancel_notify: Notify::new(),
             finished: AtomicBool::new(false),
+            backup_sets: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -1179,6 +1185,21 @@ impl AgentRuntime {
         turn: Arc<LiveTurn>,
     ) {
         let _ = self.db.add_message(&cid, "user", &prompt, "done");
+        // v2.2.2: post-confirmation backup cleanup (ported from agy-local-web
+        // v5.1.4). A new user message is explicit proof the user saw the
+        // previous turn's file changes and moved on, so backup sets older than
+        // the 24h grace window can be pruned. Never touches the current turn's
+        // sets (created after the message timestamp) — those stay until the
+        // next confirmation.
+        {
+            let db = self.db.clone();
+            tokio::task::spawn_blocking(move || {
+                let removed = backups::sweep_backups(&db);
+                if removed > 0 {
+                    tracing::info!(removed, "pruned confirmed stale file backup sets");
+                }
+            });
+        }
         let assistant_msg = match self.db.add_message(&cid, "assistant", "", "streaming") {
             Ok(m) => m,
             Err(e) => {
@@ -1928,6 +1949,43 @@ impl AgentRuntime {
                 } else if !approved {
                     json!({"error": "Tool execution denied by user."}).to_string()
                 } else {
+                    // v2.2.2: backup-before-write (ported from agy-local-web
+                    // v5.1.4). For destructive ops, mirror the pre-write bytes
+                    // into the turn's backup set BEFORE the tool runs. Backup
+                    // failure never blocks the edit — it only skips the undo copy.
+                    let backup_set_dir = if is_file_modify_tool(tc_name) {
+                        extract_file_path_from_args(&args_val, &workspace).and_then(|target_path| {
+                            let op = file_modify_op(tc_name, &target_path)?;
+                            let pre = read_text_snapshot(&target_path, 32 * 1024 * 1024);
+                            // Subagent child conversations never receive user
+                            // messages, so link their backup sets to the parent
+                            // conversation for post-confirmation pruning.
+                            let parent_cid = self.db.subagent_parent_of(&cid);
+                            let turn_id = format!("gen{}", turn.gen);
+                            let set_dir = backups::record_backup(
+                                &self.db,
+                                &cid,
+                                &turn_id,
+                                op,
+                                &target_path,
+                                pre.as_deref(),
+                                parent_cid.as_deref(),
+                            )?;
+                            let dir_s = set_dir.display().to_string();
+                            if let Ok(mut sets) = turn.backup_sets.lock() {
+                                if !sets.contains(&dir_s) {
+                                    sets.push(dir_s.clone());
+                                }
+                            }
+                            Some(dir_s)
+                        })
+                    } else {
+                        None
+                    };
+                    if backup_set_dir.is_some() {
+                        tracing::info!(cid = %cid, tool = %tc_name, "file backup recorded before write");
+                    }
+
                     let exec_res = execute_tool(tc_name, &args_val, &workspace, conv.allow_outside_reads, &self.shell_pool).await;
                     if let Some(fc) = exec_res.file_change {
                         acc_changes.push(fc.clone());

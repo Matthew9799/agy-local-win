@@ -217,6 +217,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/ops/run-script", post(api_ok_true))
         .route("/api/ops/self-update", post(api_ok_true))
         .route("/api/backup/export", get(api_backup_export))
+        // v2.2.2 (ported from agy-local-web v5.1.4): agent file-tool backup sets.
+        .route("/api/ops/file-backups", get(api_file_backup_status))
+        .route("/api/ops/file-backups/sweep", post(api_file_backup_sweep))
         .route("/api/terminal/run", post(api_terminal_run))
         .route("/api/terminal/ws", get(api_terminal_ws))
         .fallback(get(serve_static_fallback))
@@ -1894,6 +1897,8 @@ async fn api_conversation_delete(State(st): State<AppState>, headers: HeaderMap,
     }
     st.agent.cancel_turn(&cid).await;
     let _ = st.db.delete_conversation(&cid);
+    // v2.2.2: drop backup sets that belonged to this conversation.
+    let _removed = crate::backups::purge_conversation(&st.db, &cid);
     Json(json!({"ok": true})).into_response()
 }
 
@@ -2842,6 +2847,29 @@ async fn api_ops_summary(State(st): State<AppState>, headers: HeaderMap) -> Resp
         "uptime_seconds": System::uptime(),
     }))
     .into_response()
+}
+
+/// v2.2.2 (ported from agy-local-web v5.1.4): status of the agent file-tool
+/// backup sets (undo trail) kept under <data dir>/file_backups/.
+async fn api_file_backup_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if require_user(&st, &headers).is_err() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(crate::backups::backup_status(&st.db)).into_response()
+}
+
+/// v2.2.2: manual sweep — prune confirmed + expired backup sets now.
+async fn api_file_backup_sweep(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if require_user(&st, &headers).is_err() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let removed = tokio::task::spawn_blocking({
+        let db = st.db.clone();
+        move || crate::backups::sweep_backups(&db)
+    })
+    .await
+    .unwrap_or(0);
+    Json(json!({"ok": true, "removed_sets": removed})).into_response()
 }
 
 async fn api_backup_export(State(st): State<AppState>, headers: HeaderMap) -> Response {

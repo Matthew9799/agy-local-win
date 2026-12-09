@@ -1,7 +1,7 @@
 [Setup]
 AppId={{8F9C2B3D-4E51-4A10-B7E2-119A6C442001}
 AppName=Antigravity Local
-AppVersion=2.1.0
+AppVersion=2.2.2
 AppPublisher=Antigravity Local
 DefaultDirName={localappdata}\Programs\AgyLocal
 DefaultGroupName=Antigravity Local
