@@ -3,7 +3,7 @@ use crate::extract::extract_document_text;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex};
@@ -38,6 +38,161 @@ pub fn is_spurious_cancel_chunk(chunk: &str) -> bool {
         trimmed.as_str(),
         "context canceled" | "context cancelled" | "context canceled." | "context cancelled."
     )
+}
+
+/// Audit H1 (v2.1.0, ported from agy-local-web v5.1.1): tools that modify files.
+pub fn is_file_modify_tool(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["write", "edit", "replace", "delete", "patch", "create_file", "remove_file"]
+        .iter()
+        .any(|k| n.contains(k))
+}
+
+/// Audit H1 (v2.1.0): in "standard" approval mode, file-modifying tools and
+/// run_command / send_command_input require human approval. In "yolo" mode
+/// (auto-approve on) only review_file_edits still gates file modifications.
+pub fn needs_approval(approval_mode: &str, tool_name: &str) -> bool {
+    if approval_mode.eq_ignore_ascii_case("yolo") {
+        return false;
+    }
+    if is_file_modify_tool(tool_name) {
+        return true;
+    }
+    matches!(
+        tool_name.to_ascii_lowercase().as_str(),
+        "run_command" | "send_command_input"
+    )
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+/// Read a bounded text snapshot of a file for approval-diff rendering.
+pub fn read_text_snapshot(path: &Path, max_bytes: usize) -> Option<String> {
+    let data = std::fs::read(path).ok()?;
+    let trimmed = if data.len() > max_bytes {
+        &data[..max_bytes]
+    } else {
+        &data[..]
+    };
+    Some(String::from_utf8_lossy(trimmed).to_string())
+}
+
+fn extract_edits_list(args: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    let raw = args.get("Edits").or_else(|| args.get("ReplacementChunks"))?;
+    match raw {
+        serde_json::Value::Array(a) => Some(a.clone()),
+        serde_json::Value::String(s) => serde_json::from_str::<Vec<serde_json::Value>>(s.trim()).ok(),
+        _ => None,
+    }
+}
+
+/// Build a unified-diff preview of the change a file-modifying tool call would
+/// apply, so the approval dock can show the operator exactly what will happen.
+/// Ported from agy-local-web v5.1.1 (compute_approval_diff).
+pub fn compute_approval_diff(tool_name: &str, args: &serde_json::Value, workspace: &str) -> String {
+    let raw_path = ["path", "Path", "TargetFile", "file_path"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
+        .unwrap_or("");
+    if raw_path.trim().is_empty() {
+        return String::new();
+    }
+    let p = {
+        let b = expand_tilde(raw_path.trim());
+        if b.is_absolute() {
+            b
+        } else {
+            PathBuf::from(workspace).join(b)
+        }
+    };
+    let (old_text, existed) = if p.is_file() {
+        (read_text_snapshot(&p, 512_000).unwrap_or_default(), true)
+    } else {
+        (String::new(), false)
+    };
+
+    let mut new_text: Option<String> = None;
+    if let Some(content) = args
+        .get("Content")
+        .and_then(|v| v.as_str())
+        .or_else(|| args.get("content").and_then(|v| v.as_str()))
+        .or_else(|| args.get("CodeContent").and_then(|v| v.as_str()))
+    {
+        let append = args
+            .get("Append")
+            .and_then(|v| v.as_bool())
+            .or_else(|| args.get("append").and_then(|v| v.as_bool()))
+            .unwrap_or(false);
+        new_text = Some(if append {
+            format!("{old_text}{content}")
+        } else {
+            content.to_string()
+        });
+    } else if let (Some(tgt), Some(rep)) = (
+        args.get("Target").and_then(|v| v.as_str()),
+        args.get("Replacement").and_then(|v| v.as_str()),
+    ) {
+        if old_text.contains(tgt) {
+            new_text = Some(old_text.replace(tgt, rep));
+        }
+    } else if let (Some(tgt), Some(rep)) = (
+        args.get("TargetContent").and_then(|v| v.as_str()),
+        args.get("ReplacementContent").and_then(|v| v.as_str()),
+    ) {
+        if old_text.contains(tgt) {
+            new_text = Some(old_text.replacen(tgt, rep, 1));
+        }
+    } else if let Some(chunks) = extract_edits_list(args) {
+        let mut candidate = old_text.clone();
+        let mut changed = false;
+        for ch in &chunks {
+            let tgt = ch
+                .get("Target")
+                .and_then(|v| v.as_str())
+                .or_else(|| ch.get("TargetContent").and_then(|v| v.as_str()));
+            let rep = ch
+                .get("Replacement")
+                .and_then(|v| v.as_str())
+                .or_else(|| ch.get("ReplacementContent").and_then(|v| v.as_str()));
+            if let (Some(t), Some(r)) = (tgt, rep) {
+                if candidate.contains(t) {
+                    candidate = candidate.replacen(t, r, 1);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            new_text = Some(candidate);
+        }
+    } else if tool_name.to_ascii_lowercase().contains("delete")
+        || tool_name.to_ascii_lowercase().contains("remove")
+    {
+        new_text = Some(String::new());
+    }
+
+    let Some(new_str) = new_text else {
+        return String::new();
+    };
+    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let from_hdr = if existed {
+        format!("a/{name}")
+    } else {
+        "/dev/null".to_string()
+    };
+    let to_hdr = format!("b/{name}");
+    let out = similar::TextDiff::from_lines(&old_text, &new_str)
+        .unified_diff()
+        .context_radius(3)
+        .header(&from_hdr, &to_hdr)
+        .to_string();
+    out.chars().take(20_000).collect()
 }
 
 /// Normalize agent plan steps cleanly: coerce arbitrary statuses, ensure 1 in_progress max.
@@ -419,16 +574,6 @@ pub fn detect_leaked_tool_call(text: &str) -> Option<String> {
         }
     }
     Some("tool".to_string())
-}
-
-#[allow(dead_code)]
-fn extract_edits_list(args: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
-    let raw = args.get("Edits").or_else(|| args.get("ReplacementChunks"))?;
-    match raw {
-        serde_json::Value::Array(a) => Some(a.clone()),
-        serde_json::Value::String(s) => serde_json::from_str::<Vec<serde_json::Value>>(s.trim()).ok(),
-        _ => None,
-    }
 }
 
 /// Truncate a string to at most `max_chars` characters (UTF-8 safe).

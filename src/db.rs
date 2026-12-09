@@ -99,7 +99,7 @@ impl Database {
                 persona_id TEXT NOT NULL DEFAULT 'default',
                 reasoning_level TEXT NOT NULL DEFAULT '',
                 lightweight INTEGER NOT NULL DEFAULT 1,
-                allow_all_tools INTEGER NOT NULL DEFAULT 1,
+                allow_all_tools INTEGER NOT NULL DEFAULT 0,
                 allow_outside_reads INTEGER NOT NULL DEFAULT 1,
                 review_file_edits INTEGER NOT NULL DEFAULT 0,
                 pinned INTEGER NOT NULL DEFAULT 0,
@@ -249,6 +249,29 @@ impl Database {
         ensure_column(&conn, "conversations", "summary_updated_at", "REAL NOT NULL DEFAULT 0");
         ensure_column(&conn, "conversations", "resume_note", "TEXT NOT NULL DEFAULT ''");
         ensure_column(&conn, "messages", "file_changes_json", "TEXT NOT NULL DEFAULT '[]'");
+
+        // Audit H1 (v2.1.0, ported from agy-local-web v5.1.1): the agent approval gate
+        // used to default to "yolo" (allow_all_tools = 1), so every tool executed
+        // without human review. The default is now false; migrate existing
+        // conversations to the safe default exactly once (guarded by a settings flag
+        // so an intentional later opt-in is never overwritten on subsequent boots).
+        let migrated: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = ?1",
+                params!["allow_all_tools_default_migrated"],
+                |r| r.get(0),
+            )
+            .ok();
+        if migrated.is_none() {
+            let _ = conn.execute(
+                "UPDATE conversations SET allow_all_tools = 0 WHERE allow_all_tools = 1",
+                [],
+            );
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value_json) VALUES (?1, ?2)",
+                params!["allow_all_tools_default_migrated", "\"true\""],
+            );
+        }
 
         let db = Self {
             conn: Mutex::new(conn),
@@ -400,6 +423,9 @@ impl Database {
         model: &str,
         persona_id: &str,
         reasoning_level: &str,
+        allow_all_tools: bool,
+        allow_outside_reads: bool,
+        review_file_edits: bool,
     ) -> Result<Conversation> {
         let id = uuid::Uuid::new_v4().to_string()[..12].to_string();
         let ts = now_ts();
@@ -407,8 +433,20 @@ impl Database {
         conn.execute(
             "INSERT INTO conversations
              (id, title, workspace, backend, proxy_mode, model, persona_id, reasoning_level, lightweight, allow_all_tools, allow_outside_reads, review_file_edits, pinned, summary, summary_updated_at, resume_note, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,'direct',?5,?6,?7,1,1,1,0,0,'',0,'',?8,?8)",
-            params![id, title, workspace, backend, model, persona_id, reasoning_level, ts],
+             VALUES (?1,?2,?3,?4,'direct',?5,?6,?7,1,?8,?9,?10,0,'',0,'',?11,?11)",
+            params![
+                id,
+                title,
+                workspace,
+                backend,
+                model,
+                persona_id,
+                reasoning_level,
+                allow_all_tools as i64,
+                allow_outside_reads as i64,
+                review_file_edits as i64,
+                ts
+            ],
         )?;
         Ok(Conversation {
             id,
@@ -420,9 +458,9 @@ impl Database {
             persona_id: persona_id.to_string(),
             reasoning_level: reasoning_level.to_string(),
             lightweight: true,
-            allow_all_tools: true,
-            allow_outside_reads: true,
-            review_file_edits: false,
+            allow_all_tools,
+            allow_outside_reads,
+            review_file_edits,
             pinned: false,
             summary: String::new(),
             summary_updated_at: 0.0,
@@ -671,6 +709,9 @@ impl Database {
             &orig.model,
             &orig.persona_id,
             &orig.reasoning_level,
+            orig.allow_all_tools,
+            orig.allow_outside_reads,
+            orig.review_file_edits,
         )?;
         let conn = self.conn.lock().unwrap();
         for m in msgs {

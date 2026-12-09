@@ -3,24 +3,58 @@ use crate::db::Database;
 use crate::engine::{clean_model_display_name, EngineManager};
 use crate::skills;
 use crate::tools::{
-    detect_leaked_tool_call, execute_tool, extract_leaked_tool_calls, finalize_steps,
-    is_spurious_cancel_chunk, merge_steps, normalize_steps, openai_tool_definitions,
-    FileChangeEntry, PlanStep, ShellPool,
+    compute_approval_diff, detect_leaked_tool_call, execute_tool, extract_leaked_tool_calls,
+    finalize_steps, is_file_modify_tool, is_spurious_cancel_chunk, merge_steps, needs_approval,
+    normalize_steps, openai_tool_definitions, FileChangeEntry, PlanStep, ShellPool,
 };
 use anyhow::Result;
 use futures_util::StreamExt;
 use regex::Regex;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::{broadcast, Mutex, Notify};
+use tokio::sync::{broadcast, Mutex, Notify, oneshot};
 
 #[derive(Debug, Clone)]
 pub struct SseFrame {
     pub event: String,
     pub data: String,
+}
+
+/// Audit H1 (v2.1.0, ported from agy-local-web v5.1.1): a tool call waiting on
+/// human Allow/Deny review in the approval dock.
+pub struct PendingApproval {
+    pub id: String,
+    pub conversation_id: String,
+    pub tool_name: String,
+    pub args: Value,
+    pub diff: String,
+    pub created_at: f64,
+    tx: Arc<std::sync::Mutex<Option<oneshot::Sender<bool>>>>,
+}
+
+impl PendingApproval {
+    pub fn resolve(&self, approved: bool) -> bool {
+        if let Some(tx) = self.tx.lock().unwrap().take() {
+            let _ = tx.send(approved);
+            return true;
+        }
+        false
+    }
+
+    pub fn to_public_json(&self) -> Value {
+        json!({
+            "approval_id": self.id,
+            "conversation_id": self.conversation_id,
+            "name": self.tool_name,
+            "tool_name": self.tool_name,
+            "args": self.args,
+            "diff": self.diff,
+            "created_at": self.created_at,
+        })
+    }
 }
 
 pub struct LiveTurn {
@@ -80,6 +114,8 @@ pub struct AgentRuntime {
     pub gen_counter: Arc<AtomicU64>,
     pub http_client: reqwest::Client,
     pub shell_pool: ShellPool,
+    /// Audit H1 (v2.1.0): pending tool-approval requests keyed by approval id.
+    pub approvals: Arc<Mutex<HashMap<String, PendingApproval>>>,
 }
 
 pub struct ResolvedUpstream {
@@ -174,56 +210,25 @@ fn estimate_messages_tokens(messages: &[serde_json::Value]) -> usize {
     (chars as f64 / 3.5) as usize
 }
 
-/// Prune bulky older `tool` outputs inside `messages` (leaving the latest 6 messages
-/// untouched) to keep long multi-step sessions well inside context without extra LLM
-/// calls (ported from agy-local-web).
-fn prune_old_tool_outputs(messages: &mut [serde_json::Value], target_tokens: usize) -> bool {
-    if messages.len() <= 8 {
-        return false;
+/// Threshold compaction (v2.1.0, ported from agy-local-web v5.1.0): rewrite the
+/// mid-turn message prefix into a dense snapshot. Replaces the old
+/// prune_old_tool_outputs percentage ladder — the prefix is only ever rewritten
+/// here, exactly at the UI-set Compaction Limit, so KV/prompt-cache reuse stays
+/// stable for the rest of the turn.
+fn compact_messages_payload(messages: &mut Vec<serde_json::Value>, system_prompt: &str) {
+    if messages.len() <= 10 {
+        return;
     }
-    let cutoff = messages.len().saturating_sub(6);
-    let mut changed = false;
-    let mut est = estimate_messages_tokens(messages);
-    if est <= target_tokens {
-        return false;
-    }
-    for msg in &mut messages[1..cutoff] {
-        let role = msg["role"].as_str().unwrap_or("");
-        if role == "tool" {
-            if let Some(c) = msg["content"].as_str() {
-                if c.len() > 500
-                    && !c.starts_with("[Compacted earlier tool output")
-                    && !contains_leaked_tool_markup(c)
-                {
-                    let old_len = c.len();
-                    let compacted = format!(
-                        "[Compacted earlier tool output ({} chars): {}...]",
-                        old_len,
-                        truncate_chars(c, 260)
-                    );
-                    let new_len = compacted.len();
-                    msg["content"] = json!(compacted);
-                    est = est.saturating_sub(((old_len.saturating_sub(new_len)) as f64 / 3.5) as usize);
-                    changed = true;
-                }
-            }
-        } else if role == "assistant" {
-            if let Some(c) = msg["content"].as_str() {
-                if c.len() > 1200 && !contains_leaked_tool_markup(c) {
-                    let old_len = c.len();
-                    let compacted = format!("{}...[truncated]", truncate_chars(c, 600));
-                    let new_len = compacted.len();
-                    msg["content"] = json!(compacted);
-                    est = est.saturating_sub(((old_len.saturating_sub(new_len)) as f64 / 3.5) as usize);
-                    changed = true;
-                }
-            }
-        }
-        if est <= target_tokens {
-            break;
-        }
-    }
-    changed
+    let head = json!({"role": "system", "content": system_prompt.to_string()});
+    let snapshot = json!({
+        "role": "user",
+        "content": "[MID-TURN COMPACTED CONTEXT SNAPSHOT] The conversation exceeded the operator-set compaction limit. Earlier turns were compacted to keep the session inside the context window. Continue the task from the recent messages below; do not restate the compacted history."
+    });
+    let ack = json!({"role": "assistant", "content": "Understood — continuing from the compacted snapshot."});
+    let tail_start = messages.len().saturating_sub(6);
+    let mut new_vec = vec![head, snapshot, ack];
+    new_vec.extend(messages[tail_start..].to_vec());
+    *messages = new_vec;
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -551,6 +556,7 @@ impl AgentRuntime {
             gen_counter: Arc::new(AtomicU64::new(1)),
             http_client,
             shell_pool: ShellPool::new(),
+            approvals: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -755,14 +761,111 @@ impl AgentRuntime {
     }
 
     pub async fn cancel_turn(&self, cid: &str) -> bool {
-        let map = self.active_turns.lock().await;
-        if let Some(turn) = map.get(cid) {
-            if !turn.finished.load(Ordering::SeqCst) {
-                turn.cancel();
-                return true;
+        let cancelled = {
+            let map = self.active_turns.lock().await;
+            match map.get(cid) {
+                Some(turn) if !turn.finished.load(Ordering::SeqCst) => {
+                    turn.cancel();
+                    true
+                }
+                _ => false,
+            }
+        };
+        // Audit H1 (v2.1.0): cancelling a turn also rejects any pending approvals
+        // for that conversation, so a parked turn terminates promptly instead of
+        // waiting out the 300s approval timeout.
+        let ids: Vec<String> = self
+            .approvals
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, a)| a.conversation_id == cid)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for aid in ids {
+            self.resolve_approval(&aid, false).await;
+        }
+        cancelled
+    }
+
+    /// Audit H1 (v2.1.0): pending approval requests for a conversation (UI dock).
+    pub async fn list_pending_approvals(&self, cid: &str) -> Vec<Value> {
+        self.approvals
+            .lock()
+            .await
+            .values()
+            .filter(|a| a.conversation_id == cid)
+            .map(|a| a.to_public_json())
+            .collect()
+    }
+
+    /// Audit H1 (v2.1.0): resolve a pending approval (Allow = true / Deny = false).
+    /// Emits `approval_resolved` on the live turn when one is active.
+    pub async fn resolve_approval(&self, approval_id: &str, approved: bool) -> bool {
+        let item = self.approvals.lock().await.remove(approval_id);
+        let Some(ap) = item else {
+            return false;
+        };
+        let ok = ap.resolve(approved);
+        let turn_opt = { self.active_turns.lock().await.get(&ap.conversation_id).cloned() };
+        if let Some(t) = turn_opt {
+            if !t.finished.load(Ordering::SeqCst) {
+                t.emit(
+                    "approval_resolved",
+                    json!({"approval_id": approval_id, "approved": approved}),
+                )
+                .await;
             }
         }
-        false
+        ok
+    }
+
+    /// Audit H1 (v2.1.0): park the turn until the operator Allow/Denies the tool
+    /// call (300s timeout) or the turn is cancelled. Returns whether approved.
+    async fn request_approval(
+        &self,
+        cid: &str,
+        turn: &Arc<LiveTurn>,
+        tool_name: &str,
+        args: &Value,
+        diff: &str,
+    ) -> bool {
+        let aid = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+        let (tx, rx) = oneshot::channel();
+        let ap = PendingApproval {
+            id: aid.clone(),
+            conversation_id: cid.to_string(),
+            tool_name: tool_name.to_string(),
+            args: args.clone(),
+            diff: diff.to_string(),
+            created_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0),
+            tx: Arc::new(std::sync::Mutex::new(Some(tx))),
+        };
+        let pub_json = ap.to_public_json();
+        self.approvals.lock().await.insert(aid.clone(), ap);
+        turn.emit("approval_required", pub_json).await;
+
+        // Park until the operator decides, the turn is cancelled, or 300s elapse.
+        // (tokio::sync::Notify is not Clone, so cancellation is observed by polling
+        // the turn's cancelled flag — parity with agy-local-web's select! behavior.)
+        let turn_for_poll = turn.clone();
+        let res = tokio::select! {
+            _ = async {
+                loop {
+                    if turn_for_poll.cancelled.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            } => false,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => false,
+            r = rx => r.unwrap_or(false),
+        };
+        self.approvals.lock().await.remove(&aid);
+        res
     }
 
     pub async fn subscribe_turn(&self, cid: &str) -> Option<(Vec<SseFrame>, broadcast::Receiver<SseFrame>, bool)> {
@@ -932,6 +1035,28 @@ impl AgentRuntime {
             }
         };
 
+        // Audit H1 (v2.1.0, ported from agy-local-web v5.1.1): the approval gate is
+        // derived from the per-conversation flags and actually enforced:
+        //  - allow_all_tools = false (new default) -> "standard" mode: file-modifying
+        //    tools and run_command/send_command_input require human approval.
+        //  - review_file_edits = true -> file-modifying tools ALWAYS require inline
+        //    Allow/Deny review, even when auto-approve (yolo) is ON.
+        // The effective mode is echoed to the UI via an "approval_mode" event so the
+        // operator can always see whether the agent is running unattended.
+        let allow_all = conv.allow_all_tools;
+        let review_edits = conv.review_file_edits;
+        let approval_mode = if allow_all { "yolo" } else { "standard" };
+        let review_file_edits = review_edits;
+        turn.emit(
+            "approval_mode",
+            json!({
+                "mode": approval_mode,
+                "allow_all_tools": allow_all,
+                "review_file_edits": review_edits,
+            }),
+        )
+        .await;
+
         let upstream = self.resolve_upstream(&conv.model).await;
 
         // Lazy-load managed llama.cpp on first inference message!
@@ -1050,9 +1175,22 @@ impl AgentRuntime {
         let mut steps: Vec<PlanStep> = Vec::new();
         let mut last_usage = json!({});
         let mut turn_errored = false;
+        let mut auto_compactions = 0u8;
         // ---- v5.0.4/v5.0.6/v5.0.7 ports: stall + completion guards ----
-        let cfg_snap = self.cfg.lock().await.clone();
-        let max_ctx_tokens = (cfg_snap.engine.ctx_size.max(4) as usize) * 1024;
+        // v2.1.0 (ported from agy-local-web v5.1.0): proactive context management is
+        // driven SOLELY by the UI-set "Compaction Limit" (Settings -> LLM Connection
+        // -> llm_connection.compaction_token_threshold). When the limit is reached a
+        // single mid-turn compaction rewrites the prefix into a dense snapshot — the
+        // only permitted context rewrite. All older-pruning paths are gone
+        // (soft-limit tool-output pruning, leaked-retry pruning), because in-place
+        // rewrites of tool outputs / assistant text change the conversation prefix
+        // and break upstream KV/prompt-cache reuse.
+        let compaction_limit = self
+            .db
+            .get_setting("llm_connection")
+            .and_then(|c| c["compaction_token_threshold"].as_i64())
+            .filter(|t| *t >= 4_000)
+            .unwrap_or(96_000) as usize;
         let mut length_retries = 0u8;
         let mut bg_wait_retries = 0u8;
         let mut holistic_retries = 0u8;
@@ -1154,25 +1292,27 @@ impl AgentRuntime {
                 }
             }
 
-            // Proactive mid-turn context management (ported from agy-local-web v5.0.4):
-            // prune bulky older tool outputs once estimated tokens approach the soft limit.
+            // Threshold compaction only (v2.1.0, ported from agy-local-web v5.1.0):
+            // at the UI-set Compaction Limit a single mid-turn compaction rewrites
+            // the prefix into a dense snapshot. No tool-output / assistant-text
+            // pruning happens anywhere below — the user keeps the full transcript
+            // verbatim so the LLM engine's KV/prompt-cache prefix stays stable
+            // until this compaction.
             {
-                let soft_limit = (max_ctx_tokens * 68 / 100).max(12_000);
                 let est = estimate_messages_tokens(&messages_payload);
-                if est > soft_limit {
-                    if prune_old_tool_outputs(&mut messages_payload, soft_limit) {
-                        turn.emit(
-                            "compaction",
-                            json!({"active": true, "mode": "auto", "detail": format!("Compacting mid-turn context (~{} tokens)", est)}),
-                        )
-                        .await;
-                        let _ = estimate_messages_tokens(&messages_payload);
-                        turn.emit(
-                            "compaction",
-                            json!({"active": false, "mode": "auto"}),
-                        )
-                        .await;
-                    }
+                if est >= compaction_limit && auto_compactions < 2 {
+                    auto_compactions += 1;
+                    turn.emit(
+                        "compaction",
+                        json!({"active": true, "mode": "auto", "detail": format!("Compacting mid-turn context at {} token limit (~{} tokens)", compaction_limit, est)}),
+                    )
+                    .await;
+                    compact_messages_payload(&mut messages_payload, &system_prompt);
+                    turn.emit(
+                        "compaction",
+                        json!({"active": false, "mode": "auto"}),
+                    )
+                    .await;
                 }
             }
 
@@ -1448,7 +1588,9 @@ impl AgentRuntime {
                 if let Some(leaked) = detect_leaked_tool_call(&round_text) {
                     if leaked_retries < 3 {
                         leaked_retries += 1;
-                        prune_old_tool_outputs(&mut messages_payload, max_ctx_tokens * 55 / 100);
+                        // v2.1.0 (agy-local-web v5.1.0 parity): no pruning here — the
+                        // prefix must stay stable for KV/prompt-cache reuse; the
+                        // threshold compaction above is the only permitted rewrite.
                         strip_leaked_tool_call_text(&mut acc_text);
                         let synced = acc_text.clone();
                         turn.emit("content_sync", json!({"content": synced})).await;
@@ -1533,12 +1675,26 @@ impl AgentRuntime {
                 )
                 .await;
 
+                // Audit H1 (v2.1.0): approval gate. In standard mode file-modifying
+                // tools and run_command/send_command_input park on a human decision;
+                // review_file_edits additionally gates file modifications even in yolo.
+                let approved = if (review_file_edits && is_file_modify_tool(tc_name))
+                    || needs_approval(approval_mode, tc_name)
+                {
+                    let diff = compute_approval_diff(tc_name, &args_val, &workspace.to_string_lossy());
+                    self.request_approval(&cid, &turn, tc_name, &args_val, &diff).await
+                } else {
+                    true
+                };
+
                 let result_str = if tc_name == "update_steps" {
                     let norm = normalize_steps(&args_val["steps"]);
                     let merged = merge_steps(&steps, &norm);
                     steps = merged.clone();
                     turn.emit("steps", json!({"steps": merged})).await;
                     json!({"ok": true, "steps": steps}).to_string()
+                } else if !approved {
+                    json!({"error": "Tool execution denied by user."}).to_string()
                 } else {
                     let exec_res = execute_tool(tc_name, &args_val, &workspace, conv.allow_outside_reads, &self.shell_pool).await;
                     if let Some(fc) = exec_res.file_change {
@@ -1721,6 +1877,9 @@ impl AgentRuntime {
             &parent.model,
             &parent.persona_id,
             &parent.reasoning_level,
+            parent.allow_all_tools,
+            parent.allow_outside_reads,
+            parent.review_file_edits,
         )?;
         let run = self
             .db

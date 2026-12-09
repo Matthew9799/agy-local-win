@@ -667,6 +667,30 @@
     banner.classList.remove("hidden");
   }
 
+  // Audit H1 (v2.1.0, ported from agy-local-web v5.1.1): surface the EFFECTIVE approval
+  // mode prominently so the operator can always tell whether the agent runs
+  // unattended ("Auto") or gates tools / file edits behind human approval ("Review").
+  function renderApprovalModePill(mode, opts = {}) {
+    const pill = $("approval-mode-pill");
+    if (!pill) return;
+    const m = (mode || "").toLowerCase();
+    const isYolo = m === "yolo" || m === "auto";
+    pill.textContent = isYolo ? "Auto" : "Review";
+    pill.classList.toggle("auto", isYolo);
+    pill.classList.toggle("review", !isYolo);
+    const allow = opts.allow_all_tools;
+    const review = opts.review_file_edits;
+    let title = isYolo
+      ? "Agent approval: Auto — tools run without human confirmation"
+      : "Agent approval: Review — file edits and commands require Allow/Deny";
+    if (allow === true && review === true) {
+      title = "Agent approval: Auto for commands, Review for file edits";
+    } else if (allow === true) {
+      title = "Agent approval: Auto — tools run without human confirmation";
+    }
+    pill.title = title;
+  }
+
   // ------------------------------------------------------------------ Status & Provider Chrome
   function applyProviderChrome(ptype, label) {
     const isStrata = ptype === "strata";
@@ -1536,9 +1560,16 @@
     $("proxy-select").value = conv.proxy_mode || "lms2-proxy";
     $("persona-select").value = conv.persona_id || "default";
     $("toggle-lightweight").checked = Boolean(conv.lightweight);
-    $("toggle-allow-all").checked = Boolean(conv.allow_all_tools);
+    $("toggle-allow-all").checked = conv.allow_all_tools == null ? false : Boolean(conv.allow_all_tools);
     $("toggle-outside-reads").checked = conv.allow_outside_reads == null ? true : Boolean(conv.allow_outside_reads);
     $("toggle-review-edits").checked = conv.review_file_edits == null ? true : Boolean(conv.review_file_edits);
+    renderApprovalModePill(
+      conv.allow_all_tools && !(conv.review_file_edits == null ? true : Boolean(conv.review_file_edits)) ? "yolo" : "standard",
+      {
+        allow_all_tools: conv.allow_all_tools == null ? false : Boolean(conv.allow_all_tools),
+        review_file_edits: conv.review_file_edits == null ? true : Boolean(conv.review_file_edits),
+      }
+    );
     renderMcpList();
     renderConversations();
     renderMessages();
@@ -1581,6 +1612,15 @@
       const idx = state.conversations.findIndex((c) => c.id === state.activeConvId);
       if (idx >= 0) state.conversations[idx] = { ...state.conversations[idx], ...data.conversation };
       renderConversations();
+      if (data.conversation) {
+        renderApprovalModePill(
+          data.conversation.allow_all_tools && !(data.conversation.review_file_edits == null ? true : Boolean(data.conversation.review_file_edits)) ? "yolo" : "standard",
+          {
+            allow_all_tools: Boolean(data.conversation.allow_all_tools),
+            review_file_edits: data.conversation.review_file_edits == null ? true : Boolean(data.conversation.review_file_edits),
+          }
+        );
+      }
     } catch (e) { showToast(e.message); }
   }
 
@@ -3841,6 +3881,11 @@
                 );
               }
             }
+          } else if (evName === "approval_mode") {
+            renderApprovalModePill(payload.mode, {
+              allow_all_tools: Boolean(payload.allow_all_tools),
+              review_file_edits: Boolean(payload.review_file_edits),
+            });
           } else if (evName === "approval_required") {
             if (isActiveConv()) {
               setLiveActivity(`Waiting for approval: ${payload.name}`, summarizeToolArgs(payload.name, payload.args));

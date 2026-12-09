@@ -186,8 +186,11 @@ fn test_shared_skills_and_db_features() {
     auth::setup_initial_user(&db, "matt", "secret99").unwrap();
     assert!(auth::is_setup_complete(&db));
 
-    let c = db.create_conversation("Build Task", "/workspace", "primary", "qwen", "default", "high").unwrap();
+    let c = db
+        .create_conversation("Build Task", "/workspace", "primary", "qwen", "default", "high", false, true, false)
+        .unwrap();
     assert_eq!(c.reasoning_level, "high");
+    assert!(!c.allow_all_tools, "new conversations default to the safe standard approval mode");
     let m1 = db.add_message(&c.id, "user", "Review code", "done").unwrap();
     let m2 = db.add_message(&c.id, "assistant", "Looks good", "running").unwrap();
     assert_eq!(m1.role, "user");
@@ -968,4 +971,304 @@ fn test_leaked_markup_helpers_v2_0_7() {
     let mut tail = format!("caf\u{e9} done {open_tag}\n<function=edit_file>trunc");
     strip_leaked_tool_call_text(&mut tail);
     assert!(tail.ends_with("caf\u{e9} done"), "got: {tail}");
+}
+
+// ---------------------------------------------------------------- v2.1.0 audit ports
+
+#[test]
+fn test_approval_gate_helpers_v2_1_0() {
+    use agy_local_win::tools::{compute_approval_diff, is_file_modify_tool, needs_approval};
+
+    // is_file_modify_tool classification (web v5.1.1 parity)
+    assert!(is_file_modify_tool("create_file"));
+    assert!(is_file_modify_tool("edit_file"));
+    assert!(is_file_modify_tool("write"));
+    assert!(is_file_modify_tool("delete_file"));
+    assert!(!is_file_modify_tool("read_file"));
+    assert!(!is_file_modify_tool("view_file"));
+    assert!(!is_file_modify_tool("list_directory"));
+    assert!(!is_file_modify_tool("run_command"));
+
+    // needs_approval: standard mode gates file edits + shell; yolo does not
+    assert!(needs_approval("standard", "create_file"));
+    assert!(needs_approval("standard", "run_command"));
+    assert!(needs_approval("standard", "send_command_input"));
+    assert!(!needs_approval("standard", "read_file"));
+    assert!(!needs_approval("standard", "list_directory"));
+    assert!(!needs_approval("yolo", "create_file"));
+    assert!(!needs_approval("yolo", "run_command"));
+
+    // compute_approval_diff renders a unified diff for a create_file call
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("target.txt"),
+        "line one\nline two\n",
+    )
+    .unwrap();
+    let diff = compute_approval_diff(
+        "edit_file",
+        &json!({"path": "target.txt", "Target": "line two", "Replacement": "line 2 (edited)"}),
+        &tmp.path().to_string_lossy(),
+    );
+    assert!(diff.contains("target.txt"), "diff header must name the file: {diff}");
+    assert!(diff.contains("-line two"), "diff must show the removed line: {diff}");
+    assert!(diff.contains("+line 2 (edited)"), "diff must show the added line: {diff}");
+
+    // Diff for a brand-new file references /dev/null as the source
+    let diff_new = compute_approval_diff(
+        "create_file",
+        &json!({"path": "fresh.txt", "content": "hello\n"}),
+        &tmp.path().to_string_lossy(),
+    );
+    assert!(diff_new.contains("/dev/null"), "new-file diff must reference /dev/null: {diff_new}");
+    assert!(diff_new.contains("+hello"), "new-file diff must show content: {diff_new}");
+}
+
+#[test]
+fn test_approval_default_false_and_migration_v2_1_0() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("agy.db");
+
+    // Simulate a pre-v2.1.0 database: old schema default + an existing yolo conversation
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversations (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                workspace TEXT NOT NULL,
+                backend TEXT NOT NULL DEFAULT 'primary',
+                proxy_mode TEXT NOT NULL DEFAULT 'direct',
+                model TEXT NOT NULL DEFAULT 'auto',
+                persona_id TEXT NOT NULL DEFAULT 'default',
+                reasoning_level TEXT NOT NULL DEFAULT '',
+                lightweight INTEGER NOT NULL DEFAULT 1,
+                allow_all_tools INTEGER NOT NULL DEFAULT 1,
+                allow_outside_reads INTEGER NOT NULL DEFAULT 1,
+                review_file_edits INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                summary TEXT NOT NULL DEFAULT '',
+                summary_updated_at REAL NOT NULL DEFAULT 0,
+                resume_note TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE TABLE settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL
+            );
+            INSERT INTO conversations (id, title, workspace, created_at, updated_at)
+            VALUES ('oldconv', 'Legacy', '/w', 1.0, 1.0);",
+        )
+        .unwrap();
+    }
+
+    // Opening through Database migrates the legacy conversation to allow_all_tools = 0
+    let db = Database::open(&db_path).unwrap();
+    let conv = db.get_conversation("oldconv").unwrap();
+    assert!(!conv.allow_all_tools, "legacy yolo conversation must be migrated to standard mode");
+
+    // The migration guard is recorded, and a second open never re-touches an
+    // intentional later opt-in
+    let _ = db.set_setting("allow_all_tools_default_migrated", &json!("true"));
+    let conv2 = db
+        .create_conversation("Opted In", "/w", "primary", "auto", "default", "", true, true, false)
+        .unwrap();
+    assert!(conv2.allow_all_tools);
+    let db2 = Database::open(&db_path).unwrap();
+    let still = db2.get_conversation(&conv2.id).unwrap();
+    assert!(still.allow_all_tools, "post-migration opt-in must survive a reopen");
+
+    // Fresh conversations default to safe (standard) mode
+    let fresh = db2
+        .create_conversation("Fresh", "/w", "primary", "auto", "default", "", false, true, false)
+        .unwrap();
+    assert!(!fresh.allow_all_tools);
+
+    // Fork preserves the parent's approval flags
+    let forked = db2.fork_conversation(&conv2.id).unwrap().unwrap();
+    assert!(forked.allow_all_tools, "fork must preserve allow_all_tools");
+    assert_eq!(forked.allow_outside_reads, conv2.allow_outside_reads);
+    assert_eq!(forked.review_file_edits, conv2.review_file_edits);
+}
+
+#[tokio::test]
+async fn test_files_api_confined_and_approval_roundtrip_v2_1_0() {
+    // M3 hermetic hygiene: clear AGY_* env pollution so confinement/cookie behavior
+    // is deterministic regardless of the developer shell (web TestEnv parity).
+    for (k, _) in std::env::vars().collect::<Vec<_>>() {
+        if k.starts_with("AGY_") {
+            std::env::remove_var(&k);
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = AppConfig::load_or_create(Some(tmp.path().to_path_buf())).unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("inside.txt"), "inside workspace\n").unwrap();
+    cfg.default_workspace = ws.clone();
+    let state = build_state(cfg).unwrap();
+    let app = build_router(state.clone());
+
+    // Login
+    let login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"username":"matt","password":"password123"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // M1: reads inside the workspace succeed
+    let inside = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/files/read?path=inside.txt")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inside.status(), StatusCode::OK);
+
+    // M1: absolute reads outside the workspace are refused (was unrestricted before v2.1.0)
+    let outside = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/files/read?path=/etc/passwd")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outside.status(), StatusCode::FORBIDDEN);
+
+    // M1: writes outside the workspace are refused
+    let write_out = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/files/write")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"path":"/tmp/agy-v210-escape.txt","content":"nope"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(write_out.status(), StatusCode::FORBIDDEN);
+
+    // M1: writes inside the workspace succeed
+    let write_in = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/files/write")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"path":"inside2.txt","content":"ok"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(write_in.status(), StatusCode::OK);
+
+    // H1: conversation GET surfaces pending_approvals + running
+    let conv_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/conversations")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"title":"Approvals E2E"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let conv_v: Value = serde_json::from_slice(&axum::body::to_bytes(conv_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let cid = conv_v["conversation"]["id"].as_str().unwrap().to_string();
+    assert_eq!(conv_v["conversation"]["allow_all_tools"], json!(false), "new conv defaults to standard mode");
+
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/conversations/{cid}"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_v: Value = serde_json::from_slice(&axum::body::to_bytes(get_resp.into_body(), 256 * 1024).await.unwrap()).unwrap();
+    assert_eq!(get_v["pending_approvals"], json!([]));
+    assert_eq!(get_v["running"], json!(false));
+
+    // H1: approvals list endpoint answers with the pending list
+    let ap_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/conversations/{cid}/approvals"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ap_resp.status(), StatusCode::OK);
+    let ap_v: Value = serde_json::from_slice(&axum::body::to_bytes(ap_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(ap_v["pending"], json!([]));
+
+    // H1: resolving an unknown approval is a 404 (roundtrip shape check)
+    let resolve_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/approvals/doesnotexist")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"approved":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolve_resp.status(), StatusCode::NOT_FOUND);
+
+    // M2: session cookie is NOT Secure by default
+    let cookie_str = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(!cookie_str.contains("Secure"), "default cookie must not carry Secure: {cookie_str}");
 }

@@ -342,6 +342,29 @@ body.sidebar-resizing * { pointer-events: none; }
 .status-text { min-width: 0; }
 .status-primary { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .status-secondary { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Audit H1 (v2.1.0, ported from agy-local-web v5.1.1): effective approval mode pill */
+.approval-mode-pill {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  cursor: default;
+  user-select: none;
+}
+.approval-mode-pill.review {
+  color: var(--amber);
+  background: rgba(251, 191, 36, 0.12);
+  border-color: rgba(251, 191, 36, 0.4);
+}
+.approval-mode-pill.auto {
+  color: var(--green);
+  background: rgba(52, 211, 153, 0.12);
+  border-color: rgba(52, 211, 153, 0.4);
+}
 .topbar-actions { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
 
 /* Content Split */

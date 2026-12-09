@@ -3,7 +3,7 @@ use crate::auth::{
     extract_cookie, generate_session_token, hash_password, hash_token, is_setup_complete,
     setup_initial_user, verify_password, SESSION_COOKIE_NAME,
 };
-use crate::config::{ensure_within_workspace, AppConfig};
+use crate::config::AppConfig;
 use crate::db::Database;
 use crate::engine::{clean_model_display_name, EngineManager, ReasoningCapabilities};
 use crate::extract::extract_document_text;
@@ -171,8 +171,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/conversations/:cid/export", get(api_conversation_export))
         .route("/api/conversations/:cid/summary", post(api_conversation_summary))
         .route("/api/conversations/:cid/resume-note", get(api_resume_note_get).put(api_resume_note_put).delete(api_resume_note_delete))
-        .route("/api/conversations/:cid/approvals", get(api_approvals_empty))
-        .route("/api/approvals/:aid", post(api_ok_true))
+        .route("/api/conversations/:cid/approvals", get(api_approvals_list))
+        .route("/api/approvals/:aid", post(api_approvals_resolve))
         .route("/api/messages/:mid/tool/:tid", get(api_full_tool_output))
         // Subagents & Workflows
         .route("/api/subagents/settings", get(api_subagent_settings_get).put(api_subagent_settings_put))
@@ -367,7 +367,7 @@ async fn execute_schedule(st: &AppState, sched: &Value) {
                 .map(|c| c.default_workspace.to_string_lossy().to_string())
                 .unwrap_or_default()
         });
-    let Ok(conv) = st.db.create_conversation(&format!("[Auto] {}", name), &ws, "primary", "auto", "default", "") else {
+    let Ok(conv) = st.db.create_conversation(&format!("[Auto] {}", name), &ws, "primary", "auto", "default", "", false, true, false) else {
         return;
     };
     let Ok(run_id) = st.db.create_schedule_run(sid, &conv.id) else {
@@ -517,10 +517,21 @@ async fn api_auth_login(State(st): State<AppState>, Json(req): Json<LoginReq>) -
     if let Err(e) = st.db.create_session(&thash, &uname_eff) {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e.to_string()}))).into_response();
     }
-    let cookie_val = format!("{session}={raw}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000", session = SESSION_COOKIE_NAME);
+    let cookie_val = format!("{session}={raw}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000{secure}", session = SESSION_COOKIE_NAME, secure = if force_secure_cookies() { "; Secure" } else { "" });
     let mut resp = Json(json!({"ok": true, "username": uname_eff})).into_response();
     resp.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&cookie_val).unwrap());
     resp
+}
+
+/// Audit M2 (v2.1.0, ported from agy-local-web v5.1.1): server-side flag to mark
+/// session cookies Secure when terminating TLS at a reverse proxy. The win app
+/// does not derive Secure from client-supplied headers, so it is not vulnerable
+/// to the X-Forwarded-Proto spoofing; this flag exists for parity + HTTPS deploys.
+fn force_secure_cookies() -> bool {
+    matches!(
+        std::env::var("AGY_FORCE_SECURE_COOKIE").unwrap_or_default().trim(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 async fn api_auth_logout(State(st): State<AppState>, headers: HeaderMap) -> Response {
@@ -1795,7 +1806,12 @@ async fn api_conversations_create(State(st): State<AppState>, headers: HeaderMap
     let model = b["model"].as_str().unwrap_or("auto");
     let pid = b["persona_id"].as_str().unwrap_or("default");
     let rl = b["reasoning_level"].as_str().unwrap_or("");
-    match st.db.create_conversation(title, ws, backend, model, pid, rl) {
+    // Audit H1 (v2.1.0, ported from agy-local-web v5.1.1): new conversations default
+    // to the safe "standard" approval mode; the UI can opt into auto-approve.
+    let allow_all_tools = b["allow_all_tools"].as_bool().unwrap_or(false);
+    let allow_outside_reads = b["allow_outside_reads"].as_bool().unwrap_or(true);
+    let review_file_edits = b["review_file_edits"].as_bool().unwrap_or(false);
+    match st.db.create_conversation(title, ws, backend, model, pid, rl, allow_all_tools, allow_outside_reads, review_file_edits) {
         Ok(c) => Json(json!({"conversation": c})).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"detail": e.to_string()}))).into_response(),
     }
@@ -1837,6 +1853,9 @@ async fn api_conversation_get(
         "running": st.agent.is_running(&cid).await,
         "gen": st.agent.get_turn_gen(&cid).await,
         "queue": st.agent.get_queue(&cid).await,
+        // Audit H1 (v2.1.0): surface pending approvals so a reconnecting client
+        // can rebuild the approval dock without waiting for the next SSE event.
+        "pending_approvals": st.agent.list_pending_approvals(&cid).await,
     }))
     .into_response()
 }
@@ -2097,8 +2116,32 @@ async fn api_chat_clear_queue(State(st): State<AppState>, headers: HeaderMap, Ax
     Json(json!({"ok": true})).into_response()
 }
 
-async fn api_approvals_empty() -> impl IntoResponse {
-    Json(json!({"pending": [], "running": false}))
+async fn api_approvals_list(State(st): State<AppState>, headers: HeaderMap, AxumPath(cid): AxumPath<String>) -> Response {
+    if require_user(&st, &headers).is_err() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    // Audit H1 (v2.1.0): real pending-approval listing for the approval dock.
+    Json(json!({
+        "pending": st.agent.list_pending_approvals(&cid).await,
+        "running": st.agent.is_running(&cid).await,
+    }))
+    .into_response()
+}
+
+async fn api_approvals_resolve(State(st): State<AppState>, headers: HeaderMap, AxumPath(aid): AxumPath<String>, Json(b): Json<Value>) -> Response {
+    if require_user(&st, &headers).is_err() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    // Accept both {approved} and {allow} bodies (web parity).
+    let approved = b["approved"]
+        .as_bool()
+        .or_else(|| b["allow"].as_bool())
+        .unwrap_or(false);
+    let ok = st.agent.resolve_approval(&aid, approved).await;
+    if !ok {
+        return (StatusCode::NOT_FOUND, Json(json!({"detail": "Approval not found or already resolved"}))).into_response();
+    }
+    Json(json!({"ok": true, "approval_id": aid, "approved": approved})).into_response()
 }
 
 async fn api_full_tool_output(
@@ -2480,13 +2523,89 @@ async fn api_schedules_run_now(State(st): State<AppState>, headers: HeaderMap, A
 struct PathQ {
     path: Option<String>,
 }
+// Audit M1 fix (v2.1.0, ported from agy-local-web v5.1.1): /api/files* used to
+// accept arbitrary absolute paths (api_files_read passed allow_outside=true),
+// giving any stolen session unrestricted filesystem read. These endpoints are
+// now confined to the default workspace + shared-skills dir, canonicalized to
+// block symlink escapes. Operators who deliberately want the old unrestricted
+// behavior can opt in with AGY_FILES_UNRESTRICTED=1.
+fn files_unrestricted() -> bool {
+    matches!(
+        std::env::var("AGY_FILES_UNRESTRICTED").unwrap_or_default().trim(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn confine_files_path(cfg: &AppConfig, raw: &str, for_write: bool) -> Result<PathBuf, (StatusCode, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Path is required".to_string()));
+    }
+    let p = if trimmed.starts_with('~') {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_default();
+        PathBuf::from(home).join(trimmed.trim_start_matches("~/").trim_start_matches('~'))
+    } else {
+        PathBuf::from(trimmed)
+    };
+    let p = if p.is_absolute() {
+        p
+    } else {
+        cfg.default_workspace.join(p)
+    };
+
+    let mut allowed: Vec<PathBuf> = Vec::new();
+    if let Ok(c) = std::fs::canonicalize(&cfg.default_workspace) {
+        allowed.push(c);
+    }
+    if let Ok(c) = std::fs::canonicalize(cfg.shared_skills_dir()) {
+        allowed.push(c);
+    }
+    let resolved = if p.exists() {
+        std::fs::canonicalize(&p).unwrap_or(p)
+    } else if let Some(parent) = p.parent() {
+        match std::fs::canonicalize(parent) {
+            Ok(canon_parent) => canon_parent.join(p.file_name().unwrap_or_default()),
+            Err(_) => p,
+        }
+    } else {
+        p
+    };
+    if !allowed.iter().any(|root| resolved.starts_with(root)) {
+        let detail = if for_write {
+            format!("Refusing to write outside the configured workspaces: {}", resolved.display())
+        } else {
+            format!("Refusing to read outside the configured workspaces: {}", resolved.display())
+        };
+        return Err((StatusCode::FORBIDDEN, detail));
+    }
+    Ok(resolved)
+}
+
+fn files_confine(cfg: &AppConfig, raw: &str, for_write: bool) -> Result<PathBuf, (StatusCode, String)> {
+    if files_unrestricted() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "Path is required".to_string()));
+        }
+        return Ok(PathBuf::from(trimmed));
+    }
+    confine_files_path(cfg, raw, for_write)
+}
+
 async fn api_files_list(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<PathQ>) -> Response {
     if require_user(&st, &headers).is_err() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let ws = st.cfg.lock().await.default_workspace.clone();
     let target = match q.path.as_deref().filter(|s| !s.is_empty()) {
-        Some(p) => PathBuf::from(p),
+        Some(p) => match files_confine(&*st.cfg.lock().await, p, false) {
+            Ok(cp) => cp,
+            Err((code, detail)) => {
+                return (code, Json(json!({"detail": detail}))).into_response();
+            }
+        },
         None => ws.clone(),
     };
     let mut entries = Vec::new();
@@ -2521,10 +2640,13 @@ async fn api_files_read(State(st): State<AppState>, headers: HeaderMap, Query(q)
     if require_user(&st, &headers).is_err() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let ws = st.cfg.lock().await.default_workspace.clone();
-    let Ok(p) = ensure_within_workspace(Path::new(&q.path), &ws, true) else {
-        return (StatusCode::FORBIDDEN, Json(json!({"detail": "Invalid path"}))).into_response();
+    let confined = match files_confine(&*st.cfg.lock().await, &q.path, false) {
+        Ok(cp) => cp,
+        Err((code, detail)) => {
+            return (code, Json(json!({"detail": detail}))).into_response();
+        }
     };
+    let p = confined;
     if !p.is_file() {
         return (StatusCode::NOT_FOUND, Json(json!({"detail": "File not found"}))).into_response();
     }
@@ -2571,12 +2693,15 @@ async fn api_files_write(State(st): State<AppState>, headers: HeaderMap, Json(b)
     if require_user(&st, &headers).is_err() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let ws = st.cfg.lock().await.default_workspace.clone();
     let raw = b["path"].as_str().unwrap_or("");
     let content = b["content"].as_str().unwrap_or("");
-    let Ok(p) = ensure_within_workspace(Path::new(raw), &ws, false) else {
-        return (StatusCode::FORBIDDEN, Json(json!({"detail": "Path outside workspace"}))).into_response();
+    let confined = match files_confine(&*st.cfg.lock().await, raw, true) {
+        Ok(cp) => cp,
+        Err((code, detail)) => {
+            return (code, Json(json!({"detail": detail}))).into_response();
+        }
     };
+    let p = confined;
     if let Err(e) = std::fs::write(&p, content) {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e.to_string()}))).into_response();
     }
