@@ -384,7 +384,7 @@ async fn execute_schedule(st: &AppState, sched: &Value) {
                     break;
                 }
             }
-            let msgs = st.db.get_messages(&conv.id);
+            let msgs = st.db.get_visible_messages(&conv.id);
             let summary = msgs
                 .iter()
                 .rev()
@@ -1837,7 +1837,7 @@ async fn api_conversation_get(
     let Some(conv) = st.db.get_conversation(&cid) else {
         return (StatusCode::NOT_FOUND, Json(json!({"detail": "Conversation not found"}))).into_response();
     };
-    let mut msgs = st.db.get_messages(&cid);
+    let mut msgs = st.db.get_visible_messages(&cid);
     if let Some(before_id) = q.before.as_deref().filter(|s| !s.is_empty()) {
         if let Some(pos) = msgs.iter().position(|m| m.id == before_id) {
             msgs.truncate(pos);
@@ -1917,7 +1917,7 @@ async fn api_conversation_regenerate(State(st): State<AppState>, headers: Header
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match st.db.regenerate_prepare(&cid) {
-        Ok(Some(prompt)) => Json(json!({"prompt": prompt, "messages": st.db.get_messages(&cid)})).into_response(),
+        Ok(Some(prompt)) => Json(json!({"prompt": prompt, "messages": st.db.get_visible_messages(&cid)})).into_response(),
         _ => (StatusCode::BAD_REQUEST, Json(json!({"detail": "No previous user turn to regenerate"}))).into_response(),
     }
 }
@@ -1929,7 +1929,7 @@ async fn api_conversation_export(State(st): State<AppState>, headers: HeaderMap,
     let Some(c) = st.db.get_conversation(&cid) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let msgs = st.db.get_messages(&cid);
+    let msgs = st.db.get_visible_messages(&cid);
     let mut md = format!("# {}\n\nWorkspace: `{}`\n\n", c.title, c.workspace);
     for m in msgs {
         let heading = if m.role == "user" { "## User" } else { "## Assistant" };

@@ -39,6 +39,10 @@ pub struct Message {
     pub file_changes: serde_json::Value,
     pub status: String,
     pub created_at: f64,
+    /// v2.2.3 (port of agy-local-web v5.1.5/v5.1.6): internal bookkeeping rows
+    /// (currently the LLM-authored in-context summary) are hidden from the UI
+    /// but replay into the LLM context like any other assistant message.
+    pub hidden: bool,
 }
 
 pub struct Database {
@@ -249,6 +253,12 @@ impl Database {
         ensure_column(&conn, "conversations", "summary_updated_at", "REAL NOT NULL DEFAULT 0");
         ensure_column(&conn, "conversations", "resume_note", "TEXT NOT NULL DEFAULT ''");
         ensure_column(&conn, "messages", "file_changes_json", "TEXT NOT NULL DEFAULT '[]'");
+        // v2.2.3 (port of agy-local-web v5.1.5): hidden messages are internal
+        // bookkeeping rows (currently the LLM-authored in-context summary).
+        // They replay into the LLM context like any other assistant message —
+        // so every later request carries the conversation prefix and the
+        // engine KV prefix stays warm — but the chat UI never renders them.
+        ensure_column(&conn, "messages", "hidden", "INTEGER NOT NULL DEFAULT 0");
 
         // Audit H1 (v2.1.0, ported from agy-local-web v5.1.1): the agent approval gate
         // used to default to "yolo" (allow_all_tools = 1), so every tool executed
@@ -600,13 +610,30 @@ impl Database {
     }
 
     pub fn add_message(&self, conversation_id: &str, role: &str, content: &str, status: &str) -> Result<Message> {
+        self.add_message_with_flags(conversation_id, role, content, status, false)
+    }
+
+    /// v2.2.3 (port of agy-local-web v5.1.5/v5.1.6): variant with the `hidden`
+    /// flag. Hidden messages are internal bookkeeping rows (currently: the
+    /// LLM-generated in-context summary) that replay into the LLM context like
+    /// any other assistant message — so the summary request carries the
+    /// conversation prefix and the engine KV cache stays warm — but the chat
+    /// UI never renders them.
+    pub fn add_message_with_flags(
+        &self,
+        conversation_id: &str,
+        role: &str,
+        content: &str,
+        status: &str,
+        hidden: bool,
+    ) -> Result<Message> {
         let id = uuid::Uuid::new_v4().to_string()[..12].to_string();
         let ts = now_ts();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO messages (id, conversation_id, role, content, thoughts, tools_json, segments_json, usage_json, file_changes_json, status, created_at)
-             VALUES (?1,?2,?3,?4,'','[]','[]','{}','[]',?5,?6)",
-            params![id, conversation_id, role, content, status, ts],
+            "INSERT INTO messages (id, conversation_id, role, content, thoughts, tools_json, segments_json, usage_json, file_changes_json, hidden, status, created_at)
+             VALUES (?1,?2,?3,?4,'','[]','[]','{}','[]',?5,?6,?7)",
+            params![id, conversation_id, role, content, hidden as i64, status, ts],
         )?;
         conn.execute("UPDATE conversations SET updated_at = ?1 WHERE id = ?2", params![ts, conversation_id])?;
         Ok(Message {
@@ -621,6 +648,7 @@ impl Database {
             file_changes: serde_json::json!([]),
             status: status.to_string(),
             created_at: ts,
+            hidden,
         })
     }
 
@@ -669,6 +697,9 @@ impl Database {
             file_changes: serde_json::from_str(&fc_s).unwrap_or_else(|_| serde_json::json!([])),
             status: row.get(9)?,
             created_at: row.get(10)?,
+            // v2.2.3: hidden flag (added via ensure_column; pre-migration rows
+            // read 0 because the column default is 0).
+            hidden: row.get::<_, i64>(11).unwrap_or(0) != 0,
         })
     }
 
@@ -676,7 +707,7 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, conversation_id, role, content, thoughts, tools_json, segments_json, usage_json, file_changes_json, status, created_at
+                "SELECT id, conversation_id, role, content, thoughts, tools_json, segments_json, usage_json, file_changes_json, status, created_at, hidden
                  FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC",
             )
             .unwrap();
@@ -686,10 +717,22 @@ impl Database {
             .collect()
     }
 
+    /// v2.2.3 (port of agy-local-web v5.1.5): UI-facing message view — hidden
+    /// bookkeeping rows (in-context summaries) are excluded; the chat never
+    /// renders them. The full transcript INCLUDING hidden rows stays available
+    /// via `get_messages`, so the LLM context replay still carries them and
+    /// the engine's KV prefix remains warm.
+    pub fn get_visible_messages(&self, conversation_id: &str) -> Vec<Message> {
+        self.get_messages(conversation_id)
+            .into_iter()
+            .filter(|m| !m.hidden)
+            .collect()
+    }
+
     pub fn get_message(&self, message_id: &str) -> Option<Message> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, conversation_id, role, content, thoughts, tools_json, segments_json, usage_json, file_changes_json, status, created_at
+            "SELECT id, conversation_id, role, content, thoughts, tools_json, segments_json, usage_json, file_changes_json, status, created_at, hidden
              FROM messages WHERE id = ?1",
             params![message_id],
             Self::row_to_msg,
@@ -717,8 +760,8 @@ impl Database {
         for m in msgs {
             let mid = uuid::Uuid::new_v4().to_string()[..12].to_string();
             conn.execute(
-                "INSERT INTO messages (id, conversation_id, role, content, thoughts, tools_json, segments_json, usage_json, file_changes_json, status, created_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                "INSERT INTO messages (id, conversation_id, role, content, thoughts, tools_json, segments_json, usage_json, file_changes_json, hidden, status, created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                 params![
                     mid,
                     new_conv.id,
@@ -729,6 +772,9 @@ impl Database {
                     serde_json::to_string(&m.segments)?,
                     serde_json::to_string(&m.usage)?,
                     serde_json::to_string(&m.file_changes)?,
+                    // v2.2.3: preserve the hidden flag so forked transcripts keep
+                    // their internal bookkeeping rows (in-context summaries).
+                    m.hidden as i64,
                     "done",
                     m.created_at
                 ],
@@ -738,8 +784,17 @@ impl Database {
     }
 
     pub fn regenerate_prepare(&self, cid: &str) -> Result<Option<String>> {
+        // v2.2.3 (port of agy-local-web v5.1.5/v5.1.6): hidden bookkeeping rows
+        // (in-context summaries) are skipped when locating the last visible
+        // user turn, and any hidden rows written AFTER that turn are deleted
+        // with it — a stale summary would otherwise be spliced into the middle
+        // of the regenerated transcript. Hidden rows from earlier turns stay.
         let msgs = self.get_messages(cid);
-        let Some(last_user) = msgs.iter().rev().find(|m| m.role == "user") else {
+        let Some(last_user) = msgs
+            .iter()
+            .rev()
+            .find(|m| !m.hidden && m.role == "user")
+        else {
             return Ok(None);
         };
         let prompt = last_user.content.clone();
@@ -747,6 +802,12 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "DELETE FROM messages WHERE conversation_id = ?1 AND created_at >= ?2",
+            params![cid, cutoff],
+        )?;
+        // Belt-and-braces: drop any hidden bookkeeping row at/after the cutoff
+        // that the timestamp delete might have missed (same created_at edge).
+        conn.execute(
+            "DELETE FROM messages WHERE conversation_id = ?1 AND hidden = 1 AND created_at >= ?2",
             params![cid, cutoff],
         )?;
         Ok(Some(prompt))

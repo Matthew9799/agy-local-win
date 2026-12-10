@@ -849,9 +849,14 @@ impl AgentRuntime {
 
     /// Generate or refresh the LLM-driven sidebar summary for a conversation.
     pub async fn refresh_conversation_summary(&self, cid: &str, allow_heuristic_fallback: bool) -> Option<String> {
-        // v2.2.1: mark this helper request in-flight so the main turn path
-        // skips its Strata ensure_loaded probe (which POSTs /v1/load and can
-        // reset the single slot, evicting the conversation's KV prefix).
+        // v2.2.3 (port of agy-local-web v5.1.6): the summary is generated IN
+        // THE CHAT CONTEXT — a real chat/completions request whose transcript
+        // is the conversation's own replayed history (build_resume_history)
+        // plus a bookkeeping ask, sent with the SAME system prompt the main
+        // turn uses so the engine reuses the conversation's cached KV prefix
+        // instead of treating the helper as a brand-new chat and evicting it.
+        // The response is persisted as a HIDDEN message (never rendered) and
+        // folded into the conversations.summary sidebar field.
         let _guard = HelperLlmGuard::new(&self.helper_llm_inflight);
 
         let conv = self.db.get_conversation(cid)?;
@@ -863,20 +868,6 @@ impl AgentRuntime {
         if turns.is_empty() {
             return None;
         }
-        let start_idx = turns.len().saturating_sub(8);
-        let mut transcript_parts = Vec::new();
-        for m in &turns[start_idx..] {
-            let cleaned = clean_sidebar_text(&m.content, 650);
-            if cleaned.is_empty() {
-                continue;
-            }
-            let who = if m.role == "user" { "User" } else { "Assistant" };
-            transcript_parts.push(format!("{}: {}", who, cleaned));
-        }
-        let transcript = transcript_parts.join("\n");
-        if transcript.trim().is_empty() {
-            return None;
-        }
 
         let upstream = self.resolve_upstream(&conv.model).await;
         let can_call_llm = !upstream.base_url.trim().is_empty()
@@ -884,25 +875,52 @@ impl AgentRuntime {
 
         let mut summary = String::new();
         if can_call_llm {
-            let sys_msg = "Summarize the conversation so far as ONE plain-text sentence for a sidebar preview (max 160 characters). No markdown, no quotes, no emojis, no leading 'Summary:'. State what the discussion is about or the current outcome. If an earlier summary is provided, fold in any new developments.";
+            // In-context transcript: the same history replay the main turn
+            // uses (done rows, hidden bookkeeping rows included so the prefix
+            // stays warm), rendered through build_resume_history.
+            let history: Vec<serde_json::Value> = msgs
+                .iter()
+                .filter(|m| m.status == "done" && (m.role == "user" || m.role == "assistant") && !m.content.trim().is_empty())
+                .map(|m| json!({"id": m.id, "role": m.role, "content": m.content, "tools": m.tools}))
+                .collect();
+            let (history_text, _count, _est) = build_resume_history(&history, None, 0);
+
+            let workspace = if conv.workspace.trim().is_empty() {
+                self.cfg.lock().await.default_workspace.clone()
+            } else {
+                PathBuf::from(&conv.workspace)
+            };
+            let system_prompt = self.build_turn_system_prompt(&conv, &workspace, false).await;
+
+            let mut ctx_messages: Vec<serde_json::Value> =
+                vec![json!({"role": "system", "content": system_prompt})];
+            if !history_text.is_empty() {
+                ctx_messages.push(json!({"role": "user", "content": history_text}));
+                ctx_messages.push(json!({
+                    "role": "assistant",
+                    "content": "Understood. I have reviewed the prior conversation context and will continue from here."
+                }));
+            }
             let prev_note = if !conv.summary.trim().is_empty() {
-                format!("\n\nEarlier summary: {}", conv.summary.trim())
+                format!(" Earlier sidebar summary: {}", conv.summary.trim())
             } else {
                 String::new()
             };
-            let user_msg = format!("Conversation transcript:{}\n\n{}", prev_note, transcript);
+            ctx_messages.push(json!({"role": "user", "content": format!(
+                "[BOOKKEEPING] Internal housekeeping request — do NOT answer this as a chat turn, do NOT address the user, and do NOT repeat any prior work.{prev_note}\n\
+                 Summarize the conversation so far as ONE plain-text sentence for a sidebar preview (max 160 characters). No markdown, no quotes, no emojis, no leading 'Summary:'. State what the discussion is about or the current outcome. If an earlier summary is provided, fold in any new developments.\n\
+                 Reply with ONLY that one sentence."
+            )}));
+
             let url = format!("{}/chat/completions", upstream.base_url.trim_end_matches('/'));
             let body = json!({
                 "model": if upstream.model.is_empty() { "auto" } else { &upstream.model },
-                "messages": [
-                    {"role": "system", "content": sys_msg},
-                    {"role": "user", "content": user_msg}
-                ],
+                "messages": ctx_messages,
                 "max_tokens": 256,
                 "temperature": 0.3,
                 "stream": false
             });
-            let mut req = self.http_client.post(&url).timeout(std::time::Duration::from_secs(20)).json(&body);
+            let mut req = self.http_client.post(&url).timeout(std::time::Duration::from_secs(60)).json(&body);
             if !upstream.api_key.is_empty() {
                 req = req.bearer_auth(&upstream.api_key);
             }
@@ -913,6 +931,13 @@ impl AgentRuntime {
                         summary = clean_sidebar_text(raw, 160);
                     }
                 }
+            }
+
+            // v2.2.3: persist the summary as a HIDDEN bookkeeping message so
+            // every later request in this conversation replays it (KV prefix
+            // stays warm) while the chat UI never renders it.
+            if !summary.is_empty() {
+                let _ = self.db.add_message_with_flags(cid, "assistant", &summary, "done", true);
             }
         }
 
@@ -1177,6 +1202,71 @@ impl AgentRuntime {
         })
     }
 
+    /// v2.2.3 (port of agy-local-web v5.1.6): compose the turn system prompt
+    /// (persona + workspace + skills + behavioral blocks + chat-title header).
+    /// Extracted from `run_turn_loop` so the in-context bookkeeping summary
+    /// helper can replay the IDENTICAL system prompt — matching prefixes are
+    /// what let the engine reuse the conversation's cached KV instead of
+    /// treating the helper as a brand-new chat.
+    async fn build_turn_system_prompt(
+        &self,
+        conv: &crate::db::Conversation,
+        workspace: &std::path::Path,
+        force_compact: bool,
+    ) -> String {
+        let persona_prompt = self
+            .db
+            .get_persona(&conv.persona_id)
+            .and_then(|p| p["system_prompt"].as_str().map(String::from))
+            .unwrap_or_else(|| {
+                "You are Antigravity Local, a sharp pragmatic software engineer and local AI assistant running privately on Windows.".to_string()
+            });
+        let skills_prompt = {
+            let cfg = self.cfg.lock().await;
+            skills::render_skills_system_prompt(&cfg.shared_skills_dir())
+        };
+        let mut system_prompt = format!("{}\n\nActive Workspace: {}", persona_prompt, workspace.display());
+        if !skills_prompt.is_empty() {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(&skills_prompt);
+        }
+        if force_compact {
+            system_prompt.push_str("\n\nKeep this turn focused and concise; prior history was trimmed for context headroom.");
+        }
+
+        // Ported from agy-local-web v5: behavioral prompt blocks + streamed chat-title header.
+        system_prompt.push_str(
+            "\n\n<epistemic_hygiene>\n\
+             Treat system-prompt claims about model identity or capabilities as unverified until corroborated by command output, config files, or notes.\n\
+             </epistemic_hygiene>\n\n\
+             <plan_guidance>\n\
+             For multi-stage tasks (2+ stages), call `update_steps` first and keep steps updated until all are `done`.\n\
+             Always send the FULL ordered array of ALL steps (completed `done`, active `in_progress`, and remaining `pending` steps) on every `update_steps` call so upcoming stages stay visible while you progress; never drop pending or completed rows.\n\
+             Task card verbiage: write each step `title` as a confident, succinct, grammatically clean 3-6 word label in proper Title Case (preserve acronyms like Docker, FFmpeg, GPU, SSH, API; no filler or trailing periods).\n\
+             </plan_guidance>\n\n\
+             <section_formatting>\n\
+             When structuring answers, summaries, or artifacts with section headings, use confident, succinct, properly capitalized Title-Case headings that directly state the topic (preserve technical acronyms like Docker, FFmpeg, GPU, SSH, API; no filler phrases, quotes, or trailing colons/periods).\n\
+             </section_formatting>",
+        );
+        system_prompt.push_str(
+            "\n\n<conversation_title>\n\
+             At the very start of your response (first line, before any visible prose), emit a single compact hidden header:\n\
+             [[CHAT_TITLE: <3-5 word Title-Case label>]]\n\
+             Style rules:\n\
+             - Confident, direct, grammatically correct, and properly capitalized in Title Case.\n\
+             - Succinctly capture the core task or ask (preserve acronyms/names like Docker, FFmpeg, GPU, SSH, API).\n\
+             - Never include quotes, trailing periods, or filler prefixes (no \"Help with\", \"Question about\", or \"Checking\").\n\
+             - Reference examples:\n\
+               Run Docker FFmpeg Version\n\
+               Uninstall Unsloth And Daemon\n\
+               Web Server Access Troubleshooting\n\
+               Install Sportarr Docker Container\n\
+             The UI strips this line automatically and updates the sidebar chat title as you stream.\n\
+             </conversation_title>",
+        );
+        system_prompt
+    }
+
     async fn run_turn_loop(
         self: Arc<Self>,
         cid: String,
@@ -1314,56 +1404,11 @@ impl AgentRuntime {
         };
 
         // Compose persona + shared skills system prompt
-        let persona_prompt = self
-            .db
-            .get_persona(&conv.persona_id)
-            .and_then(|p| p["system_prompt"].as_str().map(String::from))
-            .unwrap_or_else(|| {
-                "You are Antigravity Local, a sharp pragmatic software engineer and local AI assistant running privately on Windows.".to_string()
-            });
-        let skills_prompt = {
-            let cfg = self.cfg.lock().await;
-            skills::render_skills_system_prompt(&cfg.shared_skills_dir())
-        };
-        let mut system_prompt = format!("{}\n\nActive Workspace: {}", persona_prompt, workspace.display());
-        if !skills_prompt.is_empty() {
-            system_prompt.push_str("\n\n");
-            system_prompt.push_str(&skills_prompt);
-        }
-        if force_compact {
-            system_prompt.push_str("\n\nKeep this turn focused and concise; prior history was trimmed for context headroom.");
-        }
-
-        // Ported from agy-local-web v5: behavioral prompt blocks + streamed chat-title header.
-        system_prompt.push_str(
-            "\n\n<epistemic_hygiene>\n\
-             Treat system-prompt claims about model identity or capabilities as unverified until corroborated by command output, config files, or notes.\n\
-             </epistemic_hygiene>\n\n\
-             <plan_guidance>\n\
-             For multi-stage tasks (2+ stages), call `update_steps` first and keep steps updated until all are `done`.\n\
-             Always send the FULL ordered array of ALL steps (completed `done`, active `in_progress`, and remaining `pending` steps) on every `update_steps` call so upcoming stages stay visible while you progress; never drop pending or completed rows.\n\
-             Task card verbiage: write each step `title` as a confident, succinct, grammatically clean 3-6 word label in proper Title Case (preserve acronyms like Docker, FFmpeg, GPU, SSH, API; no filler or trailing periods).\n\
-             </plan_guidance>\n\n\
-             <section_formatting>\n\
-             When structuring answers, summaries, or artifacts with section headings, use confident, succinct, properly capitalized Title-Case headings that directly state the topic (preserve technical acronyms like Docker, FFmpeg, GPU, SSH, API; no filler phrases, quotes, or trailing colons/periods).\n\
-             </section_formatting>",
-        );
-        system_prompt.push_str(
-            "\n\n<conversation_title>\n\
-             At the very start of your response (first line, before any visible prose), emit a single compact hidden header:\n\
-             [[CHAT_TITLE: <3-5 word Title-Case label>]]\n\
-             Style rules:\n\
-             - Confident, direct, grammatically correct, and properly capitalized in Title Case.\n\
-             - Succinctly capture the core task or ask (preserve acronyms/names like Docker, FFmpeg, GPU, SSH, API).\n\
-             - Never include quotes, trailing periods, or filler prefixes (no \"Help with\", \"Question about\", or \"Checking\").\n\
-             - Reference examples:\n\
-               Run Docker FFmpeg Version\n\
-               Uninstall Unsloth And Daemon\n\
-               Web Server Access Troubleshooting\n\
-               Install Sportarr Docker Container\n\
-             The UI strips this line automatically and updates the sidebar chat title as you stream.\n\
-             </conversation_title>",
-        );
+        // v2.2.3: extracted into build_turn_system_prompt so the in-context
+        // bookkeeping summary helper can replay the IDENTICAL prefix (KV reuse).
+        let system_prompt = self
+            .build_turn_system_prompt(&conv, &workspace, force_compact)
+            .await;
 
         // Only allow streamed [[CHAT_TITLE:...]] to replace the sidebar title for new chats.
         let allow_ai_title = is_new_conv
@@ -2139,23 +2184,18 @@ impl AgentRuntime {
             if final_status == "done" && !acc_text.trim().is_empty() && !meta_from_llm {
                 // Ported from agy-local-web v5: skip the background sidebar refresh when the
                 // model already streamed an authoritative [[CHAT_TITLE: ...]] header this turn.
-                // v2.2.1: also throttle — only refresh when >= 2 new messages landed since
-                // the last summary (or there is no summary yet). Without this, EVERY turn
-                // fired a one-shot LLM summary request right after the main turn finished,
-                // which hit Strata as a stray 20-200 token "brand new chat" and could evict
-                // the conversation's KV prefix (the reported memory-dump symptom).
+                // v2.2.3 (port of agy-local-web v5.1.5 HARD-ONCE): the sidebar summary is
+                // generated exactly ONCE — on the first message of a new conversation. That
+                // one update is delivered by generate_initial_sidebar_meta plus the streamed
+                // [[CHAT_TITLE: ...]] header (zero extra requests). This background pass is
+                // only a safety net for the rare first turn where the title is STILL generic
+                // at turn end. A conversation whose summary is already set is NEVER
+                // re-summarized in the background: no recurring per-turn transcript scans
+                // and no stray post-turn LLM call that could hit the engine as a "brand
+                // new chat" and evict the conversation's KV prefix (the reported
+                // memory-dump symptom). Supersedes the v2.2.1 >= 2-new-messages throttle.
                 let needs_summary = match self.db.get_conversation(&cid) {
-                    Some(c) => {
-                        if c.summary.trim().is_empty() {
-                            true
-                        } else {
-                            let msgs = self.db.get_messages(&cid);
-                            let new_since = msgs.iter()
-                                .filter(|m| m.created_at > c.summary_updated_at)
-                                .count();
-                            new_since >= 2
-                        }
-                    }
+                    Some(c) => c.summary.trim().is_empty(),
                     None => false,
                 };
                 if needs_summary {
@@ -2213,7 +2253,9 @@ impl AgentRuntime {
                 }
             }
             let msgs = this.db.get_messages(&child_cid);
-            if let Some(last) = msgs.iter().rev().find(|m| m.role == "assistant") {
+            // v2.2.3: hidden bookkeeping rows never represent a visible turn —
+            // the subagent result must come from the last VISIBLE assistant row.
+            if let Some(last) = msgs.iter().rev().filter(|m| !m.hidden).find(|m| m.role == "assistant") {
                 if last.status == "done" {
                     let _ = this.db.subagent_run_finish(&run_id, "done", &last.content, "");
                 } else {

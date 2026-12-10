@@ -1540,3 +1540,82 @@ async fn test_file_backups_ops_api_and_lifecycle_v2_2_2() {
 
     std::env::remove_var("AGY_DATA_DIR");
 }
+
+// ---------- v2.2.3: hidden bookkeeping messages (port of agy-local-web v5.1.5/v5.1.6) ----------
+
+#[test]
+fn test_hidden_messages_ui_filtering_and_preservation_v2_2_3() {
+    let tmp = TempDir::new().unwrap();
+    let db = Database::open(&tmp.path().join("hidden.db")).unwrap();
+    let conv = db
+        .create_conversation("Hidden Test", "/tmp", "", "", "", "", false, true, false)
+        .unwrap();
+    let cid = conv.id.clone();
+
+    // Visible pair + a hidden bookkeeping row (the LLM-authored in-context summary).
+    db.add_message(&cid, "user", "do the thing", "done").unwrap();
+    db.add_message(&cid, "assistant", "all done", "done").unwrap();
+    let hidden = db
+        .add_message_with_flags(&cid, "assistant", "SUMMARY: did the thing", "done", true)
+        .unwrap();
+    assert!(hidden.hidden, "hidden flag persisted on insert");
+
+    // Full transcript (LLM context replay) INCLUDES the hidden row...
+    let all = db.get_messages(&cid);
+    assert_eq!(all.len(), 3);
+    // ...but the UI-facing view excludes it.
+    let visible = db.get_visible_messages(&cid);
+    assert_eq!(visible.len(), 2);
+    assert!(visible.iter().all(|m| !m.hidden));
+
+    // Fork preserves the hidden flag so the forked transcript keeps its
+    // bookkeeping rows intact for LLM context replay.
+    let forked = db.fork_conversation(&cid).unwrap().unwrap();
+    assert_eq!(db.get_messages(&forked.id).len(), 3, "fork keeps hidden rows");
+    assert_eq!(db.get_visible_messages(&forked.id).len(), 2, "fork UI view excludes hidden rows");
+    assert!(db.get_messages(&forked.id).iter().any(|m| m.hidden));
+
+    // Regenerate deletes the last VISIBLE pair — and the hidden bookkeeping
+    // row written after it (stale summaries must never be spliced into the
+    // regenerated transcript).
+    let prompt = db.regenerate_prepare(&cid).unwrap();
+    assert_eq!(prompt.as_deref(), Some("do the thing"));
+    let after = db.get_messages(&cid);
+    assert!(
+        after.is_empty(),
+        "trailing hidden bookkeeping row removed with the regenerated turn, got {after:?}"
+    );
+
+    // An OLDER hidden row (written before the deleted pair) survives.
+    db.add_message(&cid, "user", "older turn", "done").unwrap();
+    let older_hidden = db
+        .add_message_with_flags(&cid, "assistant", "older summary", "done", true)
+        .unwrap();
+    db.add_message(&cid, "assistant", "older reply", "done").unwrap();
+    db.add_message(&cid, "user", "newer turn", "done").unwrap();
+    db.add_message(&cid, "assistant", "newer reply", "done").unwrap();
+    db.add_message_with_flags(&cid, "assistant", "newer summary", "done", true).unwrap();
+    let prompt2 = db.regenerate_prepare(&cid).unwrap();
+    assert_eq!(prompt2.as_deref(), Some("newer turn"));
+    let after2 = db.get_messages(&cid);
+    assert_eq!(after2.len(), 3, "earlier turn + its hidden row survive, got {after2:?}");
+    assert_eq!(after2[0].content, "older turn");
+    assert_eq!(after2[1].id, older_hidden.id, "older hidden row preserved by id");
+    assert_eq!(after2[2].content, "older reply");
+
+    // add_message (no flags) still defaults to visible.
+    let plain = db.add_message(&cid, "user", "visible again", "done").unwrap();
+    assert!(!plain.hidden);
+
+    // The in-context summary request replays hidden rows into the transcript:
+    // wire-level check mirroring refresh_conversation_summary's history filter.
+    let history: Vec<Value> = db
+        .get_messages(&cid)
+        .iter()
+        .filter(|m| m.status == "done" && (m.role == "user" || m.role == "assistant") && !m.content.trim().is_empty())
+        .map(|m| json!({"id": m.id, "role": m.role, "content": m.content, "tools": m.tools}))
+        .collect();
+    let (text, _count, _est) = build_resume_history(&history, None, 0);
+    assert!(text.contains("older summary"), "hidden row replays into resume history: {text}");
+    assert!(!text.contains("newer summary"), "deleted hidden row stays gone: {text}");
+}
