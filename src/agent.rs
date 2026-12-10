@@ -1683,6 +1683,10 @@ impl AgentRuntime {
                     .collect();
                 let json_rows: Vec<Value> = steps.iter().map(crate::tools::step_to_json).collect();
                 turn.emit("steps", json!({"steps": json_rows})).await;
+                // v2.2.6: persist the rehydrated card into the message segments so
+                // a mid-turn reload still renders the checklist (the persisted
+                // segment stream previously never carried steps at all).
+                acc_segments.push(json!({"type": "steps", "steps": json_rows}));
             }
         }
         let mut last_usage = json!({});
@@ -2238,6 +2242,14 @@ impl AgentRuntime {
                     // resumes, and context compaction; `get_steps` reads it back.
                     let json_rows: Vec<Value> = steps.iter().map(crate::tools::step_to_json).collect();
                     let _ = self.db.plan_steps_set(&cid, &json_rows);
+                    // v2.2.6: keep the persisted segment stream in sync with the
+                    // live card (replace the previous steps segment) so a reload
+                    // mid-turn renders the up-to-date checklist.
+                    if let Some(seg) = acc_segments.iter_mut().find(|s| s["type"].as_str() == Some("steps")) {
+                        *seg = json!({"type": "steps", "steps": json_rows});
+                    } else {
+                        acc_segments.push(json!({"type": "steps", "steps": json_rows}));
+                    }
                     let mut out = json!({"ok": true, "steps": json_rows});
                     if let Some(n) = note {
                         out["note"] = json!(n);
@@ -2365,7 +2377,7 @@ impl AgentRuntime {
                 }));
                 acc_segments.push(json!({
                     "type": "tool",
-                    "id": tc_id,
+                    "tool_id": tc_id,
                     "name": tc_name,
                     "arguments": args_val,
                     "result": result_str,
@@ -2421,6 +2433,13 @@ impl AgentRuntime {
             // the conversation's final plan state).
             let json_rows: Vec<Value> = steps.iter().map(crate::tools::step_to_json).collect();
             let _ = self.db.plan_steps_set(&cid, &json_rows);
+            // v2.2.6: persist the settled card into the message segments so the
+            // stored message renders the final checklist after a reload.
+            if let Some(seg) = acc_segments.iter_mut().find(|s| s["type"].as_str() == Some("steps")) {
+                *seg = json!({"type": "steps", "steps": json_rows});
+            } else {
+                acc_segments.push(json!({"type": "steps", "steps": json_rows}));
+            }
         }
 
         let final_status = if was_cancelled {

@@ -1,5 +1,5 @@
-const CACHE = "agy-local-v70";
-const SHELL = ["/", "/static/styles.css?v=70", "/static/app.js?v=70", "/static/manifest.json?v=23"];
+const CACHE = "agy-local-v71";
+const SHELL = ["/", "/static/styles.css?v=71", "/static/app.js?v=71", "/static/manifest.json?v=23"];
 
 self.addEventListener("install", (ev) => {
   ev.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

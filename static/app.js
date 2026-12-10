@@ -2194,10 +2194,7 @@
           s.status === "in_progress" ? { ...s, status: "cancelled" } : s
         ));
         if (wrapEl) {
-          const tmp = document.createElement("div");
-          tmp.innerHTML = buildStepsCardHtml(stepSeg.steps, { isLive: false, finalStatus: "cancelled" }).trim();
-          const old = wrapEl.querySelector(":scope > .agy-steps-card");
-          if (old && tmp.firstElementChild) old.replaceWith(tmp.firstElementChild);
+          patchLiveStepsCard(wrapEl, stepSeg.steps, { isLive: false, finalStatus: "cancelled" });
         }
       }
     }
@@ -3423,7 +3420,23 @@
     showPendingApprovalInDock(payload);
   }
 
-  async function consumeSseResponse(res, cid, asstMsg, userMsg, asstRow = null) {
+  // v2.2.6: single idempotent writer for the live steps card. The card always
+  // lives at the END of the assistant wrap (matching the persisted re-render in
+  // buildAssistantMessage), so reconnect replay, live updates, and settle all
+  // agree on placement. Returns the element for callers that need it.
+  function patchLiveStepsCard(wrap, steps, opts = {}) {
+    if (!wrap || !Array.isArray(steps) || !steps.length) return null;
+    const tmp = document.createElement("div");
+    tmp.innerHTML = buildStepsCardHtml(steps, opts).trim();
+    const fresh = tmp.firstElementChild;
+    if (!fresh) return null;
+    const old = wrap.querySelector(":scope > .agy-steps-card");
+    if (old) old.replaceWith(fresh);
+    else wrap.appendChild(fresh);
+    return fresh;
+  }
+
+  async function consumeSseResponse(res, cid, asstMsg, userMsg, asstRow = null, resetOnFirstFrame = null) {
     if (!Array.isArray(asstMsg.segments)) asstMsg.segments = [];
     const box = $("messages");
     const isActiveConv = () => state.activeConvId === cid;
@@ -3499,10 +3512,7 @@
       if (!wrapEl) return;
       const stepSeg = asstMsg.segments.find((s) => s.type === "steps");
       if (stepSeg) {
-        const tmp = document.createElement("div");
-        tmp.innerHTML = buildStepsCardHtml(stepSeg.steps, { isLive: false, finalStatus }).trim();
-        const old = wrapEl.querySelector(":scope > .agy-steps-card");
-        if (old && tmp.firstElementChild) old.replaceWith(tmp.firstElementChild);
+        patchLiveStepsCard(wrapEl, stepSeg.steps, { isLive: false, finalStatus });
       }
       wrapEl.querySelectorAll(".agy-activity.is-live").forEach((el) => {
         el.classList.remove("is-live");
@@ -3658,6 +3668,11 @@
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
+    // v2.2.6: when a replay reset is armed, the local buffers + DOM row are
+    // wiped on the FIRST parseable frame instead of before the fetch — a
+    // failed reconnect then leaves the previous state fully intact instead
+    // of blanking the message (the "table UI not updating" symptom).
+    let firstFramePending = Boolean(resetOnFirstFrame);
     let lastByteMs = Date.now();
     _lastSseByteMs = lastByteMs;
     _activeStreamReader = reader;
@@ -3686,6 +3701,10 @@
           if (!dataStr) continue;
           let payload = {};
           try { payload = JSON.parse(dataStr); } catch { continue; }
+          if (firstFramePending) {
+            firstFramePending = false;
+            try { resetOnFirstFrame(); } catch {}
+          }
 
           if (evName === "idle") {
             terminalEvent = "idle";
@@ -3775,17 +3794,10 @@
             const existingIdx = asstMsg.segments.findIndex((s) => s.type === "steps");
             if (existingIdx >= 0) asstMsg.segments[existingIdx] = { type: "steps", steps: payload.steps };
             else asstMsg.segments.unshift({ type: "steps", steps: payload.steps });
+            // v2.2.6: idempotent end-of-wrap placement (same position the
+            // persisted re-render uses) so replays never duplicate or reorder.
             const wrapEl = getLiveWrap();
-            if (wrapEl) {
-              const tmp = document.createElement("div");
-              tmp.innerHTML = buildStepsCardHtml(payload.steps, { isLive: true }).trim();
-              const fresh = tmp.firstElementChild;
-              if (fresh) {
-                const old = wrapEl.querySelector(":scope > .agy-steps-card");
-                if (old) old.replaceWith(fresh);
-                else wrapEl.insertBefore(fresh, wrapEl.firstChild);
-              }
-            }
+            if (wrapEl) patchLiveStepsCard(wrapEl, payload.steps, { isLive: true });
             if (isActiveConv()) {
               stopStartupProgress();
               const activeStep = payload.steps.find((s) => s.status === "in_progress");
@@ -4021,13 +4033,24 @@
           await new Promise((r) => setTimeout(r, 900 * attempt));
           if (state.activeConvId !== cid || ac.signal.aborted) break;
         }
-        const res = await fetch(`/api/conversations/${cid}/stream?gen=${encodeURIComponent(state.turnGen)}`, { credentials: "same-origin", signal: ac.signal });
-        if (res.ok && res.body) {
-          // Reset right before replaying authoritative stream frames so there is no blank flicker
+        // v2.2.6: NEVER wipe asstMsg buffers / replace the DOM row before the
+        // stream is confirmed. The old code blanked everything up front, so a
+        // fetch that failed (or a replay that lagged) left the message empty —
+        // steps card, tool cards and text gone until a manual refresh (the
+        // "table UI not updating" bug after a server restart). Instead the
+        // authoritative reset runs on the FIRST parseable SSE frame via
+        // resetOnFirstFrame; until then the existing DOM + buffers stay live.
+        let resetArmed = false;
+        const resetOnFirstFrame = () => {
+          if (resetArmed) return;
+          resetArmed = true;
           asstMsg.content = ""; asstMsg.thoughts = ""; asstMsg.tools = []; asstMsg.segments = []; asstMsg.status = "streaming";
           const freshRow = renderMessageNode(asstMsg, state.messages.length - 1);
           if (asstRow && asstRow.isConnected) { asstRow.replaceWith(freshRow); asstRow = freshRow; }
-          term = await consumeSseResponse(res, cid, asstMsg, null, asstRow);
+        };
+        const res = await fetch(`/api/conversations/${cid}/stream?gen=${encodeURIComponent(state.turnGen)}`, { credentials: "same-origin", signal: ac.signal });
+        if (res.ok && res.body) {
+          term = await consumeSseResponse(res, cid, asstMsg, null, asstRow, resetOnFirstFrame);
         }
       }
       if ((term === "idle" || term === "stale") && state.activeConvId === cid) {
