@@ -1,6 +1,6 @@
 [package]
 name = "agy-local-win"
-version = "2.2.7"
+version = "2.2.8"
 edition = "2021"
 description = "Self-contained standalone Rust Windows desktop app & service for local LLM inference (llama.cpp RDNA 3.5 / Vulkan / ROCm) with 1:1 Antigravity Local v4.2 UI parity"
 license = "LicenseRef-Proprietary"

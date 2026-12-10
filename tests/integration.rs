@@ -2173,4 +2173,48 @@ async fn test_persisted_steps_segment_and_tool_id_key_v2_2_6() {
         tool_seg.get("id").is_none(),
         "tool segment must NOT carry the legacy `id` key (frontend reads tool_id); got {tool_seg}"
     );
+}// ---------------------------------------------------------------------------
+// v2.2.8: the <chat_visibility> prompt contract (port of agy-local-web v5.2.4)
+// — mid-task turns stay silent in chat and the model emits its ONE
+// user-facing response only on the final turn.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_chat_visibility_block_present_in_turn_prompt_v2_2_8() {
+    let dir = TempDir::new().unwrap();
+    let cfg = AppConfig::fresh(dir.path().to_path_buf());
+    let cfg_arc = Arc::new(tokio::sync::Mutex::new(cfg.clone()));
+    let db = Arc::new(Database::open(&cfg.db_path()).unwrap());
+    let engine = Arc::new(EngineManager::new(cfg_arc.clone()));
+    let runtime = agy_local_win::agent::AgentRuntime::new(db.clone(), cfg_arc, engine);
+
+    let conv = db
+        .create_conversation("Prompt contract", "/tmp", "primary", "", "", "medium", true, true, true)
+        .unwrap();
+    let prompt = runtime
+        .build_turn_system_prompt(&conv, std::path::Path::new("/tmp"), false)
+        .await;
+
+    assert!(
+        prompt.contains("<chat_visibility>"),
+        "turn prompt must carry the <chat_visibility> block"
+    );
+    assert!(
+        prompt.contains("stay SILENT in the chat"),
+        "chat_visibility must mandate mid-task chat silence"
+    );
+    assert!(
+        prompt.contains("Emit your ONE user-facing chat response only on the FINAL turn"),
+        "chat_visibility must defer the user-facing response to the final turn"
+    );
+    assert!(
+        prompt.contains("wasted compute"),
+        "chat_visibility must frame mid-task chat as wasted compute"
+    );
+    assert!(prompt.contains("</chat_visibility>"), "chat_visibility block must be closed");
+    // Existing behavioural blocks must survive the insertion.
+    assert!(prompt.contains("<epistemic_hygiene>"), "epistemic_hygiene must remain");
+    assert!(prompt.contains("<plan_guidance>"), "plan_guidance must remain");
+    assert!(prompt.contains("<section_formatting>"), "section_formatting must remain");
+    assert!(prompt.contains("<conversation_title>"), "conversation_title must remain");
 }
