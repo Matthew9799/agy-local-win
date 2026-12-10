@@ -244,6 +244,12 @@ impl Database {
                 source TEXT NOT NULL DEFAULT 'manual',
                 created_at REAL NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS plan_steps (
+                conversation_id TEXT PRIMARY KEY,
+                steps_json TEXT NOT NULL DEFAULT '[]',
+                updated_at REAL NOT NULL
+            );
             ",
         )?;
 
@@ -606,7 +612,48 @@ impl Database {
     pub fn delete_conversation(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM conversations WHERE id = ?1", params![id])?;
+        let _ = conn.execute("DELETE FROM plan_steps WHERE conversation_id = ?1", params![id]);
         Ok(())
+    }
+
+    // ---------- Plan Steps (v2.2.4, port of agy-local-web v5.2.0) ----------
+    /// The conversation's persisted task-card plan (empty when none was declared).
+    /// Rehydrated at turn start so an in-flight plan survives restarts, cancels,
+    /// and steers; `get_steps` reads it back for the model.
+    pub fn plan_steps_get(&self, cid: &str) -> Vec<serde_json::Value> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT steps_json FROM plan_steps WHERE conversation_id = ?1",
+            params![cid],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+    }
+
+    /// True when at least one row is still open (not done/skipped/failed/cancelled).
+    pub fn plan_steps_has_open(&self, cid: &str) -> bool {
+        self.plan_steps_get(cid).iter().any(|s| {
+            !crate::tools::is_complete_step_status(s["status"].as_str().unwrap_or(""))
+        })
+    }
+
+    pub fn plan_steps_set(&self, cid: &str, steps: &[serde_json::Value]) -> Result<()> {
+        let payload = serde_json::to_string(steps).unwrap_or_else(|_| "[]".to_string());
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO plan_steps (conversation_id, steps_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(conversation_id) DO UPDATE SET steps_json = excluded.steps_json, updated_at = excluded.updated_at",
+            params![cid, payload, now_ts()],
+        )?;
+        Ok(())
+    }
+
+    pub fn plan_steps_delete(&self, cid: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM plan_steps WHERE conversation_id = ?1", params![cid]).unwrap_or(0) > 0
     }
 
     pub fn add_message(&self, conversation_id: &str, role: &str, content: &str, status: &str) -> Result<Message> {

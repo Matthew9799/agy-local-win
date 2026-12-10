@@ -5,9 +5,10 @@ use crate::engine::{clean_model_display_name, EngineManager};
 use crate::skills;
 use crate::tools::{
     compute_approval_diff, detect_leaked_tool_call, execute_tool, extract_file_path_from_args,
-    extract_leaked_tool_calls, file_modify_op, finalize_steps, is_file_modify_tool,
-    is_spurious_cancel_chunk, merge_steps, needs_approval, normalize_steps,
-    openai_tool_definitions, read_text_snapshot, FileChangeEntry, PlanStep, ShellPool,
+    extract_leaked_tool_calls, file_modify_op, finalize_steps, format_plan_status,
+    is_complete_step_status, is_file_modify_tool, is_spurious_cancel_chunk, needs_approval,
+    normalize_steps, openai_tool_definitions, read_text_snapshot, reconcile_plan, FileChangeEntry,
+    PlanStep, ShellPool,
 };
 use anyhow::Result;
 use futures_util::StreamExt;
@@ -1241,7 +1242,12 @@ impl AgentRuntime {
              </epistemic_hygiene>\n\n\
              <plan_guidance>\n\
              For multi-stage tasks (2+ stages), call `update_steps` first and keep steps updated until all are `done`.\n\
+             The task card is a PERSISTED FRAMEWORK: the first `update_steps` call writes the plan to the conversation database and it survives restarts, resumes, and context compaction. Every later `update_steps` call updates that same persisted record.\n\
              Always send the FULL ordered array of ALL steps (completed `done`, active `in_progress`, and remaining `pending` steps) on every `update_steps` call so upcoming stages stay visible while you progress; never drop pending or completed rows.\n\
+             Plan freeze: the FIRST `update_steps` call of a task fixes the plan. From then on only `status` values change — the row set, their count, and their order are frozen for the rest of the turn.\n\
+             Mid-turn discoveries: never add, remove, rename, or renumber a row when you learn something new. Fold the new work into the single existing row whose goal it is closest to and keep working; if it does not belong to any row, do it and report it in prose instead of editing the card.\n\
+             Progress honesty: flip a row to `done` only after that stage is verified, one row per call, and only ever one row `in_progress`. Never close out several open rows in one call and never mark steps `done` in bulk at the end.\n\
+             Recalling the plan: call `get_steps` whenever you need the authoritative persisted plan state (after compaction, on resume, or when unsure which stages remain).\n\
              Task card verbiage: write each step `title` as a confident, succinct, grammatically clean 3-6 word label in proper Title Case (preserve acronyms like Docker, FFmpeg, GPU, SSH, API; no filler or trailing periods).\n\
              </plan_guidance>\n\n\
              <section_formatting>\n\
@@ -1477,6 +1483,24 @@ impl AgentRuntime {
         let mut acc_segments: Vec<serde_json::Value> = Vec::new();
         let mut acc_changes: Vec<FileChangeEntry> = Vec::new();
         let mut steps: Vec<PlanStep> = Vec::new();
+        // v2.2.4: rehydrate the persisted task card. A plan with still-open rows
+        // survives restarts, cancels, and steers — the user sees the same
+        // checklist they had before. A fully-completed plan is NOT rehydrated:
+        // a fresh task in the same conversation gets a fresh card.
+        {
+            let persisted = self.db.plan_steps_get(&cid);
+            if !persisted.is_empty() && persisted.iter().any(|s| !is_complete_step_status(s["status"].as_str().unwrap_or(""))) {
+                steps = persisted
+                    .iter()
+                    .map(|v| PlanStep {
+                        title: v["title"].as_str().unwrap_or("").to_string(),
+                        status: v["status"].as_str().unwrap_or("pending").to_string(),
+                    })
+                    .collect();
+                let json_rows: Vec<Value> = steps.iter().map(crate::tools::step_to_json).collect();
+                turn.emit("steps", json!({"steps": json_rows})).await;
+            }
+        }
         let mut last_usage = json!({});
         let mut turn_errored = false;
         let mut auto_compactions = 0u8;
@@ -1987,10 +2011,40 @@ impl AgentRuntime {
 
                 let result_str = if tc_name == "update_steps" {
                     let norm = normalize_steps(&args_val["steps"]);
-                    let merged = merge_steps(&steps, &norm);
+                    // v2.2.4: the card is locked once declared — reconcile the
+                    // incoming payload instead of blindly replacing it, so a
+                    // re-planned/short/bulk-closed payload can't desync the
+                    // table the user is watching.
+                    let (merged, note) = reconcile_plan(&steps, &norm);
                     steps = merged.clone();
                     turn.emit("steps", json!({"steps": merged})).await;
-                    json!({"ok": true, "steps": steps}).to_string()
+                    // v2.2.4: persist the reconciled card so it survives restarts,
+                    // resumes, and context compaction; `get_steps` reads it back.
+                    let json_rows: Vec<Value> = steps.iter().map(crate::tools::step_to_json).collect();
+                    let _ = self.db.plan_steps_set(&cid, &json_rows);
+                    let mut out = json!({"ok": true, "steps": json_rows});
+                    if let Some(n) = note {
+                        out["note"] = json!(n);
+                    }
+                    out.to_string()
+                } else if tc_name == "get_steps" {
+                    // v2.2.4: authoritative plan state straight from the DB.
+                    // Prefer the in-memory card when it is ahead of the DB
+                    // (same process, just written); otherwise read the DB.
+                    let db_rows = self.db.plan_steps_get(&cid);
+                    let mem_rows: Vec<PlanStep> = steps.clone();
+                    let rows: Vec<PlanStep> = if !mem_rows.is_empty() {
+                        mem_rows
+                    } else {
+                        db_rows
+                            .iter()
+                            .map(|v| PlanStep {
+                                title: v["title"].as_str().unwrap_or("").to_string(),
+                                status: v["status"].as_str().unwrap_or("pending").to_string(),
+                            })
+                            .collect()
+                    };
+                    format_plan_status(&rows)
                 } else if !approved {
                     json!({"error": "Tool execution denied by user."}).to_string()
                 } else {
@@ -2147,6 +2201,10 @@ impl AgentRuntime {
         if !steps.is_empty() {
             finalize_steps(&mut steps, turn_errored || was_cancelled);
             turn.emit("steps", json!({"steps": steps})).await;
+            // v2.2.4: persist the settled card (turn ended; the stored snapshot is
+            // the conversation's final plan state).
+            let json_rows: Vec<Value> = steps.iter().map(crate::tools::step_to_json).collect();
+            let _ = self.db.plan_steps_set(&cid, &json_rows);
         }
 
         let final_status = if was_cancelled {

@@ -14,8 +14,8 @@ use agy_local_win::{
     server::{build_router, build_state, compute_next_cron_run, probe_server_models_and_meta},
     skills,
     tools::{
-        detect_leaked_tool_call, execute_tool, finalize_steps, is_spurious_cancel_chunk,
-        merge_steps, normalize_steps, PlanStep, ShellPool,
+        detect_leaked_tool_call, execute_tool, finalize_steps, format_plan_status,
+        is_spurious_cancel_chunk, normalize_steps, reconcile_plan, PlanStep, ShellPool,
     },
 };
 use axum::{
@@ -876,7 +876,7 @@ fn test_stream_meta_parser_and_title_helpers() {
 }
 
 #[test]
-fn test_merge_steps_preserves_full_plan_across_partial_updates() {
+fn test_reconcile_plan_locks_rows_and_rejects_bulk_close_out_v2_2_4() {
     let existing = normalize_steps(&json!([
         {"title": "Inspect Repositories", "status": "done"},
         {"title": "Port Backend Features", "status": "done"},
@@ -885,8 +885,13 @@ fn test_merge_steps_preserves_full_plan_across_partial_updates() {
         {"title": "Tag Updated Release", "status": "pending"}
     ]));
 
+    // First call (empty existing) declares the plan verbatim
+    let (declared, note) = reconcile_plan(&[], &existing);
+    assert_eq!(declared.len(), 5);
+    assert!(note.is_none());
+
     // Partial status flip (single row) must not erase other rows
-    let merged = merge_steps(&existing, &normalize_steps(&json!([
+    let (merged, _n) = reconcile_plan(&existing, &normalize_steps(&json!([
         {"title": "Run Test Suites", "status": "done"}
     ])));
     assert_eq!(merged.len(), 5, "partial flip must preserve all rows");
@@ -894,7 +899,7 @@ fn test_merge_steps_preserves_full_plan_across_partial_updates() {
     assert_eq!(merged[idx].status, "done");
 
     // Reordered incoming rows are re-anchored to their existing positions
-    let reordered = merge_steps(&merged, &normalize_steps(&json!([
+    let (reordered, _n) = reconcile_plan(&merged, &normalize_steps(&json!([
         {"title": "Tag Updated Release", "status": "in_progress"},
         {"title": "Run Test Suites", "status": "done"}
     ])));
@@ -905,33 +910,112 @@ fn test_merge_steps_preserves_full_plan_across_partial_updates() {
     assert_eq!(reordered[pos_tag].status, "in_progress");
     assert_eq!(pos_tag, reordered.len() - 1, "row must stay anchored at its original slot");
 
-    // Exactly one in_progress at a time: marking another active flips the previous to pending
-    let dual = merge_steps(&reordered, &normalize_steps(&json!([
+    // Exactly one in_progress at a time: marking another active flips the previous
+    let (dual, _n) = reconcile_plan(&reordered, &normalize_steps(&json!([
         {"title": "Build And Verify Release", "status": "in_progress"}
     ])));
     let active: Vec<&PlanStep> = dual.iter().filter(|s| s.status == "in_progress").collect();
-    assert_eq!(active.len(), 1, "merge must not leave two active rows");
+    assert_eq!(active.len(), 1, "reconcile must not leave two active rows");
     assert_eq!(active[0].title, "Build And Verify Release");
 
-    // Fuzzy title rewording matches the same row; web semantics rename the matched row
-    let fuzzy = merge_steps(&dual, &normalize_steps(&json!([
+    // Fuzzy title rewording matches the same row; the locked title is kept
+    let (fuzzy, _n) = reconcile_plan(&dual, &normalize_steps(&json!([
         {"title": "build verify release", "status": "done"}
     ])));
     assert_eq!(fuzzy.len(), 5, "fuzzy match must not duplicate a row");
-    let fidx = fuzzy.iter().position(|s| s.title == "build verify release").unwrap();
+    let fidx = fuzzy.iter().position(|s| s.title == "Build And Verify Release").unwrap();
     assert_eq!(fuzzy[fidx].status, "done");
 
-    // Single unmatched step targets the first pending row: status flips, title is preserved
-    let extended = merge_steps(&fuzzy, &normalize_steps(&json!([
-        {"title": "Ship Release Notes", "status": "in_progress"}
+    // A brand-new unrelated row is folded, never appended: the card stays locked
+    let (grown, note) = reconcile_plan(&fuzzy, &normalize_steps(&json!([
+        {"title": "Build And Verify Release", "status": "done"},
+        {"title": "Zebra Quantum Flurb", "status": "pending"}
     ])));
-    assert_eq!(extended.len(), 5, "unmatched single step must not append a row");
-    assert_eq!(extended[4].title, "Tag Updated Release", "single-step update keeps the matched row title");
-    assert_eq!(extended[4].status, "in_progress", "first pending row becomes active");
-    let active2: Vec<&PlanStep> = extended.iter().filter(|s| s.status == "in_progress").collect();
-    assert_eq!(active2.len(), 1, "merge must not leave two active rows");
-    assert_eq!(merge_steps(&[], &existing).len(), 5);
-    assert_eq!(merge_steps(&existing, &[]).len(), 5);
+    assert_eq!(grown.len(), 5, "the card must never grow beyond its declared rows");
+    let note = note.expect("growth attempt must be reported");
+    assert!(note.contains("locked"), "{note}");
+    assert!(note.contains("Zebra Quantum Flurb"), "{note}");
+
+    // Bulk close-out (the \"marked them all done at the end\" pattern) is rejected
+    let open_plan = normalize_steps(&json!([
+        {"title": "Survey Changes", "status": "done"},
+        {"title": "Apply Fixes", "status": "in_progress"},
+        {"title": "Run Test Suites", "status": "pending"},
+        {"title": "Ship Release Notes", "status": "pending"}
+    ]));
+    let (rejected, note) = reconcile_plan(&open_plan, &normalize_steps(&json!([
+        {"title": "Apply Fixes", "status": "done"},
+        {"title": "Run Test Suites", "status": "done"}
+    ])));
+    assert_eq!(rejected, open_plan, "bulk close-out must be rejected outright");
+    let note = note.expect("rejection must be explained");
+    assert!(note.contains("Bulk close-out rejected"), "{note}");
+
+    // Empty-payload guards
+    assert_eq!(reconcile_plan(&[], &existing).0.len(), 5);
+    assert_eq!(reconcile_plan(&existing, &[]).0.len(), 5);
+}
+
+#[test]
+fn test_format_plan_status_reports_authoritative_state_v2_2_4() {
+    let empty = format_plan_status(&[]);
+    assert!(empty.contains("No plan has been declared"), "{empty}");
+
+    let steps = normalize_steps(&json!([
+        {"title": "Survey Changes", "status": "done"},
+        {"title": "Apply Fixes", "status": "in_progress"},
+        {"title": "Run Test Suites", "status": "pending"},
+        {"title": "Ship Release Notes", "status": "skipped"}
+    ]));
+    let out = format_plan_status(&steps);
+    assert!(out.contains("1/4 steps done"), "{out}");
+    assert!(out.contains("2 still open"), "{out}");
+    assert!(out.contains("1. Survey Changes [x] done"), "{out}");
+    assert!(out.contains("2. Apply Fixes [>] in_progress"), "{out}");
+    assert!(out.contains("4. Ship Release Notes [-] skipped"), "{out}");
+    assert!(out.contains("persisted and locked"), "{out}");
+}
+
+#[test]
+fn test_plan_steps_persist_round_trip_v2_2_4() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = agy_local_win::db::Database::open(&dir.path().join("plan.db")).unwrap();
+    let conv = db.create_conversation("Plan framework", "/tmp", "primary", "", "", "medium", true, true, true).unwrap();
+    let cid = conv.id.clone();
+
+    // Empty by default
+    assert!(db.plan_steps_get(&cid).is_empty());
+    assert!(!db.plan_steps_has_open(&cid));
+
+    let plan = serde_json::json!([
+        {"title": "Inspect Repositories", "status": "done"},
+        {"title": "Persist Plan Steps", "status": "in_progress"},
+        {"title": "Add Framework Tests", "status": "pending"}
+    ]);
+    db.plan_steps_set(&cid, plan.as_array().unwrap()).unwrap();
+
+    let got = db.plan_steps_get(&cid);
+    assert_eq!(got, *plan.as_array().unwrap(), "persisted plan must round-trip exactly");
+    assert!(db.plan_steps_has_open(&cid), "open rows must be detected");
+
+    // Overwrite keeps one row per conversation (upsert, never duplicates)
+    let plan2 = serde_json::json!([{"title": "Inspect Repositories", "status": "done"}]);
+    db.plan_steps_set(&cid, plan2.as_array().unwrap()).unwrap();
+    assert_eq!(db.plan_steps_get(&cid), *plan2.as_array().unwrap());
+    assert!(!db.plan_steps_has_open(&cid), "fully-completed plan has no open rows");
+
+    // Restart simulation: fresh handle over the same file
+    let db2 = agy_local_win::db::Database::open(&dir.path().join("plan.db")).unwrap();
+    assert_eq!(db2.plan_steps_get(&cid), *plan2.as_array().unwrap());
+
+    // Delete removes the row; conversation delete cascades
+    assert!(db.plan_steps_delete(&cid));
+    assert!(db.plan_steps_get(&cid).is_empty());
+    assert!(!db.plan_steps_delete(&cid), "second delete is a no-op");
+
+    db.plan_steps_set(&cid, plan.as_array().unwrap()).unwrap();
+    db.delete_conversation(&cid).unwrap();
+    assert!(db.plan_steps_get(&cid).is_empty(), "plan row must be removed with its conversation");
 }
 
 #[test]
