@@ -1,7 +1,8 @@
 use agy_local_win::{
     agent::{
         build_resume_history, format_clean_chat_title, parse_chat_meta_tag, parse_title_and_summary,
-        strip_thinking_blocks, StreamMetaParser,
+        strip_thinking_blocks, StreamMetaParser, LoopScanInfo, ThinkingLoopDetector,
+        LOOP_DETECTION_THRESHOLD,
     },
     auth,
     config::{AppConfig, EngineConfig},
@@ -27,6 +28,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 use std::io::Write;
+use std::sync::Arc;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -1702,4 +1704,209 @@ fn test_hidden_messages_ui_filtering_and_preservation_v2_2_3() {
     let (text, _count, _est) = build_resume_history(&history, None, 0);
     assert!(text.contains("older summary"), "hidden row replays into resume history: {text}");
     assert!(!text.contains("newer summary"), "deleted hidden row stays gone: {text}");
+}
+
+// ---------------------------------------------------------------------------
+// v2.2.5: anti-loop detection for streaming thinking output (port of
+// agy-local-web v5.2.1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_thinking_loop_detector_v2_2_5() {
+    // Classic small-cycle repetition trap inside the 500-char window fires.
+    let mut d = ThinkingLoopDetector::new();
+    d.feed(&"Let me think about this. ".repeat(20));
+    let info: LoopScanInfo = d.scan().expect("repetition trap must be detected");
+    assert!(info.confidence >= LOOP_DETECTION_THRESHOLD, "got {info:?}");
+    assert_eq!(info.cycle, 25);
+    assert!(info.repeats >= 3);
+
+    // Varied prose must NOT trigger.
+    let mut d2 = ThinkingLoopDetector::new();
+    let words = ["The", "quick", "brown", "fox", "jumps", "over", "lazy", "dogs", "while", "analyzing", "the", "code", "base", "carefully", "."];
+    let mut text = String::new();
+    let mut seed = 7u32;
+    for _ in 0..300 {
+        seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+        text.push_str(words[(seed >> 16) as usize % words.len()]);
+        text.push(' ');
+    }
+    d2.feed(&text);
+    assert!(d2.scan().is_none(), "varied prose must not trip the detector");
+
+    // Rolling window trims to LOOP_DETECTION_WINDOW chars.
+    let mut d3 = ThinkingLoopDetector::new();
+    for _ in 0..60 {
+        d3.feed(&"abcdefghij".repeat(10));
+    }
+    assert!(d3.scan().is_some());
+
+    // Recovery: after fresh (non-repeating) text arrives the loop clears.
+    let mut d4 = ThinkingLoopDetector::new();
+    d4.feed(&"I need to check I need to check ".repeat(15));
+    assert!(d4.scan().is_some());
+    d4.feed(" Actually, the fix is simple: update the config and rerun.");
+    assert!(d4.scan().is_none(), "fresh text must clear the loop state");
+
+    // reset() clears everything.
+    let mut d5 = ThinkingLoopDetector::new();
+    d5.feed(&"ab".repeat(150));
+    assert!(d5.scan().is_some());
+    d5.reset();
+    assert!(d5.scan().is_none());
+}
+
+#[tokio::test]
+async fn test_thinking_loop_detected_emits_banner_and_restart_notice_v2_2_5() {
+    // Mock llama-server whose FIRST streaming round falls into a thinking
+    // repetition trap and then issues a benign tool call; the SECOND round
+    // asserts the hidden LOOP-RECOVERY notice reached the model and finishes.
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let cc = call_count.clone();
+    let saw_notice = Arc::new(AtomicBool::new(false));
+    let sn = saw_notice.clone();
+
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    let mock_app = Router::new()
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route("/props", get(|| async {
+            Json(json!({
+                "chat_template": "{% if reasoning_effort in ('off', 'low', 'high', 'xhigh') %}{% endif %}",
+                "default_reasoning_level": "high"
+            }))
+        }))
+        .route("/slots", get(|| async {
+            Json(json!([{"id": 0, "n_ctx": 65536, "next_token": {"n_past": 10}}]))
+        }))
+        .route("/v1/models", get(|| async {
+            Json(json!({"data": [{"id": "mock-model"}]}))
+        }))
+        .route("/v1/chat/completions", post({
+            let cc = cc.clone();
+            let sn = sn.clone();
+            move |Json(req): Json<Value>| {
+                let cc = cc.clone();
+                let sn = sn.clone();
+                async move {
+                    let n = cc.fetch_add(1, Ordering::SeqCst);
+                    // Round 2+: assert the hidden LOOP-RECOVERY notice reached
+                    // the model (injected as a trailing user message).
+                    let msgs = req.get("messages").and_then(|m| m.as_array()).cloned().unwrap_or_default();
+                    if n >= 1 && msgs.iter().any(|m| m.get("content").and_then(|c| c.as_str()).unwrap_or("").contains("LOOP-RECOVERY NOTICE")) {
+                        sn.store(true, Ordering::SeqCst);
+                    }
+                    let body = if n == 0 {
+                        let mut sse = String::new();
+                        for _ in 0..24 {
+                            let c = json!({"choices": [{"index": 0, "delta": {"reasoning_content": "Let me think about this. "}}]});
+                            sse.push_str(&format!("data: {c}\n\n"));
+                        }
+                        let c = json!({
+                            "choices": [{"index": 0, "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_loop_1",
+                                    "type": "function",
+                                    "function": {"name": "view_file", "arguments": "{\"path\": \"/tmp/loop-probe.txt\"}"}
+                                }]
+                            }}]
+                        });
+                        sse.push_str(&format!("data: {c}\n\ndata: [DONE]\n\n"));
+                        sse
+                    } else {
+                        let c = json!({"choices": [{"index": 0, "delta": {"content": "Recovered and finished."}}]});
+                        format!("data: {c}\n\ndata: [DONE]\n\n")
+                    };
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(body))
+                        .unwrap()
+                }
+            }
+        }));
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = AppConfig::load_or_create(Some(tmp.path().to_path_buf())).unwrap();
+    cfg.llama_host = "127.0.0.1".to_string();
+    cfg.llama_port = mock_port;
+    cfg.engine.lazy_load = false;
+    let state = build_state(cfg).unwrap();
+    let app = build_router(state.clone());
+
+    // Login
+    let login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"username":"matt","password":"password123"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Create conversation + send the looping prompt
+    let conv_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/conversations")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"title":"Loop Probe","reasoning_level":"xhigh"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let conv_v: Value = serde_json::from_slice(&axum::body::to_bytes(conv_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let cid = conv_v["conversation"]["id"].as_str().unwrap().to_string();
+
+    let chat_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/conversations/{}/chat", cid))
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"prompt":"probe the loop detector"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_resp.status(), StatusCode::OK);
+    let sse_text = String::from_utf8_lossy(&axum::body::to_bytes(chat_resp.into_body(), 1024 * 1024).await.unwrap()).to_string();
+
+    // The loop_detected banner event must appear in the SSE stream, before done.
+    let idx_loop = sse_text.find("event: loop_detected").expect("loop_detected event must be emitted");
+    let idx_done = sse_text.find("event: done").expect("done event");
+    assert!(idx_loop < idx_done, "loop_detected must fire before the turn ends");
+    assert!(sse_text.contains("Recovered and finished."), "second round must complete the turn");
+    assert!(call_count.load(Ordering::SeqCst) >= 2, "turn must continue into a second LLM round after detection");
+    // The hidden restart notice must have been injected into the second request.
+    assert!(saw_notice.load(Ordering::SeqCst), "second LLM request must carry the hidden LOOP-RECOVERY notice");
+
+    // The persisted assistant message carries the recovered content.
+    let msgs = state.db.get_messages(&cid);
+    assert!(msgs.iter().any(|m| m.content.contains("Recovered and finished.")));
 }

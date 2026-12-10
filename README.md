@@ -1,10 +1,10 @@
 <div align="center">
 
-# Antigravity Local — Standalone Windows Desktop App (`agy-local-win` v2.2.2)
+# Antigravity Local — Standalone Windows Desktop App (`agy-local-win` v2.2.5)
 
 **A self-contained standalone Windows desktop application (portable `.exe` + Windows Installer) with embedded Edge WebView2 window, built-in `llama.cpp` + ROCm/Vulkan dependency management, `config.json` configuration, lazy model loading + 30-minute idle unload, and 1:1 Antigravity Local v4.2 UI parity.**
 
-[![Release](https://img.shields.io/badge/release-v2.2.2-blue?style=flat-square)](../../releases/tag/v2.2.2)
+[![Release](https://img.shields.io/badge/release-v2.2.5-blue?style=flat-square)](../../releases/tag/v2.2.5)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square&logo=windows)](#quick-start-windows)
 [![Built in Rust](https://img.shields.io/badge/built%20in-Rust-orange?style=flat-square&logo=rust)](#architecture)
 [![GPU](https://img.shields.io/badge/optimized%20for-RDNA%203.5%20%7C%2032%20GB%20UMA-ED1C24?style=flat-square)](#rdna-35-32-gb-ddr5-optimization)

@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=23" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=69" />
+  <link rel="stylesheet" href="/static/styles.css?v=70" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -269,6 +269,11 @@
             <div class="stream-progress-track compaction-progress-track">
               <div id="compaction-progress-fill" class="stream-progress-fill compaction-progress-fill" style="width: 8%"></div>
             </div>
+          </div>
+
+          <div id="loop-banner" class="loop-banner hidden" role="alert">
+            <span class="pulse-dot red"></span>
+            <span id="loop-banner-text" class="truncate">Thinking output is repeating itself — recovery queued</span>
           </div>
 
           <div id="approval-dock" class="approval-dock hidden"></div>
@@ -1232,6 +1237,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=69" defer></script>
+  <script src="/static/app.js?v=70" defer></script>
 </body>
 </html>

@@ -662,6 +662,27 @@ body.sidebar-resizing * { pointer-events: none; }
 }
 @keyframes pulse { 0%, 100% { opacity: 0.35; transform: scale(0.85); } 50% { opacity: 1; transform: scale(1.15); } }
 
+/* v2.2.5 anti-loop alert banner (same mechanism as the compaction banner, red)
+   — deliberately NOT covered by the #stream-banner/#compaction-banner minimalist
+   hide rule: a detected thinking loop is something the operator must see. */
+.loop-banner {
+  max-width: 860px;
+  width: calc(100% - 32px);
+  margin: 0 auto 6px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  background: rgba(248, 113, 113, 0.13);
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  color: #fca5a5;
+  font-size: 12.5px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.loop-banner.hidden { display: none; }
+.pulse-dot.red { background: var(--red); }
+
 /* Composer */
 .composer {
   padding: 10px 14px calc(12px + env(safe-area-inset-bottom));
@@ -1561,6 +1582,7 @@ body.sidebar-resizing * { pointer-events: none; }
 .stream-banner,
 .queue-banner,
 .compaction-banner,
+.loop-banner,
 .approval-dock {
   width: min(860px, calc(100% - 28px));
   max-width: 860px;
@@ -1571,6 +1593,7 @@ body.sidebar-resizing * { pointer-events: none; }
   .stream-banner,
   .queue-banner,
   .compaction-banner,
+  .loop-banner,
   .approval-dock {
     width: min(860px, calc(100% - 20px));
   }
@@ -3638,7 +3661,8 @@ body.sidebar-resizing * { pointer-events: none; }
   white-space: nowrap;
 }
 .chat-pane > .stream-banner,
-.chat-pane > .queue-banner {
+.chat-pane > .queue-banner,
+.chat-pane > .loop-banner {
   max-width: 860px;
   width: calc(100% - 24px);
   margin: 0 auto 6px;
