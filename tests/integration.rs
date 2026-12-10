@@ -958,6 +958,90 @@ fn test_reconcile_plan_locks_rows_and_rejects_bulk_close_out_v2_2_4() {
     assert_eq!(reconcile_plan(&existing, &[]).0.len(), 5);
 }
 
+// ---------- v2.2.7 regression: the card-oscillation bug ----------
+//
+// The old overlap rule counted stopwords/generic words, so two DIFFERENT
+// locked rows matched ("Implement Web Detection And Restart" vs "Add Web
+// Banner And Hidden Restart" shared and/web/restart -> >=50%). A full-card
+// payload then folded row N+1 into row N and clobbered its status, so the
+// visible table oscillated done -> in_progress -> pending across turns and
+// the guard rejected legitimate writes against the corrupted state.
+
+#[test]
+fn test_reconcile_similar_but_distinct_rows_never_cross_write_v2_2_7() {
+    let existing = normalize_steps(&json!([
+        {"title": "Map Streaming And Banner Architecture", "status": "done"},
+        {"title": "Implement Web Detection And Restart", "status": "in_progress"},
+        {"title": "Add Web Banner And Hidden Restart", "status": "pending"},
+        {"title": "Port Feature To Windows Repo", "status": "pending"}
+    ]));
+    // Full-card payload flipping row 2 done and row 3 in_progress (the exact
+    // cadence that used to clobber row 2 back to in_progress).
+    let incoming = normalize_steps(&json!([
+        {"title": "Map Streaming And Banner Architecture", "status": "done"},
+        {"title": "Implement Web Detection And Restart", "status": "done"},
+        {"title": "Add Web Banner And Hidden Restart", "status": "in_progress"},
+        {"title": "Port Feature To Windows Repo", "status": "pending"}
+    ]));
+    let (rows, note) = reconcile_plan(&existing, &incoming);
+    let r2 = rows.iter().position(|s| s.title == "Implement Web Detection And Restart").unwrap();
+    let r3 = rows.iter().position(|s| s.title == "Add Web Banner And Hidden Restart").unwrap();
+    assert_eq!(rows[r2].status, "done", "row 2 flip must stick");
+    assert_eq!(rows[r3].status, "in_progress", "row 3 flip must stick");
+    let active: Vec<&PlanStep> = rows.iter().filter(|s| s.status == "in_progress").collect();
+    assert_eq!(active.len(), 1, "exactly one active row after the flip");
+    assert!(note.is_none(), "legitimate cadence must not be flagged: {note:?}");
+}
+
+#[test]
+fn test_reconcile_first_claim_wins_on_duplicate_resolution_v2_2_7() {
+    // Two incoming rows that both resolve to the same locked row: only the
+    // first may write it, so the second cannot clobber the first's status.
+    let existing = normalize_steps(&json!([
+        {"title": "Run Test Suites", "status": "pending"},
+        {"title": "Ship Release Notes", "status": "pending"}
+    ]));
+    let incoming = normalize_steps(&json!([
+        {"title": "Run Test Suites", "status": "done"},
+        {"title": "run tests suite", "status": "pending"}
+    ]));
+    let (rows, _note) = reconcile_plan(&existing, &incoming);
+    let idx = rows.iter().position(|s| s.title == "Run Test Suites").unwrap();
+    assert_eq!(rows[idx].status, "done", "first claim must win");
+}
+
+#[test]
+fn test_reconcile_terminal_status_is_monotonic_v2_2_7() {
+    // v2.2.7: a stale full-card payload must never demote a finished row.
+    // The model resends the whole plan from memory and can carry an outdated
+    // status for an already-done row; writing it back is what made the card
+    // oscillate done -> pending -> done across turns.
+    let existing = normalize_steps(&json!([
+        {"title": "Survey Changes", "status": "done"},
+        {"title": "Apply Fixes", "status": "done"},
+        {"title": "Run Test Suites", "status": "in_progress"},
+        {"title": "Ship Release Notes", "status": "pending"}
+    ]));
+    // Stale full card: rows 0-1 forgotten back to pending, row 2 active.
+    let incoming = normalize_steps(&json!([
+        {"title": "Survey Changes", "status": "pending"},
+        {"title": "Apply Fixes", "status": "pending"},
+        {"title": "Run Test Suites", "status": "in_progress"},
+        {"title": "Ship Release Notes", "status": "pending"}
+    ]));
+    let (rows, _note) = reconcile_plan(&existing, &incoming);
+    let s0 = rows.iter().position(|s| s.title == "Survey Changes").unwrap();
+    let s1 = rows.iter().position(|s| s.title == "Apply Fixes").unwrap();
+    assert_eq!(rows[s0].status, "done", "done must never regress to pending");
+    assert_eq!(rows[s1].status, "done", "done must never regress to pending");
+    // skipped -> done is the one permitted promotion.
+    let (rows2, _note) = reconcile_plan(
+        &normalize_steps(&json!([{"title": "Optional Stage", "status": "skipped"}])),
+        &normalize_steps(&json!([{"title": "Optional Stage", "status": "done"}])),
+    );
+    assert_eq!(rows2[0].status, "done", "skipped may promote to done");
+}
+
 #[test]
 fn test_format_plan_status_reports_authoritative_state_v2_2_4() {
     let empty = format_plan_status(&[]);

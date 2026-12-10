@@ -293,8 +293,17 @@ fn norm_title_key(s: &str) -> String {
 }
 
 /// Same matching rules the plan card has always used: exact, substring, or
-/// >=50% word overlap (kept from the old `merge_steps` so reworded titles still
-/// resolve to the same locked row).
+/// >=50% CONTENT-WORD overlap (kept from the old `merge_steps` so reworded
+/// titles still resolve to the same locked row).
+///
+/// v2.2.7: the overlap rule counts significant words only (stopwords and
+/// generic stage verbs filtered, same list `closest_step_index` uses). The
+/// raw-word version matched two DIFFERENT locked rows whenever they shared
+/// filler ("Implement Web Detection And Restart" vs "Add Web Banner And
+/// Hidden Restart" -> 50% overlap via and/web/restart), so a full-card
+/// payload folded row N+1 into row N and clobbered its status — the card
+/// oscillated done -> in_progress -> pending across turns and the guard
+/// rejected legitimate writes against the corrupted state.
 fn titles_match(a: &str, b: &str) -> bool {
     let (ka, kb) = (norm_title_key(a), norm_title_key(b));
     if ka.is_empty() || kb.is_empty() {
@@ -306,10 +315,13 @@ fn titles_match(a: &str, b: &str) -> bool {
     if ka.len() >= 6 && kb.len() >= 6 && (ka.contains(&kb) || kb.contains(&ka)) {
         return true;
     }
-    let aw: Vec<&str> = ka.split_whitespace().collect();
-    let bw: Vec<&str> = kb.split_whitespace().collect();
+    let aw: Vec<String> = significant_words(a);
+    let bw: Vec<String> = significant_words(b);
+    if aw.is_empty() || bw.is_empty() {
+        return false;
+    }
     let shared = aw.iter().filter(|w| bw.contains(w)).count();
-    shared * 2 >= aw.len().max(bw.len())
+    shared * 2 > aw.len().max(bw.len())
 }
 
 const TITLE_STOPWORDS: &[&str] = &[
@@ -438,6 +450,11 @@ pub fn reconcile_plan(existing: &[PlanStep], incoming: &[PlanStep]) -> (Vec<Plan
     // Rows this payload explicitly (re)declared `in_progress` — an explicit flip
     // beats a row that was merely left active from a previous call.
     let mut explicitly_active: Vec<usize> = Vec::new();
+    // v2.2.7: first claim wins. If two incoming rows resolve to the same
+    // locked row (legitimately similar wording, or a fuzzy-match collision),
+    // only the FIRST payload row may write it — a second write would clobber
+    // the first row's status and make the card oscillate between turns.
+    let mut claimed: Vec<usize> = Vec::new();
 
     for inc in incoming {
         let title = inc.title.as_str();
@@ -454,6 +471,21 @@ pub fn reconcile_plan(existing: &[PlanStep], incoming: &[PlanStep]) -> (Vec<Plan
             }),
         };
         if let Some(i) = idx {
+            if claimed.contains(&i) {
+                continue; // row already written by an earlier payload row
+            }
+            claimed.push(i);
+            // v2.2.7: terminal statuses are MONOTONIC. A stale full-card
+            // payload (the model resends the whole plan from memory and can
+            // carry an outdated status for an already-finished row) must
+            // never demote a done/failed/skipped row back to pending or
+            // in_progress — that backwards flip is what made the visible
+            // card oscillate across turns. Non-terminal updates still apply
+            // freely (pending <-> in_progress), and skipped -> done is the
+            // one permitted promotion.
+            if is_terminal_status(&rows[i].status) && !is_terminal_status(st) && !(rows[i].status == "skipped" && st == "done") {
+                continue;
+            }
             // Titles are locked: a reworded label updates the status only.
             if rows[i].status != st {
                 changed = true;
