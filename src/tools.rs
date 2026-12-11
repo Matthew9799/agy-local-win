@@ -536,6 +536,28 @@ pub fn reconcile_plan(existing: &[PlanStep], incoming: &[PlanStep]) -> (Vec<Plan
     (rows, note)
 }
 
+/// v2.2.10 (port of agy-local-web v5.3.2): auto-start the first step. When
+/// the model declares a plan and leaves every row `pending`, the FIRST row is
+/// flipped to `in_progress` automatically — the agent is by definition
+/// already working on it the moment the plan exists. Rows the model
+/// explicitly marked active or finished are never touched.
+///
+/// Returns `(rows, auto_started)` where `auto_started` is `Some(title)` when
+/// this call flipped a row, so callers can report it in the tool result.
+pub fn auto_start_first_step(rows: &[PlanStep]) -> (Vec<PlanStep>, Option<String>) {
+    let any_active = rows.iter().any(|s| s.status == "in_progress");
+    if any_active {
+        return (rows.to_vec(), None);
+    }
+    let Some(first) = rows.iter().position(|s| s.status == "pending") else {
+        return (rows.to_vec(), None);
+    };
+    let mut out = rows.to_vec();
+    out[first].status = "in_progress".to_string();
+    let title = out[first].title.clone();
+    (out, if title.is_empty() { None } else { Some(title) })
+}
+
 /// v2.2.4: human-readable rendering of the persisted plan for the `get_steps`
 /// tool result. Includes a summary line the model can quote verbatim.
 pub fn format_plan_status(steps: &[PlanStep]) -> String {
@@ -1101,7 +1123,7 @@ pub fn openai_tool_definitions() -> Vec<serde_json::Value> {
             "type": "function",
             "function": {
                 "name": "update_steps",
-                "description": "Show or update the live task card for all stages of your plan. The plan is PERSISTED to the conversation database and locked once declared: the first call fixes the row set, and every later call may only change `status` values. ALWAYS pass the complete ordered list of ALL rows with their ORIGINAL titles and CURRENT statuses (already `done`, current `in_progress`, remaining `pending`) — never omit, add, rename, reorder, or renumber rows. New discoveries fold into the closest existing row; they never become new rows. Never mark several open rows `done` in one call.",
+                "description": "Show or update the live task card for all stages of your plan. The plan is PERSISTED to the conversation database and locked once declared: the first call fixes the row set, and every later call may only change `status` values. ALWAYS pass the complete ordered list of ALL rows with their ORIGINAL titles and CURRENT statuses (already `done`, current `in_progress`, remaining `pending`) — never omit, add, rename, reorder, or renumber rows. New discoveries fold into the closest existing row; they never become new rows. Never mark several open rows `done` in one call. If you declare a plan whose rows are all `pending`, the FIRST row is automatically flipped to `in_progress` for you — you do not need to mark it yourself.",
                 "parameters": {
                     "type": "object",
                     "properties": {

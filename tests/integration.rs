@@ -2276,13 +2276,138 @@ fn test_notify_turn_done_dedupes_when_push_subscribed_v2_2_9() {
 }
 
 #[test]
-fn test_static_assets_cache_bumped_v73_v2_2_9() {
+fn test_static_assets_cache_bumped_v74_v2_2_10() {
     let html = std::fs::read_to_string("static/index.html").unwrap();
     let sw = std::fs::read_to_string("static/sw.js").unwrap();
 
-    assert!(html.contains("href=\"/static/styles.css?v=73\""), "index.html must reference styles.css?v=73");
-    assert!(html.contains("src=\"/static/app.js?v=73\""), "index.html must reference app.js?v=73");
-    assert!(sw.contains("const CACHE = \"agy-local-v73\""), "sw.js CACHE must be v73");
-    assert!(sw.contains("\"/static/styles.css?v=73\""), "sw.js SHELL must pin styles.css?v=73");
-    assert!(sw.contains("\"/static/app.js?v=73\""), "sw.js SHELL must pin app.js?v=73");
+    assert!(html.contains("href=\"/static/styles.css?v=74\""), "index.html must reference styles.css?v=74");
+    assert!(html.contains("src=\"/static/app.js?v=74\""), "index.html must reference app.js?v=74");
+    assert!(sw.contains("const CACHE = \"agy-local-v74\""), "sw.js CACHE must be v74");
+    assert!(sw.contains("\"/static/styles.css?v=74\""), "sw.js SHELL must pin styles.css?v=74");
+    assert!(sw.contains("\"/static/app.js?v=74\""), "sw.js SHELL must pin app.js?v=74");
+}
+
+// ---------------------------------------------------------------------------
+// v2.2.10: auto-start first plan step + file-changes card state persistence
+// (ports of agy-local-web v5.3.2).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_auto_start_first_step_v2_2_10() {
+    use agy_local_win::tools::{auto_start_first_step, PlanStep};
+
+    // All-pending plan: the first row auto-starts and the title is reported.
+    let rows = vec![
+        PlanStep { title: "Survey Changes".into(), status: "pending".into() },
+        PlanStep { title: "Apply Fixes".into(), status: "pending".into() },
+    ];
+    let (out, started) = auto_start_first_step(&rows);
+    assert_eq!(out[0].status, "in_progress", "the first pending row starts");
+    assert_eq!(out[1].status, "pending", "later rows stay pending");
+    assert_eq!(started.as_deref(), Some("Survey Changes"), "the started title is reported");
+
+    // An already-active plan is never touched.
+    let active = vec![
+        PlanStep { title: "Survey Changes".into(), status: "done".into() },
+        PlanStep { title: "Apply Fixes".into(), status: "in_progress".into() },
+        PlanStep { title: "Run Tests".into(), status: "pending".into() },
+    ];
+    let (out2, started2) = auto_start_first_step(&active);
+    assert_eq!(out2, active, "an already-active plan is never modified");
+    assert!(started2.is_none(), "no auto-start happens when a row is active");
+
+    // A fully-closed plan is never re-opened.
+    let closed = vec![
+        PlanStep { title: "Survey Changes".into(), status: "done".into() },
+        PlanStep { title: "Apply Fixes".into(), status: "skipped".into() },
+    ];
+    let (out3, started3) = auto_start_first_step(&closed);
+    assert_eq!(out3, closed, "a fully-closed plan is never re-opened");
+    assert!(started3.is_none());
+}
+
+#[test]
+fn test_auto_start_prompt_and_schema_mention_v2_2_10() {
+    let dir = TempDir::new().unwrap();
+    let cfg = AppConfig::fresh(dir.path().to_path_buf());
+    let cfg_arc = Arc::new(tokio::sync::Mutex::new(cfg.clone()));
+    let db = Arc::new(Database::open(&cfg.db_path()).unwrap());
+    let engine = Arc::new(EngineManager::new(cfg_arc.clone()));
+    let runtime = agy_local_win::agent::AgentRuntime::new(db.clone(), cfg_arc, engine);
+
+    let conv = db
+        .create_conversation("Auto-start contract", "/tmp", "primary", "", "", "medium", true, true, true)
+        .unwrap();
+    let prompt = tokio::runtime::Runtime::new().unwrap().block_on(
+        runtime.build_turn_system_prompt(&conv, std::path::Path::new("/tmp"), false),
+    );
+    assert!(
+        prompt.contains("auto-starts the first step for you"),
+        "plan_guidance must tell the model the tool auto-starts the first step"
+    );
+
+    let defs = agy_local_win::tools::openai_tool_definitions();
+    let upd = defs
+        .iter()
+        .find(|d| d["function"]["name"].as_str() == Some("update_steps"))
+        .expect("update_steps tool definition must exist");
+    assert!(
+        upd["function"]["description"]
+            .as_str()
+            .unwrap_or("")
+            .contains("automatically flipped to `in_progress`"),
+        "update_steps schema must document the auto-start behaviour"
+    );
+}
+
+#[test]
+fn test_file_changes_card_state_persistence_v2_2_10() {
+    let app_js = std::fs::read_to_string("static/app.js").unwrap();
+
+    // The card builder accepts per-chat/per-message opts and restores state.
+    assert!(
+        app_js.contains("function fcStateKey(cid, msgId)"),
+        "fcStateKey helper must exist"
+    );
+    assert!(
+        app_js.contains("function fcCardCollapsed(cid, msgId)"),
+        "fcCardCollapsed helper must exist"
+    );
+    assert!(
+        app_js.contains("agy_fc_"),
+        "the localStorage key namespace must be agy_fc_<cid>_<msgId>"
+    );
+    assert!(
+        app_js.contains("buildFileChangesCardEl(fcSeg, opts = {})"),
+        "buildFileChangesCardEl must accept opts"
+    );
+    assert!(
+        app_js.contains("if (fcCardCollapsed(fcCid, fcMsgId)) card.classList.add(\"is-collapsed\");"),
+        "the card must restore the persisted collapsed state on build"
+    );
+    assert!(
+        app_js.contains("fcCardSetCollapsed(fcCid, fcMsgId, nowCollapsed);"),
+        "toggling must persist the new choice"
+    );
+
+    // Both call sites pass the per-chat identity.
+    assert!(
+        app_js.contains("buildFileChangesCardEl(latestFileChanges, { cid: state.activeConvId, msgId: m.id || \"\" });") ||
+        app_js.contains("buildFileChangesCardEl(latestFileChanges, { cid: state.activeConvId, msgId: m.id || \"\" }));"),
+        "the persisted re-render must pass cid+msgId"
+    );
+    assert!(
+        app_js.contains("buildFileChangesCardEl(fcSeg, { cid: state.activeConvId, msgId: asstMsg.id || \"\" });"),
+        "the live SSE handler must pass cid+msgId"
+    );
+
+    // The live handler must not re-open a collapsed card when replacing it.
+    assert!(
+        app_js.contains("const prev = wrapEl.querySelector(\":scope > .fc-card.is-collapsed\");"),
+        "the live handler must carry the collapsed state across replacements"
+    );
+    assert!(
+        app_js.contains("if (prev) fresh.classList.add(\"is-collapsed\");"),
+        "the replacement card must inherit the collapsed state"
+    );
 }

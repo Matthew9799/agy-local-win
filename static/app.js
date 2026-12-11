@@ -2696,13 +2696,33 @@
     }
   }
 
-  function buildFileChangesCardEl(fcSeg) {
+  // v2.2.10 (port of agy-local-web v5.3.2): remember the user's expand/collapse
+  // choice for each file-change card, scoped per conversation + per assistant
+  // message. Without this the live `file_changes` handler replaced the card
+  // with a fresh (expanded) one on every edit and re-renders reset it, so a
+  // card the user had closed kept re-opening itself.
+  function fcStateKey(cid, msgId) {
+    return `agy_fc_${cid || "none"}_${msgId || "live"}`;
+  }
+  function fcCardCollapsed(cid, msgId) {
+    try { return localStorage.getItem(fcStateKey(cid, msgId)) === "1"; } catch { return false; }
+  }
+  function fcCardSetCollapsed(cid, msgId, collapsed) {
+    try { localStorage.setItem(fcStateKey(cid, msgId), collapsed ? "1" : "0"); } catch {}
+  }
+
+  function buildFileChangesCardEl(fcSeg, opts = {}) {
     const files = Array.isArray(fcSeg?.files) ? fcSeg.files : [];
     const totalAdded = Number(fcSeg?.total_added ?? files.reduce((a, f) => a + Number(f.added || 0), 0));
     const totalRemoved = Number(fcSeg?.total_removed ?? files.reduce((a, f) => a + Number(f.removed || 0), 0));
 
     const card = document.createElement("div");
     card.className = "fc-card";
+
+    // Restore the state the user last left this card in (per chat, per card).
+    const fcCid = opts.cid || state.activeConvId || "";
+    const fcMsgId = opts.msgId || "";
+    if (fcCardCollapsed(fcCid, fcMsgId)) card.classList.add("is-collapsed");
 
     const head = document.createElement("div");
     head.className = "fc-head";
@@ -2716,7 +2736,10 @@
       <span class="fc-del">-${totalRemoved}</span>
       <span class="fc-chev">⌄</span>
     `;
-    toggle.addEventListener("click", () => card.classList.toggle("is-collapsed"));
+    toggle.addEventListener("click", () => {
+      const nowCollapsed = card.classList.toggle("is-collapsed");
+      fcCardSetCollapsed(fcCid, fcMsgId, nowCollapsed);
+    });
 
     const revBtn = document.createElement("button");
     revBtn.type = "button";
@@ -2927,7 +2950,7 @@
     wrap.appendChild(timeline);
 
     if (latestFileChanges && Array.isArray(latestFileChanges.files) && latestFileChanges.files.length) {
-      wrap.appendChild(buildFileChangesCardEl(latestFileChanges));
+      wrap.appendChild(buildFileChangesCardEl(latestFileChanges, { cid: state.activeConvId, msgId: m.id || "" }));
     }
 
     if (m.status !== "streaming") {
@@ -3846,8 +3869,12 @@
             else asstMsg.segments.push(fcSeg);
             const wrapEl = getLiveWrap();
             if (wrapEl) {
-              const fresh = buildFileChangesCardEl(fcSeg);
+              const fresh = buildFileChangesCardEl(fcSeg, { cid: state.activeConvId, msgId: asstMsg.id || "" });
               const old = wrapEl.querySelector(":scope > .fc-card");
+              // v2.2.10: keep the user's expand/collapse choice when the card
+              // is replaced by an update — never re-open a card they closed.
+              const prev = wrapEl.querySelector(":scope > .fc-card.is-collapsed");
+              if (prev) fresh.classList.add("is-collapsed");
               if (old) old.replaceWith(fresh);
               else {
                 const footerEl = wrapEl.querySelector(":scope > .msg-footer");

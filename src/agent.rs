@@ -7,8 +7,8 @@ use crate::tools::{
     compute_approval_diff, detect_leaked_tool_call, execute_tool, extract_file_path_from_args,
     extract_leaked_tool_calls, file_modify_op, finalize_steps, format_plan_status,
     is_complete_step_status, is_file_modify_tool, is_spurious_cancel_chunk, needs_approval,
-    normalize_steps, openai_tool_definitions, read_text_snapshot, reconcile_plan, FileChangeEntry,
-    PlanStep, ShellPool,
+    normalize_steps, openai_tool_definitions, read_text_snapshot, reconcile_plan,
+    auto_start_first_step, FileChangeEntry, PlanStep, ShellPool,
 };
 use anyhow::Result;
 use futures_util::StreamExt;
@@ -1431,6 +1431,7 @@ impl AgentRuntime {
              Plan freeze: the FIRST `update_steps` call of a task fixes the plan. From then on only `status` values change — the row set, their count, and their order are frozen for the rest of the turn.\n\
              Mid-turn discoveries: never add, remove, rename, or renumber a row when you learn something new. Fold the new work into the single existing row whose goal it is closest to and keep working; if it does not belong to any row, do it and report it in prose instead of editing the card.\n\
              Progress honesty: flip a row to `done` only after that stage is verified, one row per call, and only ever one row `in_progress`. Never close out several open rows in one call and never mark steps `done` in bulk at the end.\n\
+             When you declare a plan, mark the first row `in_progress` yourself, or leave every row `pending` — the tool auto-starts the first step for you and reports it in the tool result.\n\
              Recalling the plan: call `get_steps` whenever you need the authoritative persisted plan state (after compaction, on resume, or when unsure which stages remain).\n\
              Task card verbiage: write each step `title` as a confident, succinct, grammatically clean 3-6 word label in proper Title Case (preserve acronyms like Docker, FFmpeg, GPU, SSH, API; no filler or trailing periods).\n\
              </plan_guidance>\n\n\
@@ -2244,6 +2245,10 @@ impl AgentRuntime {
                     // re-planned/short/bulk-closed payload can't desync the
                     // table the user is watching.
                     let (merged, note) = reconcile_plan(&steps, &norm);
+                    // v2.2.10 (port of agy-local-web v5.3.2): when the model
+                    // declares a plan and leaves every row pending, auto-start
+                    // the first step so the table opens with real momentum.
+                    let (merged, auto_started) = auto_start_first_step(&merged);
                     steps = merged.clone();
                     turn.emit("steps", json!({"steps": merged})).await;
                     // v2.2.4: persist the reconciled card so it survives restarts,
@@ -2261,6 +2266,9 @@ impl AgentRuntime {
                     let mut out = json!({"ok": true, "steps": json_rows});
                     if let Some(n) = note {
                         out["note"] = json!(n);
+                    }
+                    if let Some(t) = auto_started {
+                        out["auto_started"] = json!(t);
                     }
                     out.to_string()
                 } else if tc_name == "get_steps" {
