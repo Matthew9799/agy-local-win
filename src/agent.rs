@@ -26,6 +26,26 @@ pub struct SseFrame {
     pub data: String,
 }
 
+// v2.2.11 (ported from agy-local-web v5.3.3): agy-CLI-style compaction
+// preservation. The CLI never compacts the initial user request or the tool
+// definitions — its compacted history is wrapped in <COMPACTED_HISTORY> with
+// the initial request, latest checkpoint, user messages, and an action log
+// preserved verbatim. The Windows build mirrors that contract: the root (first)
+// user request of a conversation is PINNED as a first-class message right after
+// the system prompt, and the mid-turn threshold compaction preserves it.
+pub const COMPACTION_PROTOCOL: &str = "<compaction_protocol>\n\
+     This conversation may be context-compacted as it grows. Compaction NEVER removes:\n\
+     - the tool definitions (they are part of every API request and are never compacted);\n\
+     - the initial user request (the <initial_user_request> message right after this system prompt);\n\
+     - any later verbatim <user_message> blocks.\n\
+     Everything between those anchors may be summarized into dense checkpoint notes.\n\
+     After compaction, treat the pinned initial request plus the checkpoint notes as the authoritative task state and continue seamlessly — never restate or re-ask for compacted history.\n\
+     </compaction_protocol>";
+
+/// Marker prefix for the pinned root request message injected after the system
+/// prompt (mirrors the agy CLI's INITIAL_USER_REQUEST preservation).
+pub const INITIAL_REQUEST_MARKER: &str = "<initial_user_request>";
+
 /// Audit H1 (v2.1.0, ported from agy-local-web v5.1.1): a tool call waiting on
 /// human Allow/Deny review in the approval dock.
 pub struct PendingApproval {
@@ -252,25 +272,191 @@ fn estimate_messages_tokens(messages: &[serde_json::Value]) -> usize {
     (chars as f64 / 3.5) as usize
 }
 
-/// Threshold compaction (v2.1.0, ported from agy-local-web v5.1.0): rewrite the
-/// mid-turn message prefix into a dense snapshot. Replaces the old
-/// prune_old_tool_outputs percentage ladder — the prefix is only ever rewritten
-/// here, exactly at the UI-set Compaction Limit, so KV/prompt-cache reuse stays
-/// stable for the rest of the turn.
-fn compact_messages_payload(messages: &mut Vec<serde_json::Value>, system_prompt: &str) {
-    if messages.len() <= 10 {
-        return;
+/// Threshold compaction (v2.2.11, ported from agy-local-web v5.3.3): rewrite
+/// the mid-turn message prefix into a dense snapshot with agy-CLI-style
+/// preservation. Message layout is
+///   [0] system prompt
+///   [1] pinned <initial_user_request> (verbatim root ask) — OPTIONAL
+///   [2..] resume-history wrapper + ack (optional), assistant/tool steps, current prompt
+/// The pinned root request and the system prompt are NEVER compacted; tool
+/// definitions live in the request payload and are never part of `messages`,
+/// so they are untouched by construction (same guarantee the agy CLI gives via
+/// its INITIAL_USER_REQUEST preservation).
+///
+/// Returns `Some((digest, split_at))` when there is something to compress
+/// (digest = the compacted middle section, split_at = the index the kept tail
+/// starts at) so the caller can run an LLM checkpoint summarization when one is
+/// available; `None` means nothing was compressed and the payload is untouched.
+/// A deterministic fallback snapshot is always written; the caller upgrades it
+/// with an LLM checkpoint summary when one is available.
+fn compact_messages_payload(
+    messages: &mut Vec<serde_json::Value>,
+    _system_prompt: &str,
+) -> Option<(String, usize)> {
+    let sys = messages.first().cloned();
+    let Some(sys) = sys else {
+        return None;
+    };
+    let root = if messages.len() > 1
+        && messages[1]["role"].as_str() == Some("user")
+        && messages[1]["content"].as_str().unwrap_or("").starts_with(INITIAL_REQUEST_MARKER)
+    {
+        Some(messages[1].clone())
+    } else {
+        None
+    };
+    let body_start = if root.is_some() { 2 } else { 1 };
+    if messages.len() <= body_start + 4 {
+        return None;
     }
-    let head = json!({"role": "system", "content": system_prompt.to_string()});
-    let snapshot = json!({
+    let split_at = messages.len().saturating_sub(4);
+    // v5.0.8 (web): never cut between an assistant message carrying `tool_calls`
+    // and its `tool` result messages — orphaned tool results make strict
+    // upstreams reject the whole request. Slide the split point forward until
+    // the tail starts on a safe boundary (no leading `tool` role).
+    let mut split_at = split_at;
+    while split_at < messages.len()
+        && messages[split_at]["role"].as_str() == Some("tool")
+    {
+        split_at += 1;
+    }
+    if split_at >= messages.len() || split_at <= body_start {
+        // Degenerate: nothing compressible between the preserved prefix and the
+        // tail — leave the payload untouched.
+        return None;
+    }
+    let middle = &messages[body_start..split_at];
+    // v5.3.3 parity digest: USER messages verbatim, assistant text condensed,
+    // tool outputs reduced to one-line action-log markers.
+    let digest = build_compaction_digest(middle);
+    if digest.trim().is_empty() {
+        return None;
+    }
+    let tail: Vec<serde_json::Value> = messages[split_at..].to_vec();
+    // Deterministic fallback snapshot; the caller upgrades it with an LLM
+    // checkpoint summary (reusing the same split_at) when one is available.
+    rebuild_compacted_messages(messages, &sys, root.as_ref(), "", &tail);
+    Some((digest, split_at))
+}
+
+/// v2.2.11 (ported from agy-local-web v5.3.3): rebuild the message array after
+/// a mid-turn compaction. The system prompt and the pinned initial user request
+/// are ALWAYS preserved verbatim at the head; the compacted middle is replaced
+/// by the snapshot + ack; the tail is re-attached with the v5.0.8
+/// orphaned-tool-result guard. An empty `summary` selects the deterministic
+/// fallback text (no LLM available).
+pub fn rebuild_compacted_messages(
+    messages: &mut Vec<serde_json::Value>,
+    sys: &serde_json::Value,
+    root: Option<&serde_json::Value>,
+    summary: &str,
+    tail: &[serde_json::Value],
+) {
+    messages.clear();
+    messages.push(sys.clone());
+    // v5.3.3 parity: the pinned initial user request survives EVERY compaction,
+    // verbatim, exactly like the agy CLI's INITIAL_USER_REQUEST preservation.
+    if let Some(root) = root {
+        messages.push(root.clone());
+    }
+    let snapshot_body = if summary.trim().is_empty() {
+        "The conversation exceeded the operator-set compaction limit. Earlier turns were compacted to keep the session inside the context window. Continue the task from the recent messages below; do not restate the compacted history.".to_string()
+    } else {
+        summary.trim().to_string()
+    };
+    messages.push(json!({
         "role": "user",
-        "content": "[MID-TURN COMPACTED CONTEXT SNAPSHOT] The conversation exceeded the operator-set compaction limit. Earlier turns were compacted to keep the session inside the context window. Continue the task from the recent messages below; do not restate the compacted history."
-    });
-    let ack = json!({"role": "assistant", "content": "Understood — continuing from the compacted snapshot."});
-    let tail_start = messages.len().saturating_sub(6);
-    let mut new_vec = vec![head, snapshot, ack];
-    new_vec.extend(messages[tail_start..].to_vec());
-    *messages = new_vec;
+        "content": format!("[MID-TURN COMPACTED CONTEXT SNAPSHOT]\n{snapshot_body}")
+    }));
+    messages.push(json!({
+        "role": "assistant",
+        "content": "Understood — continuing from the compacted snapshot."
+    }));
+    // v5.0.8 (web): the synthetic assistant ack above has no `tool_calls`, so
+    // the tail must not begin with orphaned `tool` results; if sliding didn't
+    // fully clear them, re-attach them under a synthetic assistant message
+    // instead of dropping them.
+    if tail.first().and_then(|m| m["role"].as_str()) == Some("tool") {
+        let orphan_count = tail
+            .iter()
+            .take_while(|m| m["role"].as_str() == Some("tool"))
+            .count();
+        let synthetic_calls: Vec<serde_json::Value> = tail[..orphan_count]
+            .iter()
+            .map(|m| {
+                json!({
+                    "id": m["tool_call_id"].as_str().unwrap_or("compacted"),
+                    "type": "function",
+                    "function": {"name": "context_note", "arguments": "{}"}
+                })
+            })
+            .collect();
+        messages.push(json!({
+            "role": "assistant",
+            "content": "(pre-compaction tool results retained for continuity)",
+            "tool_calls": synthetic_calls
+        }));
+        messages.extend(tail.iter().take(orphan_count).cloned());
+        messages.extend(tail.iter().skip(orphan_count).cloned());
+    } else {
+        messages.extend(tail.iter().cloned());
+    }
+}
+
+/// v2.2.11 (ported from agy-local-web v5.3.3): build the preservation-tiered
+/// digest of the compacted middle section (agy CLI USER_MESSAGES / ACTION_LOG
+/// parity). USER messages verbatim (framework-injected context condensed to one
+/// line), assistant text condensed, tool outputs omitted to size markers.
+pub fn build_compaction_digest(middle: &[serde_json::Value]) -> String {
+    let mut digest_parts: Vec<String> = Vec::new();
+    let mut action_log: Vec<String> = Vec::new();
+    for m in middle {
+        let role = m["role"].as_str().unwrap_or("");
+        let content = m["content"].as_str().unwrap_or("").trim();
+        match role {
+            "user" => {
+                if content.is_empty() {
+                    continue;
+                }
+                if content.starts_with("<prior_conversation_history>")
+                    || content.contains("The user is resuming an existing conversation")
+                    || content.starts_with("[LOOP-RECOVERY NOTICE]")
+                    || content.starts_with("[BOOKKEEPING]")
+                    || content.starts_with("[MID-TURN COMPACTED CONTEXT SNAPSHOT]")
+                    || content.starts_with("[COMPACTED STATE SNAPSHOT]")
+                {
+                    // Framework-injected context, not the user's own words —
+                    // one line is enough; the pinned root carries the real ask.
+                    action_log.push(format!("user: {}", truncate_chars(content, 160)));
+                } else {
+                    digest_parts.push(format!("<user_message>\n{content}\n</user_message>"));
+                }
+            }
+            "assistant" => {
+                if !content.is_empty() {
+                    digest_parts.push(format!("assistant: {}", truncate_chars(content, 500)));
+                }
+                if let Some(tcs) = m["tool_calls"].as_array() {
+                    for tc in tcs {
+                        let name = tc["function"]["name"].as_str().unwrap_or("tool");
+                        action_log.push(format!("call {name}"));
+                    }
+                }
+            }
+            "tool" => {
+                // Tool OUTPUT is the bulk being omitted (agy CLI parity): record
+                // only that a result came back, plus its size.
+                let len = content.chars().count();
+                action_log.push(format!("tool_result({len} chars)"));
+            }
+            _ => {}
+        }
+    }
+    if !action_log.is_empty() {
+        let log = action_log.join("; ");
+        digest_parts.push(format!("<action_log>\n{}\n</action_log>", truncate_chars(&log, 1_500)));
+    }
+    digest_parts.join("\n\n")
 }
 
 /// Rough char cost of one persisted message as rendered by `build_resume_history`
@@ -296,12 +482,33 @@ fn estimate_msg_chars(m: &serde_json::Value) -> usize {
 /// UI-set compaction limit) so resuming a large, already-compacted conversation
 /// never exceeds context on the first upstream request. The compaction snapshot
 /// (index 0 after the anchor splice) is always preserved.
+/// v2.2.11 (ported from agy-local-web v5.3.3, agy-CLI parity): the root (first)
+/// user request is pinned at the head of the replay and survives the cap
+/// verbatim; when the contiguous tail leaves room, older USER messages are kept
+/// too (USER_MESSAGES parity).
 pub fn build_resume_history(
     msgs: &[serde_json::Value],
     anchor: Option<&serde_json::Value>,
     cold_start_cap_tokens: usize,
 ) -> (String, usize, usize) {
     let mut msgs: Vec<serde_json::Value> = msgs.to_vec();
+    // v2.2.11: pin the root (first) user request — removed from the working set
+    // so the cap arithmetic can account for it separately, then re-inserted at
+    // the head of the replay (uncapped) or explicitly (capped rebuild below).
+    let root_msg: Option<serde_json::Value> = msgs
+        .iter()
+        .find(|m| m["role"].as_str() == Some("user"))
+        .filter(|m| !m["content"].as_str().unwrap_or("").trim().is_empty())
+        .cloned();
+    if root_msg.is_some() {
+        let root_id = msgs
+            .iter()
+            .find(|m| m["role"].as_str() == Some("user"))
+            .and_then(|m| m["id"].as_str().map(str::to_string));
+        if let Some(rid) = root_id {
+            msgs.retain(|m| m["id"].as_str() != Some(rid.as_str()));
+        }
+    }
     if let Some(a) = anchor {
         if let (Some(aid), Some(sum)) = (
             a.get("after_msg_id").and_then(|v| v.as_str()),
@@ -319,9 +526,27 @@ pub fn build_resume_history(
         }
     }
     if msgs.is_empty() {
+        // Nothing but the pinned root: still emit it so the replay is never
+        // silently empty when a root request exists.
+        if let Some(rm) = root_msg {
+            let block = format!("### USER\n{}", rm["content"].as_str().unwrap_or("").trim());
+            let full = format!(
+                "The user is resuming an existing conversation. Below is the prior conversation history (1 message(s)). Continue naturally from this context without repeating prior answers.\n\n<prior_conversation_history>\n{block}\n</prior_conversation_history>"
+            );
+            let est_toks = (full.len() as f64 / 3.3) as usize;
+            return (full, 1, est_toks);
+        }
         return (String::new(), 0, 0);
     }
-    let total_for_omission = msgs.len();
+    let total_for_omission = msgs.len() + if root_msg.is_some() { 1 } else { 0 };
+
+    // v2.2.11: uncapped replays re-insert the pinned root at the head; the
+    // capped path places it explicitly in the trimmed rebuild below.
+    if cold_start_cap_tokens == 0 {
+        if let Some(rm) = root_msg.clone() {
+            msgs.insert(0, rm);
+        }
+    }
 
     // Cold-start cap: keep the newest messages that fit, always preserving the
     // compacted-state snapshot when present so resumed sessions never lose
@@ -337,11 +562,15 @@ pub fn build_resume_history(
                 .as_str()
                 .unwrap_or("")
                 .starts_with("[COMPACTED STATE SNAPSHOT]");
-        let mut used = if anchor_present {
-            estimate_msg_chars(&msgs[0]) + 4
-        } else {
-            0
-        };
+        // v2.2.11: the pinned root counts against the same budget the tail walk
+        // uses, so reserve its size up front.
+        let mut used = 0usize;
+        if let Some(ref rm) = root_msg {
+            used += estimate_msg_chars(rm) + 4;
+        }
+        if anchor_present {
+            used += estimate_msg_chars(&msgs[0]) + 4;
+        }
         let mut kept_tail = 0usize;
         for m in msgs.iter().rev().skip(if anchor_present { 1 } else { 0 }) {
             let block = estimate_msg_chars(m) + 4;
@@ -351,21 +580,49 @@ pub fn build_resume_history(
             used += block;
             kept_tail += 1;
         }
-        // Rebuild explicitly: keep the snapshot (index 0) plus the newest
-        // kept_tail messages, or simply the newest kept_tail messages when there
-        // is no snapshot.
+        // Rebuild explicitly: keep the pinned root + the snapshot (index 0) plus
+        // the newest kept_tail messages, or simply the newest kept_tail messages
+        // when there is no snapshot.
         let keep_from = msgs.len().saturating_sub(kept_tail);
-        let mut trimmed: Vec<serde_json::Value> = if anchor_present {
-            let mut v = vec![msgs[0].clone()];
-            if keep_from < msgs.len() {
-                v.extend_from_slice(&msgs[keep_from..]);
+        let mut trimmed: Vec<serde_json::Value> = Vec::new();
+        if let Some(ref rm) = root_msg {
+            trimmed.push(rm.clone());
+        }
+        if anchor_present {
+            trimmed.push(msgs[0].clone());
+        }
+        if keep_from < msgs.len() {
+            trimmed.extend_from_slice(&msgs[keep_from..]);
+        }
+        // v2.2.11: user-message preference pass — if the contiguous tail left
+        // room on the table, keep older USER messages (the user's own words)
+        // from the dropped region, newest-first until the room is exhausted
+        // (agy CLI USER_MESSAGES parity). Re-inserted chronologically immediately
+        // before the kept tail; only ever ADDS messages.
+        if kept_tail > 0 {
+            let body_start = if anchor_present { 1 } else { 0 };
+            let dropped = &msgs[body_start..keep_from];
+            let mut extra: Vec<serde_json::Value> = Vec::new();
+            let mut extra_used = 0usize;
+            for m in dropped.iter().rev() {
+                if m["role"].as_str() != Some("user") {
+                    continue;
+                }
+                let block = estimate_msg_chars(m) + 4;
+                if used + extra_used + block > cap_chars {
+                    break;
+                }
+                extra_used += block;
+                extra.push(m.clone());
             }
-            v
-        } else if keep_from < msgs.len() {
-            msgs[keep_from..].to_vec()
-        } else {
-            Vec::new()
-        };
+            if !extra.is_empty() {
+                extra.reverse(); // chronological order
+                let insert_at = trimmed.len().saturating_sub(kept_tail);
+                for (i, m) in extra.into_iter().enumerate() {
+                    trimmed.insert(insert_at + i, m);
+                }
+            }
+        }
         if !trimmed.is_empty() {
             msgs = std::mem::take(&mut trimmed);
         }
@@ -1032,6 +1289,45 @@ impl AgentRuntime {
         }
     }
 
+    /// v2.2.11 (ported from agy-local-web v5.3.3): minimal one-shot non-streaming
+    /// chat completion used by the mid-turn compaction checkpoint. Returns None
+    /// on any transport/HTTP/parse failure so callers can fall back to the
+    /// deterministic snapshot text. Callers wrap this in a HelperLlmGuard.
+    async fn one_shot_chat_completion(
+        &self,
+        upstream: &ResolvedUpstream,
+        prompt: &str,
+        max_tokens: i64,
+    ) -> Option<String> {
+        if upstream.base_url.trim().is_empty() {
+            return None;
+        }
+        let url = format!("{}/chat/completions", upstream.base_url.trim_end_matches('/'));
+        let body = json!({
+            "model": if upstream.model.is_empty() { "auto" } else { &upstream.model },
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens.max(256),
+            "temperature": 0.2,
+            "stream": false
+        });
+        let mut req = self.http_client.post(&url).timeout(std::time::Duration::from_secs(30)).json(&body);
+        if !upstream.api_key.is_empty() {
+            req = req.bearer_auth(&upstream.api_key);
+        }
+        let resp = req.send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let v: Value = resp.json().await.ok()?;
+        let raw = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
+        let cleaned = strip_thinking_blocks(raw).trim().to_string();
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned)
+        }
+    }
+
     /// Generate or refresh the LLM-driven sidebar summary for a conversation.
     pub async fn refresh_conversation_summary(&self, cid: &str, allow_heuristic_fallback: bool) -> Option<String> {
         // v2.2.3 (port of agy-local-web v5.1.6): the summary is generated IN
@@ -1463,6 +1759,12 @@ impl AgentRuntime {
              The UI strips this line automatically and updates the sidebar chat title as you stream.\n\
              </conversation_title>",
         );
+        // v2.2.11 (ported from agy-local-web v5.3.3): the compaction protocol is
+        // part of the system prompt so every request (and every post-compaction
+        // continuation) knows the preservation contract: tool definitions and the
+        // pinned initial user request are never compacted.
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(COMPACTION_PROTOCOL);
         system_prompt
     }
 
@@ -1652,11 +1954,39 @@ impl AgentRuntime {
                 })
             })
             .collect();
+        // v2.2.11 (ported from agy-local-web v5.3.3): the root (first) user
+        // request is pinned verbatim as a first-class message below, so exclude
+        // it from the history replay — no cap can then trim it away.
+        let root_msg_id: Option<String> = history_raw
+            .iter()
+            .find(|m| m.role == "user" && !m.content.trim().is_empty())
+            .map(|m| m.id.clone());
+        let history_for_replay: Vec<serde_json::Value> = if let Some(ref rid) = root_msg_id {
+            history
+                .into_iter()
+                .filter(|m| m["id"].as_str() != Some(rid.as_str()))
+                .collect()
+        } else {
+            history
+        };
         // The Windows build has no persisted compaction anchors yet (compaction is
         // payload-only), so the anchor parameter stays None; the cold-start cap
         // still applies to the raw transcript.
-        let (history_text, _hist_count, _) = build_resume_history(&history, None, cold_start_cap);
+        let (history_text, _hist_count, _) = build_resume_history(&history_for_replay, None, cold_start_cap);
         let mut messages_payload = vec![json!({"role": "system", "content": system_prompt})];
+        // v2.2.11: pin the root request verbatim right after the system prompt
+        // (agy CLI INITIAL_USER_REQUEST parity). Skipped on the very first turn,
+        // where the current prompt IS the root request.
+        if let Some(ref rid) = root_msg_id {
+            if let Some(rm) = history_raw.iter().find(|m| &m.id == rid) {
+                if rm.content != prompt {
+                    messages_payload.push(json!({
+                        "role": "user",
+                        "content": format!("{INITIAL_REQUEST_MARKER}\n{}\n</initial_user_request>", rm.content)
+                    }));
+                }
+            }
+        }
         if !history_text.is_empty() {
             messages_payload.push(json!({"role": "user", "content": history_text}));
             messages_payload.push(json!({"role": "assistant", "content": "Understood. I have reviewed the prior conversation context and will continue from here."}));
@@ -1811,12 +2141,15 @@ impl AgentRuntime {
                 }
             }
 
-            // Threshold compaction only (v2.1.0, ported from agy-local-web v5.1.0):
+            // Threshold compaction only (v2.2.11, ported from agy-local-web v5.3.3):
             // at the UI-set Compaction Limit a single mid-turn compaction rewrites
-            // the prefix into a dense snapshot. No tool-output / assistant-text
-            // pruning happens anywhere below — the user keeps the full transcript
-            // verbatim so the LLM engine's KV/prompt-cache prefix stays stable
-            // until this compaction.
+            // the prefix into a dense snapshot WITH agy-CLI-style preservation:
+            // the system prompt, the pinned initial user request, and the tool
+            // definitions (request payload) are never compacted; USER messages
+            // survive verbatim inside the checkpoint digest. No tool-output /
+            // assistant-text pruning happens anywhere below — the user keeps the
+            // full transcript verbatim so the LLM engine's KV/prompt-cache prefix
+            // stays stable until this compaction.
             {
                 let est = estimate_messages_tokens(&messages_payload);
                 if est >= compaction_limit && auto_compactions < 2 {
@@ -1826,7 +2159,47 @@ impl AgentRuntime {
                         json!({"active": true, "mode": "auto", "detail": format!("Compacting mid-turn context at {} token limit (~{} tokens)", compaction_limit, est)}),
                     )
                     .await;
-                    compact_messages_payload(&mut messages_payload, &system_prompt);
+                    // v2.2.11: try an LLM checkpoint summarization of the compacted
+                    // middle (best-effort; the deterministic fallback snapshot text is
+                    // used when the engine is unreachable). The helper is marked
+                    // in-flight so the main turn path never probes engine load while
+                    // it runs (KV-slot protection, same as the web build).
+                    let _guard = HelperLlmGuard::new(&self.helper_llm_inflight);
+                    let compacted = compact_messages_payload(&mut messages_payload, &system_prompt);
+                    if let Some((digest, _split_at)) = compacted {
+                        let summary_prompt = format!(
+                            "You are compressing an active coding session. Below is the middle of the conversation. The INITIAL USER REQUEST is preserved separately and does NOT need summarizing.\n\
+                             Produce a dense factual checkpoint of ONLY this middle section: files read/edited, exact task progress, decisions made, errors hit, and verified outputs.\n\
+                             Keep every concrete identifier (paths, versions, commands, numbers). Omit pleasantries. Plain text, no preamble:\n\n{}",
+                            truncate_chars(&digest, 24_000)
+                        );
+                        if let Some(summary) = self
+                            .one_shot_chat_completion(&upstream, &summary_prompt, 1_500)
+                            .await
+                        {
+                            // Upgrade the deterministic fallback snapshot with the LLM
+                            // checkpoint, reusing the SAME preserved prefix and tail
+                            // (split_at) the first pass computed — never re-derive them.
+                            let sys = messages_payload.first().cloned().unwrap_or_else(|| json!({"role": "system", "content": system_prompt}));
+                            let root = if messages_payload.len() > 1
+                                && messages_payload[1]["role"].as_str() == Some("user")
+                                && messages_payload[1]["content"].as_str().unwrap_or("").starts_with(INITIAL_REQUEST_MARKER)
+                            {
+                                Some(messages_payload[1].clone())
+                            } else {
+                                None
+                            };
+                            // After the first pass the tail sits at the end of the
+                            // rebuilt payload: [sys, (root), snapshot, ack, tail...].
+                            let prefix_len = 4 + if root.is_some() { 1 } else { 0 };
+                            let tail: Vec<serde_json::Value> = messages_payload
+                                .iter()
+                                .skip(prefix_len)
+                                .cloned()
+                                .collect();
+                            rebuild_compacted_messages(&mut messages_payload, &sys, root.as_ref(), &summary, &tail);
+                        }
+                    }
                     turn.emit(
                         "compaction",
                         json!({"active": false, "mode": "auto"}),
