@@ -2218,3 +2218,71 @@ async fn test_chat_visibility_block_present_in_turn_prompt_v2_2_8() {
     assert!(prompt.contains("<section_formatting>"), "section_formatting must remain");
     assert!(prompt.contains("<conversation_title>"), "conversation_title must remain");
 }
+
+// ---------------------------------------------------------------------------
+// v2.2.9 duplicate-notification fix (port of agy-local-web v5.3.1).
+//
+// Bug: a completed turn could surface TWO notifications — the server-side /
+// service-worker push carrying the LLM summary AND a page-level
+// `new Notification("Antigravity Local", {body: <raw reply snippet>})` from
+// notifyTurnDone (generic title + first snippet of the response). Fix: the
+// page-level constructor notification is suppressed whenever a Web Push
+// subscription exists, and the local-only fallback carries the server's
+// "turn-" tag so a late push replaces it instead of stacking.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_notify_turn_done_dedupes_when_push_subscribed_v2_2_9() {
+    let app_js = std::fs::read_to_string("static/app.js").unwrap();
+
+    // The guard itself: notifyTurnDone must bail before constructing any
+    // Notification while a push subscription is registered.
+    let fn_start = app_js
+        .find("function notifyTurnDone(preview)")
+        .expect("notifyTurnDone must exist");
+    let guard_at = app_js[fn_start..]
+        .find("if (state.pushSubscribed) return;")
+        .expect("notifyTurnDone must skip constructor notifications when push is subscribed");
+    let ctor_at = app_js[fn_start..]
+        .find("new Notification(")
+        .expect("notifyTurnDone must keep the local-only constructor fallback");
+    assert!(
+        guard_at < ctor_at,
+        "the pushSubscribed guard must precede the constructor Notification call"
+    );
+
+    // The fallback shares the server's tag namespace so a late Web Push
+    // (tag "turn-<cid>") REPLACES it instead of stacking a second banner.
+    let tail = &app_js[fn_start..fn_start + 2000];
+    assert!(
+        tail.contains("tag: `turn-${state.activeConvId || \"local\"}`"),
+        "local-only fallback notification must carry the server turn tag"
+    );
+
+    // The subscription flag is tracked in state and refreshed at boot.
+    assert!(app_js.contains("pushSubscribed: false"), "state must track pushSubscribed");
+    assert!(
+        app_js.contains("state.pushSubscribed = subscribed;"),
+        "syncPushUiState must record the subscription state"
+    );
+    assert!(
+        app_js.contains("async function refreshPushSubscriptionState()"),
+        "a lightweight subscription refresh helper must exist"
+    );
+    assert!(
+        app_js.contains("refreshPushSubscriptionState();"),
+        "bootApp must refresh the subscription state at startup"
+    );
+}
+
+#[test]
+fn test_static_assets_cache_bumped_v73_v2_2_9() {
+    let html = std::fs::read_to_string("static/index.html").unwrap();
+    let sw = std::fs::read_to_string("static/sw.js").unwrap();
+
+    assert!(html.contains("href=\"/static/styles.css?v=73\""), "index.html must reference styles.css?v=73");
+    assert!(html.contains("src=\"/static/app.js?v=73\""), "index.html must reference app.js?v=73");
+    assert!(sw.contains("const CACHE = \"agy-local-v73\""), "sw.js CACHE must be v73");
+    assert!(sw.contains("\"/static/styles.css?v=73\""), "sw.js SHELL must pin styles.css?v=73");
+    assert!(sw.contains("\"/static/app.js?v=73\""), "sw.js SHELL must pin app.js?v=73");
+}

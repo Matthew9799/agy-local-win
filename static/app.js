@@ -45,6 +45,7 @@
     user: null,
     totpEnabled: false,
     geminiConfigured: false,
+    pushSubscribed: false,
     conversations: [],
     activeConvId: null,
     messages: [],
@@ -160,8 +161,18 @@
   function notifyTurnDone(preview) {
     if (!state.notifyEnabled) return;
     playChime();
+    // v2.2.9 duplicate-notification fix (port of agy-local-web v5.3.1): when a
+    // Web Push subscription is registered the server already delivered a push
+    // for this exact turn — the service worker renders the LLM-summary
+    // notification (tag "turn-<cid>"). Creating a second page-level
+    // Notification here produced a double pop (generic "Antigravity Local"
+    // title plus the raw first snippet of the reply). The constructor
+    // notification now ONLY serves the local-only fallback (notifications
+    // enabled, push not subscribed), and shares the server's "turn-" tag so
+    // a late push can still replace it.
+    if (state.pushSubscribed) return;
     if (document.hidden && "Notification" in window && Notification.permission === "granted") {
-      new Notification("Antigravity Local", { body: (preview || "Turn completed").slice(0, 140), icon: "/static/icon-192.svg" });
+      new Notification("Antigravity Local", { body: (preview || "Turn completed").slice(0, 140), icon: "/static/icon-192.svg", tag: `turn-${state.activeConvId || "local"}` });
     }
   }
 
@@ -563,6 +574,17 @@
     return Uint8Array.from([...rawData].map((c) => c.charCodeAt(0)));
   }
 
+  async function refreshPushSubscriptionState() {
+    try {
+      if ("serviceWorker" in navigator && "PushManager" in window) {
+        const reg = await navigator.serviceWorker.ready;
+        const sub = await reg.pushManager.getSubscription();
+        state.pushSubscribed = Boolean(sub);
+      }
+    } catch {}
+    return state.pushSubscribed;
+  }
+
   async function syncPushUiState() {
     let subscribed = false;
     try {
@@ -572,6 +594,7 @@
         subscribed = Boolean(sub);
       }
     } catch {}
+    state.pushSubscribed = subscribed;
     const badge = $("push-status-badge");
     const toggleBtn = $("btn-push-toggle");
     if (badge) {
@@ -7519,6 +7542,11 @@
       if (_sessionEpoch !== myEpoch) return;
       if (!state.streaming) refreshStatus();
     }, 25000);
+
+    // v2.2.9: keep the duplicate-notification guard's subscription knowledge
+    // fresh at boot WITHOUT forcing the Security tab's push UI to load — the
+    // modal open path still calls the full syncPushUiState().
+    refreshPushSubscriptionState();
 
     // Cross-device live turn sync (auto-attach if another device starts a turn)
     if (_syncPollTimer) clearInterval(_syncPollTimer);
