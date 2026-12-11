@@ -826,6 +826,11 @@ fn test_stream_meta_parser_and_title_helpers() {
     );
     assert_eq!(strip_thinking_blocks("all good <think>unclosed tail"), "all good");
 
+    // v2.2.13 (agy-local-web v5.3.5 parity): multi-block + case-insensitive +
+    // multibyte-safe linear stripper regression.
+    assert_eq!(strip_thinking_blocks("a<THINK>x</THINK>b<THINK>y</THINK>c"), "abc");
+    assert_eq!(strip_thinking_blocks("caf\u{e9}<think>gone</think>\u{e9}t\u{e9}"), "caféété");
+
     // Legacy CHAT_META payload keeps title + summary split
     let (t, s) = parse_chat_meta_tag("title=\"web server access troubleshooting\" | summary=\"Ignored\"");
     assert_eq!(t, "Web Server Access Troubleshooting");

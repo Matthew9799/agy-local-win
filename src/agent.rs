@@ -261,12 +261,20 @@ pub fn strip_complete_leaked_calls_text(content: &mut String) {
 
 /// Rough token estimate for a chat-completions message list (ported from agy-local-web).
 fn estimate_messages_tokens(messages: &[serde_json::Value]) -> usize {
+    // v2.2.13 (port of agy-local-web v5.3.5): sum the raw argument/name string
+    // lengths instead of re-serializing every tool_calls array per estimate.
     let chars: usize = messages
         .iter()
         .map(|m| {
-            m["content"].as_str().map_or(0, str::len)
-                + m.get("tool_calls")
-                    .map_or(0, |tc| tc.to_string().len())
+            let mut n = m["content"].as_str().map_or(0, str::len);
+            if let Some(serde_json::Value::Array(tcs)) = m.get("tool_calls") {
+                for tc in tcs {
+                    n += 24; // structural overhead approximation
+                    n += tc["function"]["name"].as_str().map_or(0, str::len);
+                    n += tc["function"]["arguments"].as_str().map_or(0, str::len);
+                }
+            }
+            n
         })
         .sum();
     (chars as f64 / 3.5) as usize
@@ -761,20 +769,32 @@ pub fn parse_title_and_summary(raw: &str) -> (String, String) {
 
 /// Remove complete `<think>...</think>` blocks (or truncate an unclosed trailing block).
 pub fn strip_thinking_blocks(raw: &str) -> String {
-    let mut s = raw.to_string();
-    loop {
-        let low = s.to_ascii_lowercase();
-        let Some(start) = low.find("<think>") else {
-            break;
-        };
-        if let Some(rel_end) = low[start..].find("</think>") {
-            s.replace_range(start..start + rel_end + 8, "");
-        } else {
-            s.truncate(start);
-            break;
+    // v2.2.13 (port of agy-local-web v5.3.5): single lowercase pass + one linear
+    // walk (the old loop re-lowercased the whole remainder per block — O(n^2)).
+    // to_ascii_lowercase preserves byte length, so `low` indexes align with `raw`.
+    let low = raw.to_ascii_lowercase();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < low.len() {
+        if low[i..].starts_with("<think>") {
+            match low[i + 7..].find("</think>") {
+                Some(rel) => i = i + 7 + rel + 8,
+                None => break, // unclosed block: drop the tail
+            }
+            continue;
+        }
+        match low[i..].find("<think>") {
+            Some(rel) => {
+                out.push_str(&raw[i..i + rel]);
+                i += rel;
+            }
+            None => {
+                out.push_str(&raw[i..]);
+                break;
+            }
         }
     }
-    s.trim().to_string()
+    out.trim().to_string()
 }
 
 /// Flatten + strip a raw LLM string into a clean single-line notification/title snippet.
@@ -2309,9 +2329,14 @@ impl AgentRuntime {
                 };
                 received_any = true;
                 buf.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(idx) = buf.find('\n') {
-                    let line = buf[..idx].trim().to_string();
-                    buf = buf[idx + 1..].to_string();
+                // v2.2.13 (port of agy-local-web v5.3.5): consume lines via an
+                // offset and re-slice ONCE per chunk — the old per-newline
+                // buf = buf[idx+1..].to_string() copied the whole remainder per
+                // line (O(n^2) on long streamed steps).
+                let mut consumed = 0usize;
+                while let Some(idx) = buf[consumed..].find('\n').map(|i| i + consumed) {
+                    let line = buf[consumed..idx].trim().to_string();
+                    consumed = idx + 1;
                     if !line.starts_with("data:") {
                         continue;
                     }
@@ -2418,6 +2443,9 @@ impl AgentRuntime {
                             }
                         }
                     }
+                }
+                if consumed > 0 {
+                    buf.drain(..=consumed - 1);
                 }
             }
 
