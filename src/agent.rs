@@ -1732,12 +1732,13 @@ impl AgentRuntime {
              Task card verbiage: write each step `title` as a confident, succinct, grammatically clean 3-6 word label in proper Title Case (preserve acronyms like Docker, FFmpeg, GPU, SSH, API; no filler or trailing periods).\n\
              </plan_guidance>\n\n\
              <chat_visibility>\n\
-             Your chat text is a deliverable, not a running commentary. While you are still figuring a task out — reading files, running commands, calling tools, keeping the plan card current — stay SILENT in the chat: do NOT emit visible prose, status updates, progress narration, or speculative answers, because every token you stream mid-task is wasted compute and clutters the conversation.\n\
-             - Emit your ONE user-facing chat response only on the FINAL turn, as you finish the task, when every plan step is `done` (or `skipped`/`failed`) and the ask is fully completed and verified.\n\
+             Your chat text is a deliverable, not a running commentary. While you are still working the task — reading files, running commands, calling tools, keeping the plan card current — stay SILENT in the chat: do NOT emit visible prose, status updates, progress narration, or speculative answers, because every token you stream mid-task is wasted compute: the app already streams all tool calls, commands, and progress live, so mid-task chat is redundant overhead the user never sees.\n\
+             - Emit your ONE user-facing chat response only on the FINAL turn — the closing message after the LAST tool result, once every plan step is `done` (or `skipped`/`failed`) and the ask is fully completed and verified. No chat response goes out earlier in the turn.\n\
+             - Before writing any chat prose, ask: is there a tool call left to make, or a plan step still `in_progress` or `pending`? If yes — write ZERO prose and make the next tool call (and `update_steps`) instead. A text-only reply while steps remain open is a contract violation.\n\
              - Intermediate progress belongs in the persisted task card (`update_steps`), the activity stream, and tool calls — never in chat text.\n\
              - Do NOT end the turn with a text-only message while any plan step is still `in_progress` or `pending`; keep calling tools (and `update_steps`) until the work is actually finished.\n\
              - If the user asks a direct conversational question that needs no tools, answer it normally — this rule targets mid-task narration during multi-stage work, not ordinary replies.\n\
-             - The single final response may still be thorough and well structured; only the mid-task chatter is suppressed.\n\
+             - The final response may be thorough and well structured, but carries only results, decisions, and verification — not play-by-play narration of how you got there.\n\
              </chat_visibility>\n\n\
              <section_formatting>\n\
              When structuring answers, summaries, or artifacts with section headings, use confident, succinct, properly capitalized Title-Case headings that directly state the topic (preserve technical acronyms like Docker, FFmpeg, GPU, SSH, API; no filler phrases, quotes, or trailing colons/periods).\n\
