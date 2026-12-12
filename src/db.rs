@@ -392,6 +392,25 @@ impl Database {
         Ok(())
     }
 
+    /// v2.2.14 (port of agy-local-web v5.3.7): sessions rows were never pruned —
+    /// revoked rows and rows untouched for >30 days accumulated forever. The
+    /// session Max-Age is 30 days, so this matches the cookie lifetime.
+    pub fn prune_expired_sessions(&self) {
+        let conn = self.conn.lock().unwrap();
+        let now = now_ts();
+        let _ = conn.execute(
+            "DELETE FROM sessions WHERE revoked = 1 OR last_seen < ?1",
+            params![now - 30.0 * 86400.0],
+        );
+    }
+
+    /// Test-only: backdate a session row so prune tests can exercise the
+    /// stale-window branch without waiting 30 days.
+    #[cfg(test)]
+    pub fn backdate_session(&self, token_hash: &str, ts: f64) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute("UPDATE sessions SET last_seen = ?1 WHERE token_hash = ?2", params![ts, token_hash]);
+    }
     pub fn revoke_session_prefix(&self, prefix_or_hash: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(

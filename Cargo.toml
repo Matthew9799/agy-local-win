@@ -1,6 +1,6 @@
 [package]
 name = "agy-local-win"
-version = "2.2.13"
+version = "2.2.14"
 edition = "2021"
 description = "Self-contained standalone Rust Windows desktop app & service for local LLM inference (llama.cpp RDNA 3.5 / Vulkan / ROCm) with 1:1 Antigravity Local v4.2 UI parity"
 license = "LicenseRef-Proprietary"
@@ -63,4 +63,6 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+# v2.2.14 (port of agy-local-web v5.3.7): panic="unwind" (was "abort") — one
+# poisoned mutex or panicking handler thread used to kill the whole process.
+panic = "unwind"

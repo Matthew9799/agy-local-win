@@ -15,7 +15,8 @@ use anyhow::Result;
 use axum::body::Body;
 use axum::extract::ws::{Message as WsMessage, WebSocket};
 use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State, WebSocketUpgrade};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, patch, post, put};
@@ -55,6 +56,29 @@ fn epoch_now() -> f64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64()
+}
+
+/// v2.2.14 (ported from agy-local-web v5.3.7 leak fix): prune uploaded files
+/// not touched in 7 days. Uploads accumulated forever in data/uploads.
+fn prune_old_uploads(cfg: &Arc<Mutex<AppConfig>>) {
+    const UPLOAD_MAX_AGE_SECS: f64 = 7.0 * 86400.0;
+    let dir = match cfg.try_lock() {
+        Ok(c) => c.uploads_dir(),
+        Err(_) => return,
+    };
+    let Ok(rd) = std::fs::read_dir(&dir) else { return };
+    let cutoff = epoch_now() - UPLOAD_MAX_AGE_SECS;
+    for e in rd.flatten() {
+        if let Ok(md) = e.metadata() {
+            if let Ok(mt) = md.modified() {
+                if let Ok(ts) = mt.duration_since(UNIX_EPOCH) {
+                    if ts.as_secs_f64() < cutoff {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn build_state(cfg: AppConfig) -> Result<AppState> {
@@ -154,7 +178,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/skills", get(api_skills_list).post(api_skills_upsert))
         .route("/api/skills/:name", patch(api_skills_patch).delete(api_skills_delete))
         // Uploads & Document Extraction / Preview
-        .route("/api/uploads", post(api_upload_file).layer(DefaultBodyLimit::max(55 * 1024 * 1024)))
+        .route("/api/uploads", post(api_upload_file).layer(DefaultBodyLimit::max(35 * 1024 * 1024)))
         .route("/api/uploads/:fname", get(api_serve_upload))
         .route("/api/uploads/:fname/preview", get(api_preview_upload))
         // Conversations & Chat Streaming
@@ -224,7 +248,30 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/terminal/ws", get(api_terminal_ws))
         .fallback(get(serve_static_fallback))
         .layer(CorsLayer::permissive())
+        .layer(middleware::from_fn(security_headers_mw))
         .with_state(state)
+}
+
+/// v2.2.14 (ported from agy-local-web v5.3.7): restore the security headers
+/// the desktop app never emitted. There is no inline <script> anywhere in the
+/// frontend, but index.html uses inline `style=` attributes, so style keeps
+/// 'unsafe-inline' while scripts stay 'self'-only. The upload PDF preview is a
+/// same-origin iframe; the terminal is a same-origin WebSocket.
+async fn security_headers_mw(req: Request<Body>, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    h.insert("x-frame-options", HeaderValue::from_static("SAMEORIGIN"));
+    h.insert("referrer-policy", HeaderValue::from_static("strict-origin-when-cross-origin"));
+    h.insert(
+        "content-security-policy",
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+             img-src 'self' data:; frame-src 'self'; connect-src 'self' ws: wss:; \
+             worker-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'"
+        ),
+    );
+    resp
 }
 
 pub async fn serve_desktop(
@@ -287,6 +334,7 @@ async fn run_with_listener(
     let bg_state = state.clone();
     let bg_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
+        let mut maintenance_counter: u32 = 0;
         loop {
             interval.tick().await;
             let db_idle = bg_state
@@ -296,6 +344,18 @@ async fn run_with_listener(
                 .map(|v| v as u32);
             bg_state.engine.check_idle_unload(db_idle).await;
             tick_due_schedules(&bg_state).await;
+            // v2.2.14 (ported from agy-local-web v5.3.7 leak fix): bound the
+            // in-memory caches every tick (cheap), and run the uploads prune
+            // every 10th tick (~5 minutes) like the web repo's maintenance loop.
+            bg_state.agent.sweep_finished_turns();
+            bg_state.agent.shell_pool.sweep_bg_tasks();
+            maintenance_counter = maintenance_counter.wrapping_add(1);
+            if maintenance_counter % 10 == 0 {
+                prune_old_uploads(&bg_state.cfg);
+                // v2.2.14 (port of web v5.3.7): revoked/expired sessions rows
+                // accumulated forever — prune them on the same ~5min cadence.
+                bg_state.db.prune_expired_sessions();
+            }
         }
     });
 
@@ -342,10 +402,22 @@ async fn tick_due_schedules(st: &AppState) {
         if next_at > 0.0 && next_at <= now {
             let st_clone = st.clone();
             let sched_clone = sched.clone();
+            // v2.2.14 (ported from agy-local-web v5.3.7): skip schedules whose
+            // trigger is currently in flight, and always advance next_run_at so
+            // a failing cron expression can't re-spawn every 30s tick.
+            if let Some(sid) = sched["id"].as_str() {
+                if schedule_inflight(sid) {
+                    continue;
+                }
+            }
             if let Some(sid) = sched["id"].as_str() {
                 if let Some(cron) = sched["cron_expr"].as_str() {
                     if let Ok(nxt) = compute_next_cron_run(cron) {
                         let _ = st.db.update_schedule(sid, &json!({"next_run_at": nxt, "last_run_at": now}));
+                    } else {
+                        // Unparseable cron: park it an hour out instead of
+                        // re-firing this schedule on every tick.
+                        let _ = st.db.update_schedule(sid, &json!({"next_run_at": now + 3600.0, "last_run_at": now}));
                     }
                 }
             }
@@ -356,8 +428,39 @@ async fn tick_due_schedules(st: &AppState) {
     }
 }
 
+/// v2.2.14 (ported from agy-local-web v5.3.7): in-flight marker for schedule
+/// triggers so a manual "run now" and a due cron tick can't double-fire the
+/// same schedule while its turn is still running.
+static SCHED_INFLIGHT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+struct ClaimGuard(String);
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = SCHED_INFLIGHT.lock() {
+            g.remove(&self.0);
+        }
+    }
+}
+
+/// True when the schedule's trigger is currently executing (skip re-trigger).
+pub fn schedule_inflight(sid: &str) -> bool {
+    SCHED_INFLIGHT.lock().map(|g| g.contains(sid)).unwrap_or(false)
+}
+
 async fn execute_schedule(st: &AppState, sched: &Value) {
     let sid = sched["id"].as_str().unwrap_or("");
+    {
+        let mut guard = match SCHED_INFLIGHT.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if !guard.insert(sid.to_string()) {
+            return;
+        }
+    }
+    // Release the claim on return (RAII — also covers early returns).
+    let _claim = ClaimGuard(sid.to_string());
     let name = sched["name"].as_str().unwrap_or("Automation");
     let prompt = sched["prompt"].as_str().unwrap_or("");
     let ws = sched["workspace"]
@@ -1638,9 +1741,22 @@ async fn api_upload_file(State(st): State<AppState>, headers: HeaderMap, mut mul
     let upload_dir = st.cfg.lock().await.uploads_dir();
     let _ = std::fs::create_dir_all(&upload_dir);
 
+    // v2.2.14 (port of agy-local-web v5.3.7): per-upload cap well below the
+    // 35MB body limit — the whole upload is buffered in memory, and the size
+    // is checked immediately after reading each field so an oversized upload
+    // is rejected (and the connection closed by the body limit) instead of
+    // accumulating unbounded across fields.
+    const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
     while let Ok(Some(field)) = multipart.next_field().await {
         let orig_name = field.file_name().unwrap_or("upload.bin").to_string();
         let ctype = field.content_type().unwrap_or("application/octet-stream").to_string();
+        let bytes = match field.bytes().await {
+            Ok(b) => b,
+            Err(_) => return (StatusCode::BAD_REQUEST, Json(json!({"detail": "Upload stream read failed"}))).into_response(),
+        };
+        if bytes.len() > MAX_UPLOAD_BYTES {
+            return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({"detail": "File too large (max 32 MB)"}))).into_response();
+        }
         let safe_base: String = Path::new(&orig_name)
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -1652,12 +1768,6 @@ async fn api_upload_file(State(st): State<AppState>, headers: HeaderMap, mut mul
         let stored_name = format!("{}_{}", prefix, safe_base);
         let dest = upload_dir.join(&stored_name);
 
-        let Ok(bytes) = field.bytes().await else {
-            return (StatusCode::BAD_REQUEST, Json(json!({"detail": "Upload stream read failed"}))).into_response();
-        };
-        if bytes.len() > 50 * 1024 * 1024 {
-            return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({"detail": "File too large (max 50 MB)"}))).into_response();
-        }
         if std::fs::write(&dest, &bytes).is_err() {
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": "Failed saving file"}))).into_response();
         }
@@ -1712,6 +1822,7 @@ async fn api_upload_file(State(st): State<AppState>, headers: HeaderMap, mut mul
         }))
         .into_response();
     }
+    // Loop only exits with no file field (the success path returns inside).
     (StatusCode::BAD_REQUEST, Json(json!({"detail": "No file field in multipart upload"}))).into_response()
 }
 
@@ -2776,6 +2887,23 @@ struct LogStreamQ {
     source: String,
     tail: Option<usize>,
 }
+
+/// v2.2.14 (ported from agy-local-web v5.3.7 log-stream path confinement):
+/// reject traversal-ish names, canonicalize, and verify containment inside
+/// the configured log directory (symlink escapes are caught by starts_with).
+pub fn confine_log_path(log_dir: &Path, raw: &str) -> Result<PathBuf, ()> {
+    let name = raw.trim();
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Err(());
+    }
+    let dir_canon = std::fs::canonicalize(log_dir).map_err(|_| ())?;
+    let resolved = std::fs::canonicalize(dir_canon.join(name)).map_err(|_| ())?;
+    if !resolved.starts_with(&dir_canon) || !resolved.is_file() {
+        return Err(());
+    }
+    Ok(resolved)
+}
+
 async fn api_logs_stream(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<LogStreamQ>) -> Response {
     if require_user(&st, &headers).is_err() {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -2784,7 +2912,14 @@ async fn api_logs_stream(State(st): State<AppState>, headers: HeaderMap, Query(q
     if fname.contains('/') || fname.contains('\\') || fname.contains("..") {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let log_path = st.cfg.lock().await.logs_dir().join(&fname);
+    let log_dir = st.cfg.lock().await.logs_dir();
+    // v2.2.14 (ported from agy-local-web v5.3.7): canonicalize and verify
+    // containment — Windows drive-relative names like "C:foo" slip past a
+    // plain substring check and can escape the log directory via join().
+    let log_path = match confine_log_path(&log_dir, &fname) {
+        Ok(p) => p,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
     let tail_n = q.tail.unwrap_or(100);
     let content = std::fs::read_to_string(&log_path).unwrap_or_default();
     let lines: Vec<String> = content.lines().rev().take(tail_n).map(String::from).collect::<Vec<_>>().into_iter().rev().collect();

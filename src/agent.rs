@@ -156,6 +156,10 @@ pub struct AgentRuntime {
     /// before calling engine ensure_loaded (which would POST /v1/load and can reset
     /// the slot, dumping the whole conversation out of engine memory).
     pub helper_llm_inflight: Arc<AtomicUsize>,
+    /// v2.2.14 (ported from agy-local-web v5.3.7): first time each finished
+    /// conversation's turn was observed done — sweep_finished_turns evicts
+    /// LiveTurns (SSE history + broadcast channel) after a retention window.
+    pub turn_done_since: Arc<Mutex<HashMap<String, f64>>>,
 }
 
 /// v2.2.1: RAII guard that marks a background one-shot LLM helper call
@@ -1200,6 +1204,7 @@ impl AgentRuntime {
             shell_pool: ShellPool::new(),
             approvals: Arc::new(Mutex::new(HashMap::new())),
             helper_llm_inflight: Arc::new(AtomicUsize::new(0)),
+            turn_done_since: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -1459,6 +1464,49 @@ impl AgentRuntime {
     pub async fn is_running(&self, cid: &str) -> bool {
         let map = self.active_turns.lock().await;
         map.get(cid).map(|t| !t.finished.load(Ordering::SeqCst)).unwrap_or(false)
+    }
+
+    /// v2.2.14 (ported from agy-local-web v5.3.7 leak fix): evict finished
+    /// LiveTurns older than the retention window. Each LiveTurn holds up to
+    /// 2000 buffered SSE frames plus a broadcast channel; without this they
+    /// accumulate for the process lifetime (one per conversation).
+    pub fn sweep_finished_turns(&self) {
+        const TURN_RETENTION_SECS: f64 = 2.0 * 3600.0;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let cids: Vec<String> = match self.active_turns.try_lock() {
+            Ok(map) => map.keys().cloned().collect(),
+            Err(_) => return,
+        };
+        for cid in cids {
+            let is_done = match self.active_turns.try_lock() {
+                Ok(map) => map.get(&cid).map(|t| t.finished.load(Ordering::SeqCst)).unwrap_or(false),
+                Err(_) => continue,
+            };
+            if !is_done {
+                if let Ok(mut m) = self.turn_done_since.try_lock() {
+                    m.remove(&cid);
+                }
+                continue;
+            }
+            let first_done = {
+                let mut m = match self.turn_done_since.try_lock() {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                *m.entry(cid.clone()).or_insert(now)
+            };
+            if now - first_done >= TURN_RETENTION_SECS {
+                if let Ok(mut m) = self.turn_done_since.try_lock() {
+                    m.remove(&cid);
+                }
+                if let Ok(mut map) = self.active_turns.try_lock() {
+                    map.remove(&cid);
+                }
+            }
+        }
     }
 
     pub async fn get_turn_gen(&self, cid: &str) -> u64 {

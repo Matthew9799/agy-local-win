@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -827,13 +827,20 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
-#[derive(Default)]
 struct BgCmdState {
     done: bool,
     exit_code: Option<i32>,
     output: String,
     pid: Option<u32>,
+    /// v2.2.14 (ported from agy-local-web v5.3.7): creation time so finished
+    /// bg tasks can be pruned; entries were never removed before (leak).
+    created_at: Instant,
 }
+
+/// Finished bg commands older than this are pruned by sweep_bg_tasks().
+/// Matches the 1h window the agent itself uses for background-command
+/// lifetime expectations.
+const BG_TASK_GRACE: Duration = Duration::from_secs(3600);
 
 struct BgTask {
     state: Arc<SyncMutex<BgCmdState>>,
@@ -849,6 +856,17 @@ pub struct ShellPool {
 }
 
 impl ShellPool {
+    /// v2.2.14 (ported from agy-local-web v5.3.7 leak fix): prune finished
+    /// bg tasks older than the grace window. Entries used to be inserted and
+    /// NEVER removed, each holding up to the full output buffer.
+    pub fn sweep_bg_tasks(&self) {
+        let mut pool = self.bg_tasks.lock().unwrap();
+        pool.retain(|_, t| {
+            let g = t.state.lock().unwrap();
+            !g.done || g.created_at.elapsed() < BG_TASK_GRACE
+        });
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -901,7 +919,13 @@ impl ShellPool {
             .clamp(200, 180_000);
 
         let bg_id = format!("bg_{}", self.bg_counter.fetch_add(1, Ordering::SeqCst));
-        let state = Arc::new(SyncMutex::new(BgCmdState::default()));
+        let state = Arc::new(SyncMutex::new(BgCmdState {
+            done: false,
+            exit_code: None,
+            output: String::new(),
+            pid: None,
+            created_at: Instant::now(),
+        }));
         let stdin_slot: Arc<SyncMutex<Option<std::process::ChildStdin>>> =
             Arc::new(SyncMutex::new(None));
 
