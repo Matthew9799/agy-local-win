@@ -235,7 +235,18 @@ impl AppConfig {
     }
 
     pub fn ensure_subdirs(dir: &Path) -> Result<()> {
-        for sub in ["engines", "engines/rocm-deps", "models", "downloads", "logs", "uploads", "artifacts", "shared_skills", "sdk_sessions"] {
+        for sub in [
+            "engines",
+            "engines/rocm-deps",
+            "models",
+            "downloads",
+            "logs",
+            "uploads",
+            "shared",
+            "artifacts",
+            "shared_skills",
+            "sdk_sessions",
+        ] {
             std::fs::create_dir_all(dir.join(sub))
                 .with_context(|| format!("create subdir {}/{}", dir.display(), sub))?;
         }
@@ -266,13 +277,16 @@ impl AppConfig {
 
     pub fn fresh(data_dir: PathBuf) -> Self {
         let rocm_deps = data_dir.join("engines").join("rocm-deps").to_string_lossy().to_string();
-        let mut engine = EngineConfig::default();
-        engine.rocm_deps_dir = rocm_deps;
+        let engine = EngineConfig {
+            rocm_deps_dir: rocm_deps,
+            ..EngineConfig::default()
+        };
         Self {
             host: std::env::var("AGY_HOST").unwrap_or_else(|_| default_host()),
             port: std::env::var("AGY_PORT")
                 .ok()
-                .and_then(|s| s.parse().ok())
+                .and_then(|s| s.parse::<u16>().ok())
+                .filter(|p| (1..=65535).contains(p))
                 .unwrap_or(default_port()),
             data_dir,
             default_workspace: Self::default_workspace_dir(),
@@ -341,6 +355,39 @@ impl AppConfig {
         self.data_dir.join("uploads")
     }
 
+    pub fn shared_dir(&self) -> PathBuf {
+        for key in ["AGY_SHARED_DIR", "AGY_WEB_SHARED_DIR"] {
+            if let Ok(raw) = std::env::var(key) {
+                let t = raw.trim();
+                if !t.is_empty() {
+                    let p = PathBuf::from(t);
+                    let _ = std::fs::create_dir_all(&p);
+                    return p;
+                }
+            }
+        }
+        let p = self.data_dir.join("shared");
+        let _ = std::fs::create_dir_all(&p);
+        p
+    }
+
+    pub fn share_max_bytes() -> usize {
+        std::env::var("AGY_SHARE_MAX_BYTES")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(32 * 1024 * 1024)
+            .clamp(1024, 100 * 1024 * 1024)
+    }
+
+    pub fn shared_max_age_secs() -> u64 {
+        let days = std::env::var("AGY_SHARED_MAX_AGE_DAYS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(30)
+            .clamp(1, 365);
+        days * 24 * 3600
+    }
+
     pub fn artifacts_dir(&self) -> PathBuf {
         self.data_dir.join("artifacts")
     }
@@ -359,33 +406,16 @@ impl AppConfig {
 }
 
 pub fn ensure_within_workspace(path: &Path, workspace: &Path, allow_outside: bool) -> Result<PathBuf> {
-    let ws = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+    let ws = crate::tools::canonicalize_partial_strict(workspace)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let full = if path.is_absolute() {
         path.to_path_buf()
     } else {
         ws.join(path)
     };
-    let resolved = if let Ok(canon) = full.canonicalize() {
-        canon
-    } else {
-        let mut tail: Vec<std::ffi::OsString> = Vec::new();
-        let mut cur = full.as_path();
-        while !cur.exists() {
-            if let Some(name) = cur.file_name() {
-                tail.push(name.to_os_string());
-            }
-            match cur.parent() {
-                Some(p) if p != cur => cur = p,
-                _ => break,
-            }
-        }
-        let mut base = cur.canonicalize().unwrap_or_else(|_| cur.to_path_buf());
-        for comp in tail.into_iter().rev() {
-            base.push(comp);
-        }
-        base
-    };
-    if !allow_outside && !resolved.starts_with(&ws) {
+    let resolved = crate::tools::canonicalize_partial_strict(&full)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if !allow_outside && !crate::tools::path_starts_with_root(&resolved, &ws) {
         anyhow::bail!("Path {:?} is outside active workspace {:?}", resolved, ws);
     }
     Ok(resolved)

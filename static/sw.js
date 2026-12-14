@@ -1,5 +1,35 @@
-const CACHE = "agy-local-v74";
-const SHELL = ["/", "/static/styles.css?v=74", "/static/app.js?v=74", "/static/manifest.json?v=23"];
+const CACHE = "agy-local-v82";
+const SHELL = [
+  "/",
+  "/static/css/tokens.css?v=82",
+  "/static/css/primitives.css?v=82",
+  "/static/css/layout.css?v=82",
+  "/static/css/chat.css?v=82",
+  "/static/css/markdown.css?v=82",
+  "/static/css/activity.css?v=82",
+  "/static/css/composer.css?v=82",
+  "/static/css/drawer.css?v=82",
+  "/static/css/modals.css?v=82",
+  "/static/css/responsive.css?v=82",
+  "/static/js/core.js?v=82",
+  "/static/js/markdown.js?v=82",
+  "/static/js/auth.js?v=82",
+  "/static/js/context-pill.js?v=82",
+  "/static/js/models.js?v=82",
+  "/static/js/conversations.js?v=82",
+  "/static/js/attachments.js?v=82",
+  "/static/js/tools-ui.js?v=82",
+  "/static/js/messages.js?v=82",
+  "/static/js/streaming.js?v=82",
+  "/static/js/composer.js?v=82",
+  "/static/js/drawers.js?v=82",
+  "/static/js/subagents.js?v=82",
+  "/static/js/workflows.js?v=82",
+  "/static/js/settings.js?v=82",
+  "/static/js/desktop-engine.js?v=82",
+  "/static/app.js?v=82",
+  "/static/manifest.json?v=23",
+];
 
 self.addEventListener("install", (ev) => {
   ev.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -15,15 +45,17 @@ self.addEventListener("activate", (ev) => {
 self.addEventListener("fetch", (ev) => {
   const url = new URL(ev.request.url);
   if (ev.request.method !== "GET" || url.pathname.startsWith("/api/")) return;
+  const isNavShell = url.origin === self.location.origin && (ev.request.mode === "navigate" || url.pathname === "/");
+  const cacheKey = isNavShell ? "/" : ev.request;
   // Cache-first for immutable vendored libraries and icons
   if (url.pathname.startsWith("/static/vendor/") || url.pathname.endsWith(".png") || url.pathname.endsWith(".ico") || url.pathname.endsWith(".svg")) {
     ev.respondWith(
-      caches.match(ev.request).then((cached) => {
+      caches.match(cacheKey).then((cached) => {
         if (cached) return cached;
         return fetch(ev.request).then((res) => {
           if (res.ok && url.origin === self.location.origin) {
             const clone = res.clone();
-            caches.open(CACHE).then((c) => c.put(ev.request, clone));
+            caches.open(CACHE).then((c) => c.put(cacheKey, clone));
           }
           return res;
         });
@@ -36,11 +68,11 @@ self.addEventListener("fetch", (ev) => {
       .then((res) => {
         if (res.ok && url.origin === self.location.origin) {
           const clone = res.clone();
-          caches.open(CACHE).then((c) => c.put(ev.request, clone));
+          caches.open(CACHE).then((c) => c.put(cacheKey, clone));
         }
         return res;
       })
-      .catch(() => caches.match(ev.request))
+      .catch(() => caches.match(cacheKey))
   );
 });
 
@@ -71,11 +103,22 @@ self.addEventListener("message", (ev) => {
 
 self.addEventListener("notificationclick", (ev) => {
   ev.notification.close();
-  const targetUrl = (ev.notification.data && ev.notification.data.url) || "/";
+  const rawUrl = (ev.notification.data && ev.notification.data.url) || "/";
+  let targetUrl = "/";
+  try {
+    const parsed = new URL(String(rawUrl), self.location.origin);
+    if (parsed.origin === self.location.origin) {
+      targetUrl = parsed.pathname + parsed.search + parsed.hash;
+    }
+  } catch {
+    targetUrl = "/";
+  }
   ev.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
       for (const c of clients) {
-        if (c.url.includes(self.location.origin) && "focus" in c) {
+        let sameOrigin = false;
+        try { sameOrigin = new URL(c.url).origin === self.location.origin; } catch {}
+        if (sameOrigin && "focus" in c) {
           if (typeof c.navigate === "function" && targetUrl && !c.url.endsWith(targetUrl)) {
             return c.navigate(targetUrl).then(() => c.focus()).catch(() => c.focus());
           }

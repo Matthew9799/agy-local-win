@@ -1,0 +1,89 @@
+/* Rendered Markdown typography, tables, code blocks, Mermaid & leaked-tool cards */
+.md-body { word-break: break-word; }
+.md-body p { margin: 0 0 10px; }
+.md-body p:last-child { margin-bottom: 0; }
+.md-body h1, .md-body h2, .md-body h3, .md-body h4 { margin: 14px 0 8px; line-height: 1.3; }
+.md-body h1 { font-size: 1.3em; }
+.md-body h2 { font-size: 1.15em; }
+.md-body h3 { font-size: 1.03em; }
+.md-body ul, .md-body ol { margin: 6px 0 10px; padding-left: 22px; }
+.md-body li { margin: 3px 0; }
+.md-body code {
+  font-family: var(--mono);
+  font-size: 0.88em;
+  background: rgba(148, 163, 184, 0.14);
+  padding: 2px 5px;
+  border-radius: 5px;
+}
+.md-body a { color: var(--accent); text-decoration: none; }
+.md-body a:hover { text-decoration: underline; }
+.md-body hr { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
+.md-body blockquote {
+  margin: 10px 0;
+  padding: 8px 14px;
+  border-left: 3px solid var(--accent);
+  background: rgba(96, 165, 250, 0.06);
+  border-radius: 0 8px 8px 0;
+  color: #b7c5db;
+}
+
+.md-table-wrap {
+  margin: 12px 0;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-elev);
+}
+.md-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+.md-table th, .md-table td { padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+.md-table thead th { background: rgba(148, 163, 184, 0.08); font-weight: 600; color: var(--text); white-space: nowrap; }
+.md-table tbody tr:last-child td { border-bottom: none; }
+.md-table tbody tr:hover td { background: rgba(148, 163, 184, 0.04); }
+
+.code-block { margin: 10px 0; border-radius: 10px; border: 1px solid var(--border); background: #080b10; overflow: hidden; }
+.code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--muted);
+  font-family: var(--mono);
+}
+.code-copy { background: transparent; border: 1px solid var(--border); color: var(--text); font-size: 11px; padding: 2px 8px; border-radius: 5px; cursor: pointer; }
+.code-copy:hover { background: var(--bg-hover); }
+.code-block pre { margin: 0; padding: 12px; overflow-x: auto; font-family: var(--mono); font-size: 13px; line-height: 1.45; }
+.code-block pre code { background: none; padding: 0; }
+.code-block pre code.hljs { background: transparent; padding: 0; }
+
+.mermaid-wrap {
+  margin: 10px 0;
+  padding: 12px;
+  border-radius: 10px;
+  background: #0d121c;
+  border: 1px solid var(--border);
+  overflow-x: auto;
+  display: flex;
+  justify-content: center;
+}
+
+.leaked-tool-card {
+  margin: 8px 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  background: rgba(30, 24, 14, 0.55);
+  font-size: 12px;
+}
+.leaked-tool-card summary {
+  cursor: pointer;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  color: #fde68a;
+}
+.leaked-tool-card .tool-pre { margin-top: 6px; max-height: 200px; overflow: auto; }

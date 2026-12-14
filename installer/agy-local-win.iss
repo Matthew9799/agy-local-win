@@ -1,7 +1,7 @@
 [Setup]
 AppId={{8F9C2B3D-4E51-4A10-B7E2-119A6C442001}
 AppName=Antigravity Local
-AppVersion=2.2.11
+AppVersion=2.3.0
 AppPublisher=Antigravity Local
 DefaultDirName={localappdata}\Programs\AgyLocal
 DefaultGroupName=Antigravity Local
@@ -30,6 +30,7 @@ Name: "{localappdata}\AgyLocal\downloads"; Flags: uninsneveruninstall
 Name: "{localappdata}\AgyLocal\engines"; Flags: uninsneveruninstall
 Name: "{localappdata}\AgyLocal\engines\rocm-deps"; Flags: uninsneveruninstall
 Name: "{localappdata}\AgyLocal\logs"; Flags: uninsneveruninstall
+Name: "{localappdata}\AgyLocal\shared"; Flags: uninsneveruninstall
 Name: "{localappdata}\AgyLocal\shared_skills"; Flags: uninsneveruninstall
 
 [Files]

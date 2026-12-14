@@ -57,7 +57,12 @@ pub fn clean_model_display_name(raw: &str) -> String {
         return String::new();
     }
     let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
-    if base.to_lowercase().ends_with(".gguf") && base.len() > 5 {
+    if base.len() > 5
+        && base
+            .get(base.len() - 5..)
+            .map(|s| s.eq_ignore_ascii_case(".gguf"))
+            .unwrap_or(false)
+    {
         base[..base.len() - 5].to_string()
     } else {
         base.to_string()
@@ -301,9 +306,9 @@ impl EngineManager {
             match b_low.as_str() {
                 "rocm" | "hip" => vec![
                     format!("bin-win-rocm-10.0-{}", arch),
-                    format!("bin-win-rocm"),
+                    "bin-win-rocm".to_string(),
                     format!("bin-win-hip-radeon-{}", arch),
-                    format!("bin-win-hip"),
+                    "bin-win-hip".to_string(),
                     format!("bin-win-vulkan-{}", arch),
                     format!("bin-win-cpu-{}", arch),
                 ],
@@ -315,7 +320,7 @@ impl EngineManager {
                 ],
                 "cpu" => vec![
                     format!("bin-win-cpu-{}", arch),
-                    format!("bin-win-cpu"),
+                    "bin-win-cpu".to_string(),
                     format!("bin-win-avx2-{}", arch),
                     format!("bin-win-noavx-{}", arch),
                     format!("bin-win-avx-{}", arch),
@@ -323,7 +328,7 @@ impl EngineManager {
                 ],
                 _ => vec![
                     format!("bin-win-vulkan-{}", arch),
-                    format!("bin-win-rocm"),
+                    "bin-win-rocm".to_string(),
                     format!("bin-win-hip-radeon-{}", arch),
                     format!("bin-win-cpu-{}", arch),
                 ],
@@ -331,7 +336,7 @@ impl EngineManager {
         } else {
             match b_low.as_str() {
                 "rocm" | "hip" => vec![
-                    format!("bin-ubuntu-rocm"),
+                    "bin-ubuntu-rocm".to_string(),
                     format!("bin-ubuntu-vulkan-{}", arch),
                     format!("bin-ubuntu-{}", arch),
                 ],
@@ -356,13 +361,16 @@ impl EngineManager {
             let low = a["name"].as_str().unwrap_or("").to_lowercase();
             let wants_cuda_rt = b_low == "cuda" || b_low == "nvidia";
             let wants_rocm_rt = b_low == "rocm" || b_low == "hip";
-            if is_windows && is_archive(&low) {
-                if (wants_cuda_rt && low.starts_with("cudart-") && low.contains(arch))
-                    || (wants_rocm_rt && (low.contains("hip") || low.contains("rocm") || low.contains("runtime")) && low.contains("win") && low.contains(arch))
-                {
-                    if let Some(u) = a["browser_download_url"].as_str() {
-                        extra_assets.push(u.to_string());
-                    }
+            if is_windows
+                && is_archive(&low)
+                && ((wants_cuda_rt && low.starts_with("cudart-") && low.contains(arch))
+                    || (wants_rocm_rt
+                        && (low.contains("hip") || low.contains("rocm") || low.contains("runtime"))
+                        && low.contains("win")
+                        && low.contains(arch)))
+            {
+                if let Some(u) = a["browser_download_url"].as_str() {
+                    extra_assets.push(u.to_string());
                 }
             }
         }
@@ -810,6 +818,28 @@ impl EngineManager {
         }
     }
 
+    /// Probe `/slots` on the local managed llama-server to detect live `--parallel` slot count.
+    pub async fn probe_live_slot_count(&self) -> Option<usize> {
+        let (host, port) = {
+            let cfg = self.cfg.lock().await;
+            (cfg.llama_host.clone(), cfg.llama_port)
+        };
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(1200))
+            .build()
+            .ok()?;
+        let resp = client
+            .get(format!("http://{}:{}/slots", host, port))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let arr = resp.json::<serde_json::Value>().await.ok()?;
+        arr.as_array().map(|a| a.len().max(1))
+    }
+
     /// Query live context window & KV slots from running llama.cpp server (`/slots`, `/props`).
     pub async fn probe_live_context(&self, base_url_override: Option<&str>, api_key: Option<&str>) -> Option<(u64, u64)> {
         let base = if let Some(u) = base_url_override {
@@ -904,7 +934,7 @@ impl EngineManager {
 
 const REASONING_ORDER: &[&str] = &["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-fn sort_reasoning_levels(levels: &mut Vec<String>) {
+fn sort_reasoning_levels(levels: &mut [String]) {
     levels.sort_by_key(|lvl| {
         REASONING_ORDER
             .iter()

@@ -12,4 +12,5 @@ pub mod optimizer;
 pub mod server;
 pub mod skills;
 pub mod tools;
+pub mod util;
 pub mod win_service;

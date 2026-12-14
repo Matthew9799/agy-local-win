@@ -1,0 +1,117 @@
+/* Design tokens, global resets & Antigravity thin scrollbars */
+:root {
+  --bg: #000000;
+  --bg-elev: #0e0e11;
+  --surface: #0e0e11;
+  --surface-2: rgba(255, 255, 255, 0.05);
+  --bg-card: #151518;
+  --bg-hover: #1d1d22;
+  --border: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text: #f3f4f6;
+  --text-dim: #71717a;
+  --muted: #9ca3af;
+  --danger: #f87171;
+  --accent: #60a5fa;
+  --accent-strong: #3b82f6;
+  --indigo: #818cf8;
+  --green: #34d399;
+  --amber: #fbbf24;
+  --red: #f87171;
+  --radius: 14px;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  max-width: 100vw;
+  height: 100%;
+  overflow-x: hidden;
+  overscroll-behavior: none;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 15px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+.hidden { display: none !important; }
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+.tiny { font-size: 11px; line-height: 1.4; }
+.mono { font-family: var(--mono); }
+.truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.error-text { color: #f87171; font-size: 12.5px; }
+.row-gap-sm { display: flex; align-items: center; gap: 10px; }
+
+/* Antigravity-Style Scrollbars (WebKit + Firefox) */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 3px;
+  transition: background 0.2s ease;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+::-webkit-scrollbar-thumb:active {
+  background: rgba(96, 165, 250, 0.4);
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* Intentional scrollbar hiding in tab bars */
+.settings-tabs,
+.drawer-tabs {
+  scrollbar-width: none;
+}
+.settings-tabs::-webkit-scrollbar,
+.drawer-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+/* Explicit scrollbar rules on primary scroll panes */
+.conv-list,
+.messages {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
+}
+.conv-list::-webkit-scrollbar,
+.messages::-webkit-scrollbar {
+  width: 6px;
+}
+.conv-list::-webkit-scrollbar-track,
+.messages::-webkit-scrollbar-track {
+  background: transparent;
+}
+.conv-list::-webkit-scrollbar-thumb,
+.messages::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 3px;
+  transition: background 0.2s ease;
+}
+.conv-list::-webkit-scrollbar-thumb:hover,
+.messages::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+.conv-list::-webkit-scrollbar-thumb:active,
+.messages::-webkit-scrollbar-thumb:active {
+  background: rgba(96, 165, 250, 0.4);
+}

@@ -1,0 +1,385 @@
+/* Messages stream, user/assistant bubbles, upload badges, inline terminal cards & banners */
+.messages-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.messages {
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overflow-anchor: none;
+  -webkit-overflow-scrolling: touch;
+  padding: 18px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.empty-state {
+  margin: auto;
+  max-width: 560px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 24px 12px;
+}
+.empty-state h2 { margin: 0; font-size: 22px; }
+.empty-state p { margin: 0 0 12px; font-size: 14px; }
+.quick-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.chip {
+  padding: 8px 13px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+}
+.chip:hover { border-color: var(--accent); background: var(--bg-hover); }
+
+.msg-row {
+  max-width: 860px;
+  width: 100%;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.msg-row.user { align-items: flex-end; }
+.msg-bubble.user {
+  background: #17171a;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 18px;
+  padding: 12px 16px;
+  max-width: 82%;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: #f3f4f6;
+  line-height: 1.5;
+}
+.msg-assistant { width: 100%; display: flex; flex-direction: column; gap: 9px; }
+.msg-timeline { width: 100%; display: flex; flex-direction: column; gap: 10px; }
+
+.msg-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+.msg-actions { display: flex; gap: 5px; opacity: 0.72; }
+.msg-row:hover .msg-actions { opacity: 1; }
+.usage-pill {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  background: rgba(148, 163, 184, 0.08);
+  border: 1px solid var(--border);
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+/* Sticky scroll jump button inside messages viewport */
+.jump-bottom {
+  position: absolute;
+  right: 20px;
+  bottom: 14px;
+  z-index: 20;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: rgba(17, 22, 34, 0.92);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(8px);
+}
+.jump-bottom:hover { border-color: var(--accent); background: var(--bg-hover); }
+
+/* Chat message uploaded file cards */
+.user-upload-cards {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-bottom: 6px;
+  max-width: 100%;
+}
+.chat-upload-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(260px, 82vw);
+  padding: 11px 14px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.chat-upload-card:hover {
+  background: rgba(255, 255, 255, 0.085);
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+/* Agent-shared downloadable file cards inside assistant messages */
+.shared-files-tray {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  width: 100%;
+}
+.shared-file-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.shared-file-card:hover {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(96, 165, 250, 0.35);
+}
+.shared-file-main {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+  flex: 1;
+  cursor: pointer;
+}
+.shared-file-thumb {
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+.shared-file-badge {
+  min-width: 40px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.shared-file-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.shared-file-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.shared-file-meta {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-family: var(--mono);
+}
+.shared-file-desc {
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.shared-file-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.shared-file-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+@media (max-width: 560px) {
+  .shared-file-card {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .shared-file-actions {
+    justify-content: flex-end;
+  }
+}
+
+/* Inline slash-command terminal output */
+.slash-output-card {
+  width: 100%;
+  background: #080b10;
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--accent);
+  border-radius: 10px;
+  overflow: hidden;
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+.slash-output-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 11px;
+  background: rgba(96, 165, 250, 0.08);
+  border-bottom: 1px solid var(--border);
+  color: var(--accent);
+  font-weight: 600;
+}
+.slash-output-body {
+  margin: 0;
+  padding: 10px 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text);
+  line-height: 1.48;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.agy-cancelled-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  color: #f87171;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+/* Notifications, queue & anti-loop banners aligned to chat column (860px) */
+.stream-banner {
+  max-width: 860px;
+  width: min(860px, calc(100% - 28px));
+  margin: 0 auto 6px;
+  padding: 6px 12px;
+  border-radius: 12px;
+  background: rgba(17, 24, 39, 0.78);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.stream-banner-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.stream-banner-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.stream-banner-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.stream-eta { font-family: var(--mono); font-size: 11px; color: var(--muted); white-space: nowrap; flex-shrink: 0; }
+.stream-progress-track { width: 100%; height: 5px; border-radius: 999px; background: rgba(148, 163, 184, 0.16); overflow: hidden; }
+.stream-progress-fill { height: 100%; width: 0%; border-radius: 999px; background: linear-gradient(90deg, var(--accent-strong), var(--indigo), #38bdf8); transition: width 0.25s ease; }
+.stream-activity-preview { font-size: 11.5px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-left: 16px; font-family: var(--mono); opacity: 0.9; }
+.stream-thought-peek {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  max-height: 160px;
+  overflow-y: auto;
+  border-radius: 6px;
+  background: rgba(8, 11, 16, 0.65);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.compaction-banner {
+  max-width: 860px;
+  width: min(860px, calc(100% - 28px));
+  margin: 0 auto 6px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  background: rgba(251, 191, 36, 0.13);
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  color: #fde68a;
+  font-size: 12.5px;
+  font-weight: 500;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  overflow: hidden;
+}
+.compaction-banner .stream-banner-top { width: 100%; min-width: 0; }
+.compaction-banner .stream-banner-left { flex: 1; min-width: 0; overflow: hidden; }
+.compaction-progress-track { background: rgba(251, 191, 36, 0.16); }
+.compaction-progress-fill { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+.compaction-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: #fde68a;
+  background: rgba(251, 191, 36, 0.08);
+  border: 1px solid rgba(251, 191, 36, 0.28);
+  border-radius: 8px;
+  padding: 5px 10px;
+}
+
+.pulse-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: pulse 1.2s infinite; }
+.pulse-dot.amber { background: var(--amber); }
+.pulse-dot.red { background: var(--red); }
+.pulse-dot.subtle { width: 7px; height: 7px; background: #94a3b8; box-shadow: none; animation: pulseSubtle 2.4s ease-in-out infinite; }
+
+.loop-banner {
+  max-width: 860px;
+  width: min(860px, calc(100% - 28px));
+  margin: 0 auto 6px;
+  padding: 7px 12px;
+  border-radius: 12px;
+  background: rgba(248, 113, 113, 0.13);
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  color: #fca5a5;
+  font-size: 12.5px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.loop-banner.hidden { display: none; }
+
+.queue-banner {
+  max-width: 860px;
+  width: min(860px, calc(100% - 28px));
+  margin: 0 auto 6px;
+  padding: 6px 12px;
+  border-radius: 12px;
+  background: rgba(129, 140, 248, 0.14);
+  border: 1px solid rgba(129, 140, 248, 0.35);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* Minimalist composer mode: keep generic progress/compaction bars suppressed above composer */
+#stream-banner,
+#compaction-banner {
+  display: none !important;
+}

@@ -165,7 +165,7 @@ fn test_session_prune_removes_revoked_and_stale() {
     // Backdate the live row beyond the 30-day window via a direct connection
     // to the same file (Database owns its conn privately).
     {
-        let conn = rusqlite::Connection::open(&tmp.path().join("test.db")).unwrap();
+        let conn = rusqlite::Connection::open(tmp.path().join("test.db")).unwrap();
         conn.execute("UPDATE sessions SET last_seen = 0 WHERE token_hash = 'hash_live'", []).unwrap();
     }
     db.prune_expired_sessions();

@@ -2,15 +2,31 @@ use flate2::read::ZlibDecoder;
 use regex::Regex;
 use std::io::Read;
 use std::path::Path;
+use std::sync::OnceLock;
+use zip::ZipArchive;
 
-/// Extract plain readable text from uploaded documents (PDF, DOCX, XLSX, PPTX, ODT, or plain text).
+const MAX_XML_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_ZIP_ENTRIES: usize = 4096;
+const MAX_PDF_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_PDF_DECOMPRESSED_STREAM_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Extract plain readable text from uploaded documents (PDF, DOCX, XLSX, PPTX, ODT).
 pub fn extract_document_text(path: &Path, ext: &str, max_chars: usize) -> String {
     let low = ext.trim().trim_start_matches('.').to_lowercase();
     let out = match low.as_str() {
         "pdf" => extract_pdf_text(path, max_chars),
-        "docx" | "odt" => extract_zip_xml_text(path, &["word/document.xml", "word/header", "word/footer", "content.xml"], max_chars),
+        "docx" | "odt" => extract_zip_xml_text(
+            path,
+            &["word/document.xml", "word/header", "word/footer", "content.xml"],
+            max_chars,
+        ),
         "xlsx" => extract_xlsx_text(path, max_chars),
-        "pptx" => extract_zip_xml_text(path, &["ppt/slides/slide", "ppt/notesSlides/notesSlide"], max_chars),
+        "pptx" => extract_zip_xml_text(
+            path,
+            &["ppt/slides/slide", "ppt/notesSlides/notesSlide"],
+            max_chars,
+        ),
         _ => String::new(),
     };
     truncate_chars(out.trim(), max_chars)
@@ -45,9 +61,17 @@ fn unescape_xml(s: &str) -> String {
 }
 
 fn strip_xml_tags(xml: &str) -> String {
-    let re_para = Regex::new(r"(?i)</(?:w:p|w:tr|text:p|a:p|p|row|tr|br|li)>|<w:br[^>]*/?>|<a:br[^>]*/?>").unwrap();
-    let re_tab = Regex::new(r"(?i)<w:tab[^>]*/?>|</(?:w:tc|c|td|th)>").unwrap();
-    let re_tag = Regex::new(r"<[^>]+>").unwrap();
+    static RE_PARA: OnceLock<Regex> = OnceLock::new();
+    static RE_TAB: OnceLock<Regex> = OnceLock::new();
+    static RE_TAG: OnceLock<Regex> = OnceLock::new();
+
+    let re_para = RE_PARA.get_or_init(|| {
+        Regex::new(r"(?i)</(?:w:p|w:tr|text:p|a:p|p|row|tr|br|li)>|<w:br[^>]*/?>|<a:br[^>]*/?>")
+            .unwrap()
+    });
+    let re_tab = RE_TAB
+        .get_or_init(|| Regex::new(r"(?i)<w:tab[^>]*/?>|</(?:w:tc|c|td|th)>").unwrap());
+    let re_tag = RE_TAG.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
 
     let step1 = re_para.replace_all(xml, "\n");
     let step2 = re_tab.replace_all(&step1, "\t");
@@ -64,15 +88,32 @@ fn strip_xml_tags(xml: &str) -> String {
     lines.join("\n")
 }
 
+fn read_zip_string(
+    archive: &mut ZipArchive<std::fs::File>,
+    name: &str,
+    remaining_total: &mut u64,
+) -> Option<String> {
+    if *remaining_total == 0 {
+        return None;
+    }
+    let file = archive.by_name(name).ok()?;
+    let cap = (*remaining_total).min(MAX_XML_ENTRY_BYTES);
+    let mut buf = Vec::new();
+    file.take(cap).read_to_end(&mut buf).ok()?;
+    *remaining_total = remaining_total.saturating_sub(buf.len() as u64);
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 fn extract_zip_xml_text(path: &Path, prefixes: &[&str], max_chars: usize) -> String {
     let Ok(file) = std::fs::File::open(path) else {
         return String::new();
     };
-    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+    let Ok(mut archive) = ZipArchive::new(file) else {
         return String::new();
     };
+    let limit = archive.len().min(MAX_ZIP_ENTRIES);
     let mut names: Vec<String> = Vec::new();
-    for i in 0..archive.len() {
+    for i in 0..limit {
         if let Ok(entry) = archive.by_index(i) {
             let n = entry.name().to_string();
             if prefixes.iter().any(|p| n.starts_with(p)) && n.ends_with(".xml") {
@@ -82,20 +123,18 @@ fn extract_zip_xml_text(path: &Path, prefixes: &[&str], max_chars: usize) -> Str
     }
     names.sort();
 
+    let mut remaining = MAX_ZIP_TOTAL_BYTES;
     let mut chunks = Vec::new();
-    let mut total = 0usize;
+    let mut used = 0usize;
     for name in names {
-        if total >= max_chars {
+        if used >= max_chars {
             break;
         }
-        if let Ok(mut entry) = archive.by_name(&name) {
-            let mut xml = String::new();
-            if entry.read_to_string(&mut xml).is_ok() {
-                let text = strip_xml_tags(&xml);
-                if !text.is_empty() {
-                    total += text.len();
-                    chunks.push(text);
-                }
+        if let Some(xml) = read_zip_string(&mut archive, &name, &mut remaining) {
+            let text = strip_xml_tags(&xml);
+            if !text.is_empty() {
+                used += text.chars().count();
+                chunks.push(text);
             }
         }
     }
@@ -103,27 +142,40 @@ fn extract_zip_xml_text(path: &Path, prefixes: &[&str], max_chars: usize) -> Str
 }
 
 fn extract_xlsx_text(path: &Path, max_chars: usize) -> String {
+    static RE_RPH: OnceLock<Regex> = OnceLock::new();
+    static RE_SI: OnceLock<Regex> = OnceLock::new();
+    static RE_ROW: OnceLock<Regex> = OnceLock::new();
+    static RE_CELL: OnceLock<Regex> = OnceLock::new();
+    static RE_VAL: OnceLock<Regex> = OnceLock::new();
+
     let Ok(file) = std::fs::File::open(path) else {
         return String::new();
     };
-    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+    let Ok(mut archive) = ZipArchive::new(file) else {
         return String::new();
     };
+    let mut remaining = MAX_ZIP_TOTAL_BYTES;
 
-    // Parse sharedStrings.xml first so numeric string references map cleanly
+    let re_rph = RE_RPH.get_or_init(|| Regex::new(r"(?is)<rPh\b[^>]*>.*?</rPh>").unwrap());
+    // Match both `<si>...</si>` and self-closing `<si/>` so shared-string indexes stay aligned.
+    let re_si =
+        RE_SI.get_or_init(|| Regex::new(r"(?s)<si(?:\s[^>]*)?/>|<si[^>]*>(.*?)</si>").unwrap());
+
     let mut shared_strings: Vec<String> = Vec::new();
-    if let Ok(mut ss) = archive.by_name("xl/sharedStrings.xml") {
-        let mut xml = String::new();
-        if ss.read_to_string(&mut xml).is_ok() {
-            let re_si = Regex::new(r"(?s)<si[^>]*>(.*?)</si>").unwrap();
-            for cap in re_si.captures_iter(&xml) {
-                shared_strings.push(strip_xml_tags(&cap[1]));
+    if let Some(xml) = read_zip_string(&mut archive, "xl/sharedStrings.xml", &mut remaining) {
+        let cleaned = re_rph.replace_all(&xml, "");
+        for cap in re_si.captures_iter(&cleaned) {
+            if let Some(inner) = cap.get(1) {
+                shared_strings.push(strip_xml_tags(inner.as_str()));
+            } else {
+                shared_strings.push(String::new());
             }
         }
     }
 
+    let limit = archive.len().min(MAX_ZIP_ENTRIES);
     let mut sheets = Vec::new();
-    for i in 0..archive.len() {
+    for i in 0..limit {
         if let Ok(entry) = archive.by_index(i) {
             let n = entry.name().to_string();
             if n.starts_with("xl/worksheets/sheet") && n.ends_with(".xml") {
@@ -133,27 +185,26 @@ fn extract_xlsx_text(path: &Path, max_chars: usize) -> String {
     }
     sheets.sort();
 
-    let re_row = Regex::new(r"(?s)<row[^>]*>(.*?)</row>").unwrap();
-    let re_cell = Regex::new(r#"(?s)<c([^>]*)>(.*?)</c>"#).unwrap();
-    let re_val = Regex::new(r"(?s)<v[^>]*>(.*?)</v>|<t[^>]*>(.*?)</t>").unwrap();
+    let re_row = RE_ROW.get_or_init(|| Regex::new(r"(?s)<row[^>]*>(.*?)</row>").unwrap());
+    let re_cell = RE_CELL.get_or_init(|| Regex::new(r#"(?s)<c([^>]*)>(.*?)</c>"#).unwrap());
+    let re_val = RE_VAL.get_or_init(|| Regex::new(r"(?s)<v[^>]*>(.*?)</v>|<t[^>]*>(.*?)</t>").unwrap());
 
     let mut output = Vec::new();
+    let mut used = 0usize;
     for sname in sheets {
-        let Ok(mut entry) = archive.by_name(&sname) else {
+        let Some(xml) = read_zip_string(&mut archive, &sname, &mut remaining) else {
             continue;
         };
-        let mut xml = String::new();
-        if entry.read_to_string(&mut xml).is_err() {
-            continue;
-        }
-        output.push(format!("[{}]", sname));
+        let header = format!("[{}]", sname);
+        used += header.chars().count();
+        output.push(header);
         for row_cap in re_row.captures_iter(&xml) {
             let mut vals = Vec::new();
             for cell_cap in re_cell.captures_iter(&row_cap[1]) {
                 let attrs = &cell_cap[1];
-                let inner = &cell_cap[2];
+                let inner = re_rph.replace_all(&cell_cap[2], "");
                 let raw_v = re_val
-                    .captures(inner)
+                    .captures(&inner)
                     .and_then(|c| c.get(1).or_else(|| c.get(2)).map(|m| m.as_str().trim().to_string()))
                     .unwrap_or_default();
                 if attrs.contains(r#"t="s""#) {
@@ -169,10 +220,15 @@ fn extract_xlsx_text(path: &Path, max_chars: usize) -> String {
                 }
             }
             if !vals.is_empty() {
-                output.push(vals.join("\t"));
+                let line = vals.join("\t");
+                used += line.chars().count() + 1;
+                output.push(line);
+                if used >= max_chars {
+                    break;
+                }
             }
         }
-        if output.iter().map(|s| s.len()).sum::<usize>() >= max_chars {
+        if used >= max_chars {
             break;
         }
     }
@@ -181,17 +237,34 @@ fn extract_xlsx_text(path: &Path, max_chars: usize) -> String {
 
 /// Pure-Rust PDF text extractor supporting uncompressed and FlateDecode text streams.
 pub fn extract_pdf_text(path: &Path, max_chars: usize) -> String {
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(f) = std::fs::File::open(path) else {
         return String::new();
     };
+    let Ok(md) = f.metadata() else {
+        return String::new();
+    };
+    if !md.is_file() || md.len() > MAX_PDF_FILE_BYTES {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    if f.take(MAX_PDF_FILE_BYTES + 1).read_to_end(&mut bytes).is_err() {
+        return String::new();
+    }
+    if bytes.len() as u64 > MAX_PDF_FILE_BYTES {
+        return String::new();
+    }
+
     let mut extracted = Vec::new();
+    let mut used = 0usize;
     let mut pos = 0usize;
 
     while let Some(rel_start) = find_subslice(&bytes[pos..], b"stream") {
         let s_idx = pos + rel_start + 6;
         let stream_start = if bytes.get(s_idx..s_idx + 2) == Some(b"\r\n") {
             s_idx + 2
-        } else if bytes.get(s_idx..s_idx + 1) == Some(b"\n") || bytes.get(s_idx..s_idx + 1) == Some(b"\r") {
+        } else if bytes.get(s_idx..s_idx + 1) == Some(b"\n")
+            || bytes.get(s_idx..s_idx + 1) == Some(b"\r")
+        {
             s_idx + 1
         } else {
             pos = s_idx;
@@ -203,10 +276,15 @@ pub fn extract_pdf_text(path: &Path, max_chars: usize) -> String {
         let stream_end = stream_start + rel_end;
         let raw_stream = &bytes[stream_start..stream_end];
 
-        // Try FlateDecode first; fall back to raw stream if not compressed
+        // Try bounded FlateDecode first; fall back to raw stream if not compressed.
         let mut decoded = Vec::new();
-        let mut decoder = ZlibDecoder::new(raw_stream);
-        let content_bytes = if decoder.read_to_end(&mut decoded).is_ok() && !decoded.is_empty() {
+        let decoder = ZlibDecoder::new(raw_stream);
+        let content_bytes = if decoder
+            .take(MAX_PDF_DECOMPRESSED_STREAM_BYTES)
+            .read_to_end(&mut decoded)
+            .is_ok()
+            && !decoded.is_empty()
+        {
             &decoded
         } else {
             raw_stream
@@ -214,16 +292,16 @@ pub fn extract_pdf_text(path: &Path, max_chars: usize) -> String {
 
         let text_chunk = extract_pdf_operators(&String::from_utf8_lossy(content_bytes));
         if !text_chunk.trim().is_empty() {
+            used += text_chunk.chars().count() + 1;
             extracted.push(text_chunk);
         }
-        if extracted.iter().map(|s| s.len()).sum::<usize>() >= max_chars {
+        if used >= max_chars {
             break;
         }
         pos = stream_end + 9;
     }
 
     if extracted.is_empty() {
-        // Fallback: scan readable literal parenthesized strings inside BT..ET blocks
         let lossy = String::from_utf8_lossy(&bytes);
         let fallback = extract_pdf_operators(&lossy);
         if !fallback.trim().is_empty() {
@@ -238,8 +316,10 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn extract_pdf_operators(content: &str) -> String {
-    let re_bt = Regex::new(r"(?s)BT(.*?)ET").unwrap();
-    let re_str = Regex::new(r"\(((?:\\.|[^\\)])*)\)").unwrap();
+    static RE_BT: OnceLock<Regex> = OnceLock::new();
+    static RE_STR: OnceLock<Regex> = OnceLock::new();
+    let re_bt = RE_BT.get_or_init(|| Regex::new(r"(?s)BT(.*?)ET").unwrap());
+    let re_str = RE_STR.get_or_init(|| Regex::new(r"\(((?:\\.|[^\\)])*)\)").unwrap());
     let mut lines = Vec::new();
 
     for cap in re_bt.captures_iter(content) {

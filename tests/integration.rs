@@ -16,7 +16,7 @@ use agy_local_win::{
     skills,
     tools::{
         detect_leaked_tool_call, execute_tool, finalize_steps, format_plan_status,
-        is_spurious_cancel_chunk, normalize_steps, reconcile_plan, PlanStep, ShellPool,
+        is_spurious_cancel_chunk, normalize_steps, reconcile_plan, ShellPool,
     },
 };
 use axum::{
@@ -75,8 +75,10 @@ fn test_rdna35_optimizer_and_default_lazy_idle_config() {
     assert!(!args.contains(&"--no-mmap".to_string()));
     assert!(args.contains(&"--split-mode".to_string()));
 
-    let mut cpu_eng = EngineConfig::default();
-    cpu_eng.no_mmap = false;
+    let cpu_eng = EngineConfig {
+        no_mmap: false,
+        ..EngineConfig::default()
+    };
     let cpu_args = EngineManager::build_server_args(&cpu_eng, "127.0.0.1", 8081);
     assert!(!cpu_args.contains(&"--load-mode".to_string()));
 
@@ -126,7 +128,8 @@ fn test_reasoning_template_parser_and_tool_helpers() {
 
     finalize_steps(&mut norm, false);
     assert_eq!(norm[0].status, "done");
-    assert_eq!(norm[1].status, "done");
+    assert_eq!(norm[1].status, "pending");
+    assert_eq!(norm[2].status, "done");
 
     let leaked = "Checking file\n<function=view_file><parameter=path>src/main.rs</parameter></function>";
     let fn_name = detect_leaked_tool_call(leaked).unwrap();
@@ -619,8 +622,10 @@ async fn test_model_path_stripping_server_probing_and_llm_sidebar_summary() {
         "Qwen3-30B-A3B-UD-IQ4_XS"
     );
 
-    let mut ec = EngineConfig::default();
-    ec.model_path = r"C:\Users\Matt\.agy-local-win\models\Qwen3.5-35B-A3B-Q4_K_M.gguf".to_string();
+    let ec = EngineConfig {
+        model_path: r"C:\Users\Matt\.agy-local-win\models\Qwen3.5-35B-A3B-Q4_K_M.gguf".to_string(),
+        ..EngineConfig::default()
+    };
     let args = EngineManager::build_server_args(&ec, "127.0.0.1", 8080);
     let alias_pos = args.iter().position(|a| a == "--alias").expect("--alias flag should be added");
     assert_eq!(args[alias_pos + 1], "Qwen3.5-35B-A3B-Q4_K_M");
@@ -650,9 +655,9 @@ async fn test_model_path_stripping_server_probing_and_llm_sidebar_summary() {
         }))
         .route("/v1/chat/completions", post(|Json(req): Json<Value>| async move {
             let sys = req["messages"][0]["content"].as_str().unwrap_or("");
-            if sys.contains("naming a new chat") {
+            if sys.contains("valid JSON object") || sys.contains("Generate ONE confident") {
                 Json(json!({
-                    "choices": [{"message": {"content": r#"{"title": "Rocket Telemetry Fix", "summary": "Investigating serial baud rate drift in telemetry parser"}"#}}]
+                    "choices": [{"message": {"content": r#"{"title": "Rocket Telemetry Fix"}"#}}]
                 })).into_response()
             } else if !req["stream"].as_bool().unwrap_or(false) {
                 Json(json!({
@@ -787,10 +792,23 @@ async fn test_model_path_stripping_server_probing_and_llm_sidebar_summary() {
         .await
         .unwrap();
     let sse_text = String::from_utf8_lossy(&axum::body::to_bytes(chat_resp.into_body(), 512 * 1024).await.unwrap()).to_string();
-    assert!(sse_text.contains("Rocket Telemetry Fix"), "missing LLM title event: {}", sse_text);
+    assert!(sse_text.contains("Check the UART divider configuration."), "missing streamed text: {}", sse_text);
 
-    // Wait briefly for post-turn background summary task, and also verify explicit /summary endpoint
+    // Wait briefly for post-turn out-of-band JSON title + inline summary, then verify GET & explicit /summary endpoint
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/conversations/{}", cid))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let get_v: Value = serde_json::from_slice(&axum::body::to_bytes(get_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(get_v["conversation"]["title"], "Rocket Telemetry Fix");
     let sum_resp = app
         .clone()
         .oneshot(
@@ -883,168 +901,83 @@ fn test_stream_meta_parser_and_title_helpers() {
 }
 
 #[test]
-fn test_reconcile_plan_locks_rows_and_rejects_bulk_close_out_v2_2_4() {
-    let existing = normalize_steps(&json!([
-        {"title": "Inspect Repositories", "status": "done"},
-        {"title": "Port Backend Features", "status": "done"},
-        {"title": "Run Test Suites", "status": "in_progress"},
-        {"title": "Build And Verify Release", "status": "pending"},
-        {"title": "Tag Updated Release", "status": "pending"}
-    ]));
+fn test_plan_steps_crud_operations_v5_3_0_and_v5_4_1() {
+    use agy_local_win::tools::{
+        apply_step_operations, auto_start_next_pending_step, format_plan_sync_reminder,
+        parse_step_operations,
+    };
 
-    // First call (empty existing) declares the plan verbatim
-    let (declared, note) = reconcile_plan(&[], &existing);
-    assert_eq!(declared.len(), 5);
-    assert!(note.is_none());
+    // Full-card replacement via index-less operations / legacy `steps`
+    let ops = parse_step_operations(&json!({
+        "steps": [
+            {"title": "Survey Changes", "status": "done"},
+            {"title": "Apply Fixes", "status": "in_progress"},
+            {"title": "Run Test Suites", "status": "pending"}
+        ]
+    }));
+    let (rows, note) = apply_step_operations(&[], &ops);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1].status, "in_progress");
+    assert!(note.is_some());
 
-    // Partial status flip (single row) must not erase other rows
-    let (merged, _n) = reconcile_plan(&existing, &normalize_steps(&json!([
-        {"title": "Run Test Suites", "status": "done"}
-    ])));
-    assert_eq!(merged.len(), 5, "partial flip must preserve all rows");
-    let idx = merged.iter().position(|s| s.title == "Run Test Suites").unwrap();
-    assert_eq!(merged[idx].status, "done");
+    // 1-based update + add at middle + delete + 0-based guard
+    let ops2 = parse_step_operations(&json!({
+        "operations": [
+            {"op": "update", "index": 2, "status": "done"},
+            {"op": "add", "index": 3, "title": "Update Docs", "status": "in_progress"},
+            {"op": "delete", "index": 4}
+        ]
+    }));
+    let (rows2, _note) = apply_step_operations(&rows, &ops2);
+    assert_eq!(rows2.len(), 3);
+    assert_eq!(rows2[1].status, "done");
+    assert_eq!(rows2[2].title, "Update Docs");
+    assert_eq!(rows2[2].status, "in_progress");
 
-    // Reordered incoming rows are re-anchored to their existing positions
-    let (reordered, _n) = reconcile_plan(&merged, &normalize_steps(&json!([
-        {"title": "Tag Updated Release", "status": "in_progress"},
-        {"title": "Run Test Suites", "status": "done"}
-    ])));
-    assert_eq!(reordered.len(), 5);
-    let pos_tag = reordered.iter().position(|s| s.title == "Tag Updated Release").unwrap();
-    let pos_test = reordered.iter().position(|s| s.title == "Run Test Suites").unwrap();
-    assert_eq!(reordered[pos_test].status, "done");
-    assert_eq!(reordered[pos_tag].status, "in_progress");
-    assert_eq!(pos_tag, reordered.len() - 1, "row must stay anchored at its original slot");
+    // 0-based index is rejected with helpful note
+    let bad = parse_step_operations(&json!({
+        "operations": [{"op": "update", "index": 0, "status": "done"}]
+    }));
+    let (_unchanged, err_note) = apply_step_operations(&rows2, &bad);
+    assert!(err_note.unwrap_or_default().contains(">= 1"));
 
-    // Exactly one in_progress at a time: marking another active flips the previous
-    let (dual, _n) = reconcile_plan(&reordered, &normalize_steps(&json!([
-        {"title": "Build And Verify Release", "status": "in_progress"}
-    ])));
-    let active: Vec<&PlanStep> = dual.iter().filter(|s| s.status == "in_progress").collect();
-    assert_eq!(active.len(), 1, "reconcile must not leave two active rows");
-    assert_eq!(active[0].title, "Build And Verify Release");
+    // Backward activation: marking an earlier row `in_progress` demotes the later active row
+    let backward = parse_step_operations(&json!({
+        "operations": [{"op": "update", "index": 1, "status": "in_progress"}]
+    }));
+    let (rows3, _) = apply_step_operations(&rows2, &backward);
+    assert_eq!(rows3[0].status, "in_progress");
+    assert_eq!(rows3[2].status, "pending");
+    assert_eq!(rows3.iter().filter(|s| s.status == "in_progress").count(), 1);
 
-    // Fuzzy title rewording matches the same row; the locked title is kept
-    let (fuzzy, _n) = reconcile_plan(&dual, &normalize_steps(&json!([
-        {"title": "build verify release", "status": "done"}
-    ])));
-    assert_eq!(fuzzy.len(), 5, "fuzzy match must not duplicate a row");
-    let fidx = fuzzy.iter().position(|s| s.title == "Build And Verify Release").unwrap();
-    assert_eq!(fuzzy[fidx].status, "done");
+    // Single index-less update matching existing title updates just that row (no full wipe)
+    let title_ops = parse_step_operations(&json!({
+        "operations": [{"op": "update", "title": "Update Docs", "status": "skipped"}]
+    }));
+    let (rows4, _) = apply_step_operations(&rows3, &title_ops);
+    assert_eq!(rows4.len(), 3);
+    assert_eq!(rows4[2].status, "skipped");
 
-    // A brand-new unrelated row is folded, never appended: the card stays locked
-    let (grown, note) = reconcile_plan(&fuzzy, &normalize_steps(&json!([
-        {"title": "Build And Verify Release", "status": "done"},
-        {"title": "Zebra Quantum Flurb", "status": "pending"}
-    ])));
-    assert_eq!(grown.len(), 5, "the card must never grow beyond its declared rows");
-    let note = note.expect("growth attempt must be reported");
-    assert!(note.contains("locked"), "{note}");
-    assert!(note.contains("Zebra Quantum Flurb"), "{note}");
+    // Auto-start next pending step reports 1-based index and title
+    let finish_plan = parse_step_operations(&json!({
+        "operations": [
+            {"op": "update", "index": 1, "status": "done"},
+            {"op": "update", "index": 2, "status": "pending"}
+        ]
+    }));
+    let (rows5, _) = apply_step_operations(&rows4, &finish_plan);
+    let (auto_rows, started) = auto_start_next_pending_step(&rows5);
+    assert_eq!(started, Some((2, "Apply Fixes".to_string())));
+    assert_eq!(auto_rows[1].status, "in_progress");
 
-    // Bulk close-out (the \"marked them all done at the end\" pattern) is rejected
-    let open_plan = normalize_steps(&json!([
-        {"title": "Survey Changes", "status": "done"},
-        {"title": "Apply Fixes", "status": "in_progress"},
-        {"title": "Run Test Suites", "status": "pending"},
-        {"title": "Ship Release Notes", "status": "pending"}
-    ]));
-    let (rejected, note) = reconcile_plan(&open_plan, &normalize_steps(&json!([
-        {"title": "Apply Fixes", "status": "done"},
-        {"title": "Run Test Suites", "status": "done"}
-    ])));
-    assert_eq!(rejected, open_plan, "bulk close-out must be rejected outright");
-    let note = note.expect("rejection must be explained");
-    assert!(note.contains("Bulk close-out rejected"), "{note}");
+    // Mid-turn plan sync reminder triggers only once stale_turns >= 3
+    assert!(format_plan_sync_reminder(&auto_rows, 2).is_none());
+    let nudge = format_plan_sync_reminder(&auto_rows, 3).expect("nudge expected at 3 stale turns");
+    assert!(nudge.contains("Step 2/3") && nudge.contains("Apply Fixes"), "{nudge}");
 
-    // Empty-payload guards
-    assert_eq!(reconcile_plan(&[], &existing).0.len(), 5);
-    assert_eq!(reconcile_plan(&existing, &[]).0.len(), 5);
-}
-
-// ---------- v2.2.7 regression: the card-oscillation bug ----------
-//
-// The old overlap rule counted stopwords/generic words, so two DIFFERENT
-// locked rows matched ("Implement Web Detection And Restart" vs "Add Web
-// Banner And Hidden Restart" shared and/web/restart -> >=50%). A full-card
-// payload then folded row N+1 into row N and clobbered its status, so the
-// visible table oscillated done -> in_progress -> pending across turns and
-// the guard rejected legitimate writes against the corrupted state.
-
-#[test]
-fn test_reconcile_similar_but_distinct_rows_never_cross_write_v2_2_7() {
-    let existing = normalize_steps(&json!([
-        {"title": "Map Streaming And Banner Architecture", "status": "done"},
-        {"title": "Implement Web Detection And Restart", "status": "in_progress"},
-        {"title": "Add Web Banner And Hidden Restart", "status": "pending"},
-        {"title": "Port Feature To Windows Repo", "status": "pending"}
-    ]));
-    // Full-card payload flipping row 2 done and row 3 in_progress (the exact
-    // cadence that used to clobber row 2 back to in_progress).
-    let incoming = normalize_steps(&json!([
-        {"title": "Map Streaming And Banner Architecture", "status": "done"},
-        {"title": "Implement Web Detection And Restart", "status": "done"},
-        {"title": "Add Web Banner And Hidden Restart", "status": "in_progress"},
-        {"title": "Port Feature To Windows Repo", "status": "pending"}
-    ]));
-    let (rows, note) = reconcile_plan(&existing, &incoming);
-    let r2 = rows.iter().position(|s| s.title == "Implement Web Detection And Restart").unwrap();
-    let r3 = rows.iter().position(|s| s.title == "Add Web Banner And Hidden Restart").unwrap();
-    assert_eq!(rows[r2].status, "done", "row 2 flip must stick");
-    assert_eq!(rows[r3].status, "in_progress", "row 3 flip must stick");
-    let active: Vec<&PlanStep> = rows.iter().filter(|s| s.status == "in_progress").collect();
-    assert_eq!(active.len(), 1, "exactly one active row after the flip");
-    assert!(note.is_none(), "legitimate cadence must not be flagged: {note:?}");
-}
-
-#[test]
-fn test_reconcile_first_claim_wins_on_duplicate_resolution_v2_2_7() {
-    // Two incoming rows that both resolve to the same locked row: only the
-    // first may write it, so the second cannot clobber the first's status.
-    let existing = normalize_steps(&json!([
-        {"title": "Run Test Suites", "status": "pending"},
-        {"title": "Ship Release Notes", "status": "pending"}
-    ]));
-    let incoming = normalize_steps(&json!([
-        {"title": "Run Test Suites", "status": "done"},
-        {"title": "run tests suite", "status": "pending"}
-    ]));
-    let (rows, _note) = reconcile_plan(&existing, &incoming);
-    let idx = rows.iter().position(|s| s.title == "Run Test Suites").unwrap();
-    assert_eq!(rows[idx].status, "done", "first claim must win");
-}
-
-#[test]
-fn test_reconcile_terminal_status_is_monotonic_v2_2_7() {
-    // v2.2.7: a stale full-card payload must never demote a finished row.
-    // The model resends the whole plan from memory and can carry an outdated
-    // status for an already-done row; writing it back is what made the card
-    // oscillate done -> pending -> done across turns.
-    let existing = normalize_steps(&json!([
-        {"title": "Survey Changes", "status": "done"},
-        {"title": "Apply Fixes", "status": "done"},
-        {"title": "Run Test Suites", "status": "in_progress"},
-        {"title": "Ship Release Notes", "status": "pending"}
-    ]));
-    // Stale full card: rows 0-1 forgotten back to pending, row 2 active.
-    let incoming = normalize_steps(&json!([
-        {"title": "Survey Changes", "status": "pending"},
-        {"title": "Apply Fixes", "status": "pending"},
-        {"title": "Run Test Suites", "status": "in_progress"},
-        {"title": "Ship Release Notes", "status": "pending"}
-    ]));
-    let (rows, _note) = reconcile_plan(&existing, &incoming);
-    let s0 = rows.iter().position(|s| s.title == "Survey Changes").unwrap();
-    let s1 = rows.iter().position(|s| s.title == "Apply Fixes").unwrap();
-    assert_eq!(rows[s0].status, "done", "done must never regress to pending");
-    assert_eq!(rows[s1].status, "done", "done must never regress to pending");
-    // skipped -> done is the one permitted promotion.
-    let (rows2, _note) = reconcile_plan(
-        &normalize_steps(&json!([{"title": "Optional Stage", "status": "skipped"}])),
-        &normalize_steps(&json!([{"title": "Optional Stage", "status": "done"}])),
-    );
-    assert_eq!(rows2[0].status, "done", "skipped may promote to done");
+    // Empty-payload guards on legacy reconcile_plan shim
+    assert_eq!(reconcile_plan(&[], &rows).0.len(), 3);
+    assert_eq!(reconcile_plan(&rows, &[]).0.len(), 3);
 }
 
 #[test]
@@ -1064,7 +997,7 @@ fn test_format_plan_status_reports_authoritative_state_v2_2_4() {
     assert!(out.contains("1. Survey Changes [x] done"), "{out}");
     assert!(out.contains("2. Apply Fixes [>] in_progress"), "{out}");
     assert!(out.contains("4. Ship Release Notes [-] skipped"), "{out}");
-    assert!(out.contains("persisted and locked"), "{out}");
+    assert!(out.contains("1-based indexes") && out.contains("fully editable"), "{out}");
 }
 
 #[test]
@@ -1267,8 +1200,11 @@ fn test_approval_default_false_and_migration_v2_1_0() {
     assert_eq!(forked.review_file_edits, conv2.review_file_edits);
 }
 
+static TEST_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn test_files_api_confined_and_approval_roundtrip_v2_1_0() {
+    let _env_guard = TEST_ENV_LOCK.lock().await;
     // M3 hermetic hygiene: clear AGY_* env pollution so confinement/cookie behavior
     // is deterministic regardless of the developer shell (web TestEnv parity).
     for (k, _) in std::env::vars().collect::<Vec<_>>() {
@@ -1689,6 +1625,7 @@ fn test_cold_resume_cap_user_preference_pass_keeps_older_user_messages_v2_2_11()
 
 #[tokio::test]
 async fn test_file_backups_ops_api_and_lifecycle_v2_2_2() {
+    let _env_guard = TEST_ENV_LOCK.lock().await;
     // Hermetic: backups_root() honors AGY_DATA_DIR; pin it to this test's temp dir.
     std::env::remove_var("AGY_WEB_DB_PATH");
     let tmp = TempDir::new().unwrap();
@@ -2365,7 +2302,8 @@ async fn test_chat_visibility_block_present_in_turn_prompt_v2_2_8() {
     assert!(prompt.contains("<epistemic_hygiene>"), "epistemic_hygiene must remain");
     assert!(prompt.contains("<plan_guidance>"), "plan_guidance must remain");
     assert!(prompt.contains("<section_formatting>"), "section_formatting must remain");
-    assert!(prompt.contains("<conversation_title>"), "conversation_title must remain");
+    assert!(prompt.contains("<output_hygiene>"), "output_hygiene must replace legacy conversation_title block");
+    assert!(!prompt.contains("<conversation_title>"), "legacy conversation_title block must be removed");
 }
 
 // ---------------------------------------------------------------------------
@@ -2382,17 +2320,19 @@ async fn test_chat_visibility_block_present_in_turn_prompt_v2_2_8() {
 
 #[test]
 fn test_notify_turn_done_dedupes_when_push_subscribed_v2_2_9() {
+    let core_js = std::fs::read_to_string("static/js/core.js").unwrap();
+    let auth_js = std::fs::read_to_string("static/js/auth.js").unwrap();
     let app_js = std::fs::read_to_string("static/app.js").unwrap();
 
     // The guard itself: notifyTurnDone must bail before constructing any
     // Notification while a push subscription is registered.
-    let fn_start = app_js
+    let fn_start = core_js
         .find("function notifyTurnDone(preview)")
-        .expect("notifyTurnDone must exist");
-    let guard_at = app_js[fn_start..]
+        .expect("notifyTurnDone must exist in static/js/core.js");
+    let guard_at = core_js[fn_start..]
         .find("if (state.pushSubscribed) return;")
         .expect("notifyTurnDone must skip constructor notifications when push is subscribed");
-    let ctor_at = app_js[fn_start..]
+    let ctor_at = core_js[fn_start..]
         .find("new Notification(")
         .expect("notifyTurnDone must keep the local-only constructor fallback");
     assert!(
@@ -2402,20 +2342,20 @@ fn test_notify_turn_done_dedupes_when_push_subscribed_v2_2_9() {
 
     // The fallback shares the server's tag namespace so a late Web Push
     // (tag "turn-<cid>") REPLACES it instead of stacking a second banner.
-    let tail = &app_js[fn_start..fn_start + 2000];
+    let tail = &core_js[fn_start..(fn_start + 2000).min(core_js.len())];
     assert!(
         tail.contains("tag: `turn-${state.activeConvId || \"local\"}`"),
         "local-only fallback notification must carry the server turn tag"
     );
 
     // The subscription flag is tracked in state and refreshed at boot.
-    assert!(app_js.contains("pushSubscribed: false"), "state must track pushSubscribed");
+    assert!(core_js.contains("pushSubscribed: false"), "state must track pushSubscribed");
     assert!(
-        app_js.contains("state.pushSubscribed = subscribed;"),
+        auth_js.contains("state.pushSubscribed = subscribed;"),
         "syncPushUiState must record the subscription state"
     );
     assert!(
-        app_js.contains("async function refreshPushSubscriptionState()"),
+        auth_js.contains("async function refreshPushSubscriptionState()"),
         "a lightweight subscription refresh helper must exist"
     );
     assert!(
@@ -2425,15 +2365,54 @@ fn test_notify_turn_done_dedupes_when_push_subscribed_v2_2_9() {
 }
 
 #[test]
-fn test_static_assets_cache_bumped_v74_v2_2_10() {
+fn test_static_assets_cache_bumped_v82_modular() {
     let html = std::fs::read_to_string("static/index.html").unwrap();
     let sw = std::fs::read_to_string("static/sw.js").unwrap();
 
-    assert!(html.contains("href=\"/static/styles.css?v=74\""), "index.html must reference styles.css?v=74");
-    assert!(html.contains("src=\"/static/app.js?v=74\""), "index.html must reference app.js?v=74");
-    assert!(sw.contains("const CACHE = \"agy-local-v74\""), "sw.js CACHE must be v74");
-    assert!(sw.contains("\"/static/styles.css?v=74\""), "sw.js SHELL must pin styles.css?v=74");
-    assert!(sw.contains("\"/static/app.js?v=74\""), "sw.js SHELL must pin app.js?v=74");
+    assert!(sw.contains("const CACHE = \"agy-local-v82\""), "sw.js CACHE must be v82");
+    for css in [
+        "tokens",
+        "primitives",
+        "layout",
+        "chat",
+        "markdown",
+        "activity",
+        "composer",
+        "drawer",
+        "modals",
+        "responsive",
+    ] {
+        let needle = format!("/static/css/{css}.css?v=82");
+        assert!(html.contains(&needle), "index.html must reference {needle}");
+        assert!(sw.contains(&needle), "sw.js SHELL must pin {needle}");
+    }
+    for js_mod in [
+        "core",
+        "markdown",
+        "auth",
+        "context-pill",
+        "models",
+        "conversations",
+        "attachments",
+        "tools-ui",
+        "messages",
+        "streaming",
+        "composer",
+        "drawers",
+        "subagents",
+        "workflows",
+        "settings",
+        "desktop-engine",
+    ] {
+        let needle = format!("/static/js/{js_mod}.js?v=82");
+        assert!(html.contains(&needle), "index.html must reference {needle}");
+        assert!(sw.contains(&needle), "sw.js SHELL must pin {needle}");
+    }
+    assert!(html.contains("src=\"/static/app.js?v=82\""), "index.html must reference app.js?v=82");
+    assert!(sw.contains("\"/static/app.js?v=82\""), "sw.js SHELL must pin app.js?v=82");
+    assert!(html.contains("id=\"desktop-engine-block\""), "Win desktop engine block must be preserved");
+    assert!(html.contains("id=\"conn-probed-models\""), "Win probed model pills container must be preserved");
+    assert!(html.contains("id=\"btn-open-model-manager\""), "Win model manager button must be preserved");
 }
 
 // ---------------------------------------------------------------------------
@@ -2491,8 +2470,8 @@ fn test_auto_start_prompt_and_schema_mention_v2_2_10() {
         runtime.build_turn_system_prompt(&conv, std::path::Path::new("/tmp"), false),
     );
     assert!(
-        prompt.contains("auto-starts the first step for you"),
-        "plan_guidance must tell the model the tool auto-starts the first step"
+        prompt.contains("automatically starts the next `pending` step as `in_progress`"),
+        "plan_guidance must tell the model update_steps auto-starts the next pending step"
     );
 
     let defs = agy_local_win::tools::openai_tool_definitions();
@@ -2504,59 +2483,61 @@ fn test_auto_start_prompt_and_schema_mention_v2_2_10() {
         upd["function"]["description"]
             .as_str()
             .unwrap_or("")
-            .contains("automatically flipped to `in_progress`"),
+            .contains("automatically starts the next `pending` step as `in_progress`"),
         "update_steps schema must document the auto-start behaviour"
     );
 }
 
 #[test]
 fn test_file_changes_card_state_persistence_v2_2_10() {
-    let app_js = std::fs::read_to_string("static/app.js").unwrap();
+    let tools_ui_js = std::fs::read_to_string("static/js/tools-ui.js").unwrap();
+    let messages_js = std::fs::read_to_string("static/js/messages.js").unwrap();
+    let streaming_js = std::fs::read_to_string("static/js/streaming.js").unwrap();
 
     // The card builder accepts per-chat/per-message opts and restores state.
     assert!(
-        app_js.contains("function fcStateKey(cid, msgId)"),
+        tools_ui_js.contains("function fcStateKey(cid, msgId)"),
         "fcStateKey helper must exist"
     );
     assert!(
-        app_js.contains("function fcCardCollapsed(cid, msgId)"),
+        tools_ui_js.contains("function fcCardCollapsed(cid, msgId)"),
         "fcCardCollapsed helper must exist"
     );
     assert!(
-        app_js.contains("agy_fc_"),
+        tools_ui_js.contains("agy_fc_"),
         "the localStorage key namespace must be agy_fc_<cid>_<msgId>"
     );
     assert!(
-        app_js.contains("buildFileChangesCardEl(fcSeg, opts = {})"),
+        tools_ui_js.contains("buildFileChangesCardEl(fcSeg, opts = {})"),
         "buildFileChangesCardEl must accept opts"
     );
     assert!(
-        app_js.contains("if (fcCardCollapsed(fcCid, fcMsgId)) card.classList.add(\"is-collapsed\");"),
+        tools_ui_js.contains("if (fcCardCollapsed(fcCid, fcMsgId)) card.classList.add(\"is-collapsed\");"),
         "the card must restore the persisted collapsed state on build"
     );
     assert!(
-        app_js.contains("fcCardSetCollapsed(fcCid, fcMsgId, nowCollapsed);"),
+        tools_ui_js.contains("fcCardSetCollapsed(fcCid, fcMsgId, nowCollapsed);"),
         "toggling must persist the new choice"
     );
 
     // Both call sites pass the per-chat identity.
     assert!(
-        app_js.contains("buildFileChangesCardEl(latestFileChanges, { cid: state.activeConvId, msgId: m.id || \"\" });") ||
-        app_js.contains("buildFileChangesCardEl(latestFileChanges, { cid: state.activeConvId, msgId: m.id || \"\" }));"),
+        messages_js.contains("buildFileChangesCardEl(latestFileChanges, { cid: state.activeConvId, msgId: m.id || \"\" });")
+            || messages_js.contains("buildFileChangesCardEl(latestFileChanges, { cid: state.activeConvId, msgId: m.id || \"\" }));"),
         "the persisted re-render must pass cid+msgId"
     );
     assert!(
-        app_js.contains("buildFileChangesCardEl(fcSeg, { cid: state.activeConvId, msgId: asstMsg.id || \"\" });"),
+        streaming_js.contains("buildFileChangesCardEl(fcSeg, { cid: state.activeConvId, msgId: asstMsg.id || \"\" });"),
         "the live SSE handler must pass cid+msgId"
     );
 
     // The live handler must not re-open a collapsed card when replacing it.
     assert!(
-        app_js.contains("const prev = wrapEl.querySelector(\":scope > .fc-card.is-collapsed\");"),
+        streaming_js.contains("const prev = wrapEl.querySelector(\":scope > .fc-card.is-collapsed\");"),
         "the live handler must carry the collapsed state across replacements"
     );
     assert!(
-        app_js.contains("if (prev) fresh.classList.add(\"is-collapsed\");"),
+        streaming_js.contains("if (prev) fresh.classList.add(\"is-collapsed\");"),
         "the replacement card must inherit the collapsed state"
     );
 }

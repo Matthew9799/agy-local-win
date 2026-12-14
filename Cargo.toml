@@ -1,6 +1,6 @@
 [package]
 name = "agy-local-win"
-version = "2.2.14"
+version = "2.3.0"
 edition = "2021"
 description = "Self-contained standalone Rust Windows desktop app & service for local LLM inference (llama.cpp RDNA 3.5 / Vulkan / ROCm) with 1:1 Antigravity Local v4.2 UI parity"
 license = "LicenseRef-Proprietary"
@@ -30,7 +30,7 @@ hex = "0.4"
 mime_guess = "2.0"
 regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 rust-embed = "8.5"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -39,12 +39,15 @@ similar = "2.6"
 sysinfo = "0.32"
 tokio = { version = "1.40", features = ["full"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["cors", "trace"] }
+tower-http = { version = "0.6", features = ["compression-gzip", "cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.10", features = ["v4"] }
 walkdir = "2.5"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"
@@ -57,6 +60,8 @@ winresource = "0.1"
 
 [dev-dependencies]
 tempfile = "3.13"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
 
 [profile.release]
 opt-level = 3

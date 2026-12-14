@@ -1,0 +1,93 @@
+/* Responsive breakpoints & iOS PWA safe-area guards (loaded last) */
+@media (max-width: 900px) {
+  .mobile-only { display: inline-flex; }
+  .desktop-only { display: none; }
+  /* Prevent iOS Safari auto-zoom on focus (requires >= 16px font-size) */
+  textarea, input[type="text"], input[type="password"], input[type="search"], select {
+    font-size: 16px !important;
+  }
+  .sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    transform: translateX(-100%);
+    transition: transform 0.2s ease;
+    width: min(86vw, 320px) !important;
+    max-width: none;
+  }
+  .sidebar.open { transform: translateX(0); }
+  .sidebar-resizer { display: none; }
+  .sidebar-header { padding-top: calc(12px + env(safe-area-inset-top)); }
+  .topbar {
+    padding: calc(8px + env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) 8px max(8px, env(safe-area-inset-left));
+    gap: 6px;
+  }
+  .topbar-actions { gap: 3px; }
+  .topbar-actions .btn-sm { padding: 5px 6px; font-size: 13px; min-width: 30px; height: 32px; }
+  .topbar-actions .icon-btn, .topbar-left .icon-btn { width: 32px; height: 32px; font-size: 14px; }
+  .status-primary { font-size: 12.5px; }
+  .status-secondary { font-size: 10.5px; }
+  .tools-drawer { position: fixed; inset: 0; width: 100%; max-width: 100vw; z-index: 40; }
+  .drawer-tabs { padding-top: calc(8px + env(safe-area-inset-top)); overflow-x: auto; }
+  .messages { padding: 12px 10px; }
+  .msg-bubble.user { max-width: 92%; }
+  .composer {
+    padding: 8px max(10px, env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
+  }
+  .composer-box { gap: 5px; padding: 6px 8px; }
+  .ctx-meter { min-width: 110px; }
+  .conv-item .conv-actions { display: inline-flex; opacity: 1; position: static; transform: none; background: transparent; border: none; padding: 0; }
+  .conv-actions { opacity: 1; }
+  .stream-banner,
+  .queue-banner,
+  .compaction-banner,
+  .loop-banner,
+  .approval-dock {
+    width: min(860px, calc(100% - 20px));
+  }
+}
+
+@media (max-width: 720px) {
+  .topbar .status-cluster { display: none !important; }
+  .agent-card > summary { padding: 9px 11px; gap: 7px; }
+  .agent-card-name { flex-shrink: 1; }
+  .agent-card-sub { display: none; }
+  .agent-card-meta { display: none; }
+  .agent-card-body { padding: 10px 12px 12px 14px; }
+  .live-agents-chip { padding: 4px 7px; font-size: 11px; gap: 5px; }
+  .live-agents-chip .live-agents-word { display: none; }
+  .role-grid { grid-template-columns: 1fr; }
+}
+
+@media (min-width: 768px) {
+  .ms-overlay { align-items: center; }
+  .ms-sheet {
+    border-radius: 20px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+    padding-bottom: 16px;
+  }
+}
+
+@media (min-width: 780px) {
+  .dr-overlay { align-items: center; padding: 20px; }
+  .dr-sheet { height: 86dvh; border-radius: 14px; }
+  .dr-grabber { display: none; }
+}
+
+/* iOS Standalone Home Screen PWA Safe-Area Top Guard (prevents notch / Dynamic Island clipping) */
+@supports (-webkit-touch-callout: none) {
+  @media (display-mode: standalone) {
+    .topbar {
+      height: auto !important;
+      padding-top: calc(10px + max(env(safe-area-inset-top, 0px), 47px)) !important;
+      padding-bottom: 10px !important;
+    }
+    .sidebar-header {
+      padding-top: calc(12px + max(env(safe-area-inset-top, 0px), 47px)) !important;
+    }
+    .drawer-tabs {
+      padding-top: calc(10px + max(env(safe-area-inset-top, 0px), 47px)) !important;
+    }
+  }
+}

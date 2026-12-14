@@ -92,9 +92,7 @@ impl HardwareProfile {
             } else {
                 "vulkan".to_string()
             }
-        } else if gpu_vendor == "NVIDIA" {
-            "vulkan".to_string()
-        } else if vulkan_available {
+        } else if gpu_vendor == "NVIDIA" || vulkan_available {
             "vulkan".to_string()
         } else {
             "cpu".to_string()
@@ -237,14 +235,14 @@ fn query_windows_registry_gpu() -> Option<(String, f64)> {
     for line in txt.lines() {
         if let Some((_, rest)) = line.split_once("REG_SZ") {
             let cand = rest.trim().to_string();
-            if !cand.is_empty() && !cand.to_lowercase().contains("basic display") {
-                if cand.to_lowercase().contains("radeon")
+            if !cand.is_empty()
+                && !cand.to_lowercase().contains("basic display")
+                && (cand.to_lowercase().contains("radeon")
                     || cand.to_lowercase().contains("nvidia")
                     || cand.to_lowercase().contains("amd")
-                    || name.is_empty()
-                {
-                    name = cand;
-                }
+                    || name.is_empty())
+            {
+                name = cand;
             }
         }
     }

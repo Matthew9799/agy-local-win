@@ -118,7 +118,7 @@ pub fn recommend_engine_config(
 
     // 5. Batching, threads, and prompt prefix reuse
     cfg.batch_size = 2048;
-    cfg.ubatch_size = if hw.is_rdna35 { 512 } else { 512 };
+    cfg.ubatch_size = 512;
     cfg.threads = (hw.physical_cores.saturating_sub(2)).clamp(4, 16) as u32;
     cfg.jinja = true;
     cfg.cache_reuse = 256;
