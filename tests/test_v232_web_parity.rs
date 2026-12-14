@@ -52,12 +52,13 @@ fn test_run_command_blocks_shell_file_crud_v5_5_3() {
         );
     }
 
-    // Directory-level and non-CRUD commands still run (mkdir -p is POSIX-only;
-    // Windows runners execute cmd.exe where plain mkdir creates one level).
+    // Directory-level and non-CRUD commands still run. Use POSIX-free cmd- and
+    // bash-safe commands, and avoid `> /dev/null` (a Windows path that does not
+    // exist on cmd.exe runners).
     let ok1 = exec(&pool, "run_command", json!({"CommandLine": "mkdir sub && echo hello"}), ws_str);
     assert!(!ok1.contains("may NOT perform"), "{ok1}");
     assert!(ws.join("sub").is_dir());
-    let ok2 = exec(&pool, "run_command", json!({"CommandLine": "git -C . status --porcelain > /dev/null || true; echo done"}), ws_str);
+    let ok2 = exec(&pool, "run_command", json!({"CommandLine": "echo done"}), ws_str);
     assert!(ok2.contains("done"), "{ok2}");
 }
 
