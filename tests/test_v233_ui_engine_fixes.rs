@@ -1,6 +1,6 @@
-//! v2.3.3 regression tests: GPU device pinning (--device), title prompt-example
-//! echo rejection, /api/status frontend contract fields, and engine.device
-//! round-trip through config.json.
+//! v2.3.3 regression tests: GPU device pinning (visible-devices env), title
+//! prompt-example echo rejection, /api/status frontend contract fields, and
+//! engine.device round-trip through config.json.
 
 use agy_local_win::{
     agent::{parse_json_or_text_title, parse_title_and_summary},
@@ -9,34 +9,38 @@ use agy_local_win::{
 };
 use serde_json::json;
 
-/// A non-empty `engine.device` must be forwarded to llama-server as one or
-/// more `--device` flags; empty means legacy all-devices behaviour.
+/// A non-empty `engine.device` must pin the GPU via environment visibility
+/// (GGML_VK_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES) — never `--device`, which
+/// rejects Windows positional indexes; empty means legacy all-devices.
 #[test]
 fn test_build_server_args_device_pinning() {
     let mut ec = EngineConfig {
         model_path: "C:\\models\\qwen3.gguf".to_string(),
         ..Default::default()
     };
-    let args = EngineManager::build_server_args(&ec, "127.0.0.1", 8081);
+    let (args, envs) = EngineManager::build_server_args_with_env(&ec, "127.0.0.1", 8081);
     assert!(
         !args.iter().any(|a| a == "--device"),
-        "empty device must not emit --device: {args:?}"
+        "--device must never be emitted: {args:?}"
+    );
+    assert!(
+        envs.is_empty(),
+        "empty device must not set visibility env: {envs:?}"
     );
 
-    ec.device = "0".to_string();
-    let args = EngineManager::build_server_args(&ec, "127.0.0.1", 8081);
-    let i = args.iter().position(|a| a == "--device").expect("--device emitted");
-    assert_eq!(args.get(i + 1).map(|s| s.as_str()), Some("0"));
+    ec.device = "1".to_string();
+    let (args, envs) = EngineManager::build_server_args_with_env(&ec, "127.0.0.1", 8081);
+    assert!(!args.iter().any(|a| a == "--device"), "--device must never be emitted: {args:?}");
+    let get = |k: &str| envs.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.as_str());
+    assert_eq!(get("GGML_VK_VISIBLE_DEVICES"), Some("1"), "vk env pin: {envs:?}");
+    assert_eq!(get("HIP_VISIBLE_DEVICES"), Some("1"), "hip env pin: {envs:?}");
 
-    ec.device = "0, 1".to_string();
-    let args = EngineManager::build_server_args(&ec, "127.0.0.1", 8081);
-    let devs: Vec<&str> = args
-        .iter()
-        .zip(args.iter().skip(1))
-        .filter(|(a, _)| a.as_str() == "--device")
-        .map(|(_, b)| b.as_str())
-        .collect();
-    assert_eq!(devs, vec!["0", "1"], "comma list splits into flags: {args:?}");
+    // A name-style selection (e.g. a ROCm HIP id like HIP0) pins identically.
+    ec.device = "HIP0".to_string();
+    let (_, envs) = EngineManager::build_server_args_with_env(&ec, "127.0.0.1", 8081);
+    let get = |k: &str| envs.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.as_str());
+    assert_eq!(get("GGML_VK_VISIBLE_DEVICES"), Some("HIP0"));
+    assert_eq!(get("HIP_VISIBLE_DEVICES"), Some("HIP0"));
 }
 
 /// Small/local models parrot the title prompt's examples verbatim — those must

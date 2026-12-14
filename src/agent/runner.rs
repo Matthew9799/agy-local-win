@@ -2675,6 +2675,7 @@ impl AgentRuntime {
                         "stop_reason": stop_reason,
                         "message_id": assistant_msg_id,
                         "assistant_message_id": assistant_msg_id,
+                        "content": acc_text,
                         "usage": usage_obj,
                         "steps": steps_json,
                         "file_changes": changes_json,

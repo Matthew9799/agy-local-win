@@ -1116,6 +1116,18 @@
             if (isActiveConv()) updateContextPillFromMessages();
           } else if (evName === "done") {
             terminalEvent = "done";
+            // The server's done event carries the authoritative final text. If
+            // streamed deltas were lost (buffered proxy, dropped connection),
+            // adopt it and re-render the row instead of showing "(empty response)".
+            if (typeof payload?.content === "string" && payload.content !== asstMsg.content) {
+              asstMsg.content = payload.content;
+              if (isActiveConv() && asstRow && asstRow.isConnected) {
+                asstMsg.status = "streaming";
+                const fresh = renderMessageNode(asstMsg, state.messages.length - 1);
+                asstRow.replaceWith(fresh);
+                asstRow = fresh;
+              }
+            }
             for (const t of asstMsg.tools) {
               if (t.status === "running") { t.status = "done"; patchToolNode(t); }
             }

@@ -296,6 +296,15 @@ impl EngineManager {
 
     /// Build exact CLI arguments for `llama-server` tuned for RDNA 3.5 / Vulkan / ROCm.
     pub fn build_server_args(ec: &EngineConfig, host: &str, port: u16) -> Vec<String> {
+        let (args, _envs) = Self::build_server_args_with_env(ec, host, port);
+        args
+    }
+
+    /// Like [`Self::build_server_args`] but also returns the environment
+    /// variables the server must be launched with (GPU device pinning via
+    /// GGML_VK_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES).
+    pub fn build_server_args_with_env(ec: &EngineConfig, host: &str, port: u16) -> (Vec<String>, Vec<(String, String)>) {
+        let mut envs: Vec<(String, String)> = Vec::new();
         let mut args = vec![
             "--model".to_string(),
             ec.model_path.clone(),
@@ -325,19 +334,16 @@ impl EngineManager {
             "--metrics".to_string(),
             "--slots".to_string(),
         ];
-        // Pin llama-server to a single adapter on iGPU/dGPU machines: pass the
-        // configured device selection verbatim (Vulkan device index/name or a
-        // ROCm HIP device id). Empty = all devices (legacy behaviour).
+        // GPU selection on iGPU/dGPU machines is done via environment visibility
+        // (GGML_VK_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES), NOT --device: --device
+        // expects backend device names that vary by build and rejects Windows
+        // positional indexes. An empty selection means "all devices" (legacy).
         let dev = ec.device.trim();
         if !dev.is_empty() {
-            let mut parts = dev.split(',').map(str::trim).filter(|p| !p.is_empty());
-            if let Some(first) = parts.next() {
-                args.push("--device".to_string());
-                args.push(first.to_string());
-                for extra in parts {
-                    args.push("--device".to_string());
-                    args.push(extra.to_string());
-                }
+            let first = dev.split(',').map(str::trim).find(|p| !p.is_empty());
+            if let Some(id) = first {
+                envs.push(("GGML_VK_VISIBLE_DEVICES".to_string(), id.to_string()));
+                envs.push(("HIP_VISIBLE_DEVICES".to_string(), id.to_string()));
             }
         }
         let has_alias = ec.extra_args.iter().any(|a| a == "--alias" || a == "-a");
@@ -366,7 +372,7 @@ impl EngineManager {
                 args.push(trimmed.to_string());
             }
         }
-        args
+        (args, envs)
     }
 
     /// Select the best release asset from a single GitHub release object cleanly.
@@ -668,7 +674,7 @@ impl EngineManager {
             anyhow::bail!("No valid GGUF model selected. Download or configure a model first.");
         }
 
-        let args = Self::build_server_args(&cfg.engine, &cfg.llama_host, cfg.llama_port);
+        let (args, envs) = Self::build_server_args_with_env(&cfg.engine, &cfg.llama_host, cfg.llama_port);
         let log_path = cfg.logs_dir().join("llama-server.log");
         let log_file = std::fs::OpenOptions::new()
             .create(true)
@@ -700,6 +706,9 @@ impl EngineManager {
             cmd.env("ROCBLAS_USE_HIPBLASLT", "1");
         }
         for (k, v) in &cfg.engine.env {
+            cmd.env(k, v);
+        }
+        for (k, v) in &envs {
             cmd.env(k, v);
         }
 

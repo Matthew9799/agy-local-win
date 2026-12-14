@@ -684,8 +684,8 @@
             </div>
             <div class="two-col" style="align-items:end;margin-top:8px;">
               <div class="field-group">
-                <label class="field-label" for="eng-device-input" title="Passes --device to llama-server. Use the device IDs from the llama-server probe below — positional indexes like 1 are rejected on Windows.">GPU Device (--device, empty = all GPUs)</label>
-                <input id="eng-device-input" type="text" class="input-text mono" placeholder="e.g. 0 (Vulkan) or HIP0 (ROCm) — use probe below" />
+                <label class="field-label" for="eng-device-input" title="Pins llama-server to one GPU via GGML_VK_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES env vars (no --device flag). Use the device IDs from the probe below. Empty = all GPUs.">GPU Device (empty = all GPUs)</label>
+                <input id="eng-device-input" type="text" class="input-text mono" placeholder="e.g. 1 or HIP0 — use probe below" />
               </div>
               <div class="field-group">
                 <span class="field-label">Detected GPUs</span>
