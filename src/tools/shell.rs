@@ -24,6 +24,87 @@ const BG_TASK_GRACE: Duration = Duration::from_secs(3600);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// v5.5.3: hard enforcement of the file-CRUD policy — detect shell commands that
+/// perform file create/read/update/delete operations so `run_command` can reject
+/// them with a pointer to the dedicated file tools (which the UI diff tracker
+/// requires). Conservative: only fires on unambiguous CRUD shapes.
+pub(crate) fn detect_shell_file_crud(cmd: &str) -> Option<&'static str> {
+    // Heredoc bodies are NOT stripped: even heredocs feeding cat/tar are flagged
+    // when the leading command is a CRUD verb.
+    let t = cmd;
+    let writes = ["sed -i", "sed -i ", "perl -i", "perl -pi", "echo >", "echo >>", "printf >", "tee ", "dd of=", "truncate -s"];
+    for w in writes {
+        if t.contains(w) {
+            return Some("in-place file modification (sed -i / perl -i / echo> / tee / dd)");
+        }
+    }
+    // Redirection writes: `> file` or `>> file` to a real path. Allows /dev/null,
+    // process substitution `>(...)`/`<(...)`, and heredocs `<<EOF`.
+    let bytes = t.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'>' && i + 1 < bytes.len() {
+            let mut j = i + 1;
+            if bytes[j] == b'>' {
+                j += 1;
+            }
+            while j < bytes.len() && (bytes[j] as char).is_whitespace() {
+                j += 1;
+            }
+            let target: String = bytes[j.min(bytes.len())..]
+                .iter()
+                .take_while(|c| !matches!(c, b' ' | b'\t' | b'&' | b'|' | b';' | b'\n' | b'<' | b'>'))
+                .map(|c| *c as char)
+                .collect();
+            if !target.is_empty()
+                && !target.starts_with("&")
+                && !target.starts_with("/dev/")
+                && !target.starts_with('(')
+            {
+                return Some("shell output redirection to a file (> / >>)");
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    // `rm` is allowed for directory-level cleanup (rm -rf on trees/build dirs);
+    // it is only blocked when clearly targeting an individual file (path has an
+    // extension and no trailing slash). cp/mv of files must use the dedicated tools.
+    let cp_toks: Vec<&str> = t.split_whitespace().collect();
+    let mut i = 0usize;
+    while i < cp_toks.len() {
+        let base = cp_toks[i].rsplit('/').next().unwrap_or(cp_toks[i]);
+        if base == "cp" {
+            return Some("file copy (cp) — use `read_file` + `create_file`");
+        }
+        i += 1;
+    }
+    let toks: Vec<&str> = t.split_whitespace().collect();
+    let is_tree_rm = t.contains("rm -r") || t.contains("rm -rf") || t.contains("rm --recursive") || t.contains("rm -fr");
+    let mut i = 0usize;
+    while i < toks.len() {
+        let base = toks[i].rsplit('/').next().unwrap_or(toks[i]);
+        if base == "rm" && !is_tree_rm {
+            // Block when ANY non-flag argument looks like an individual file.
+            for arg in &toks[i + 1..] {
+                if arg.starts_with('-') {
+                    continue;
+                }
+                let abase = arg.rsplit('/').next().unwrap_or(arg);
+                if abase.contains('.') && !arg.ends_with('/') {
+                    return Some("individual file removal (rm file) — use `delete_file`");
+                }
+            }
+        }
+        if base == "mv" {
+            return Some("file move/rename (mv) — use `create_file` + `delete_file`");
+        }
+        i += 1;
+    }
+    None
+}
+
 fn terminate_process_tree(pid: u32) {
     #[cfg(unix)]
     unsafe {
@@ -272,6 +353,17 @@ impl ShellPool {
             .trim();
         if cmd.is_empty() {
             return ("Error: CommandLine is required.".to_string(), None);
+        }
+        // v5.5.3: strict file-CRUD policy enforcement — shell file mutations are
+        // rejected so the UI diff tracker always sees edits. Directory-level
+        // operations (mkdir/rmdir/rm -rf trees/chmod/chown/git) remain allowed.
+        if let Some(shape) = detect_shell_file_crud(cmd) {
+            return (
+                format!(
+                    "Error: run_command may NOT perform file CRUD ({shape}). The UI's change tracking only sees dedicated file-tool edits. Use `create_file` (create/overwrite/append), `edit_file` (Target->Replacement edits), `delete_file` (single files), `read_file`, or `list_directory` instead. Directory operations (mkdir, rmdir, chmod, tree removal of build artifacts) are still allowed here."
+                ),
+                None,
+            );
         }
         let cwd = args
             .get("Cwd")
@@ -560,6 +652,11 @@ impl ShellPool {
         let Some(state) = lock_unpoison(&self.bg_tasks).get(id).cloned() else {
             return format!("Error: unknown CommandId '{id}'");
         };
+        if let Some(shape) = detect_shell_file_crud(args.get("Input").and_then(|v| v.as_str()).unwrap_or("")) {
+            return format!(
+                "Error: send_command_input may NOT perform file CRUD ({shape}). Use the dedicated file tools (`create_file`, `edit_file`, `delete_file`) instead."
+            );
+        }
         let terminate = args
             .get("Terminate")
             .and_then(|v| v.as_bool())

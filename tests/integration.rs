@@ -970,10 +970,11 @@ fn test_plan_steps_crud_operations_v5_3_0_and_v5_4_1() {
     assert_eq!(started, Some((2, "Apply Fixes".to_string())));
     assert_eq!(auto_rows[1].status, "in_progress");
 
-    // Mid-turn plan sync reminder triggers only once stale_turns >= 3
-    assert!(format_plan_sync_reminder(&auto_rows, 2).is_none());
-    let nudge = format_plan_sync_reminder(&auto_rows, 3).expect("nudge expected at 3 stale turns");
-    assert!(nudge.contains("Step 2/3") && nudge.contains("Apply Fixes"), "{nudge}");
+    // Mid-turn plan sync reminder triggers once stale_turns >= 2 (v5.5.2)
+    assert!(format_plan_sync_reminder(&auto_rows, 1).is_none());
+    let nudge = format_plan_sync_reminder(&auto_rows, 2).expect("nudge expected at 2 stale turns");
+    assert!(nudge.contains("STAY ON STEP 2/3") && nudge.contains("Apply Fixes"), "{nudge}");
+    assert!(nudge.contains("Current card:"), "nudge must append the full numbered card");
 
     // Empty-payload guards on legacy reconcile_plan shim
     assert_eq!(reconcile_plan(&[], &rows).0.len(), 3);
@@ -2365,11 +2366,11 @@ fn test_notify_turn_done_dedupes_when_push_subscribed_v2_2_9() {
 }
 
 #[test]
-fn test_static_assets_cache_bumped_v83_modular() {
+fn test_static_assets_cache_bumped_v84_modular() {
     let html = std::fs::read_to_string("static/index.html").unwrap();
     let sw = std::fs::read_to_string("static/sw.js").unwrap();
 
-    assert!(sw.contains("const CACHE = \"agy-local-v83\""), "sw.js CACHE must be v83");
+    assert!(sw.contains("const CACHE = \"agy-local-v84\""), "sw.js CACHE must be v84");
     for css in [
         "tokens",
         "primitives",
@@ -2382,7 +2383,7 @@ fn test_static_assets_cache_bumped_v83_modular() {
         "modals",
         "responsive",
     ] {
-        let needle = format!("/static/css/{css}.css?v=83");
+        let needle = format!("/static/css/{css}.css?v=84");
         assert!(html.contains(&needle), "index.html must reference {needle}");
         assert!(sw.contains(&needle), "sw.js SHELL must pin {needle}");
     }
@@ -2404,12 +2405,12 @@ fn test_static_assets_cache_bumped_v83_modular() {
         "settings",
         "desktop-engine",
     ] {
-        let needle = format!("/static/js/{js_mod}.js?v=83");
+        let needle = format!("/static/js/{js_mod}.js?v=84");
         assert!(html.contains(&needle), "index.html must reference {needle}");
         assert!(sw.contains(&needle), "sw.js SHELL must pin {needle}");
     }
-    assert!(html.contains("src=\"/static/app.js?v=83\""), "index.html must reference app.js?v=83");
-    assert!(sw.contains("\"/static/app.js?v=83\""), "sw.js SHELL must pin app.js?v=83");
+    assert!(html.contains("src=\"/static/app.js?v=84\""), "index.html must reference app.js?v=84");
+    assert!(sw.contains("\"/static/app.js?v=84\""), "sw.js SHELL must pin app.js?v=84");
     assert!(html.contains("id=\"desktop-engine-block\""), "Win desktop engine block must be preserved");
     assert!(html.contains("id=\"conn-probed-models\""), "Win probed model pills container must be preserved");
     assert!(html.contains("id=\"btn-open-model-manager\""), "Win model manager button must be preserved");

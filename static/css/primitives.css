@@ -1,4 +1,61 @@
 /* Reusable UI primitives: buttons, inputs, badges, icons, pills & toast */
+
+/* Themed Checkboxes (v5.5.4): app-wide custom checkboxes replacing the
+   default browser widgets. Token-driven so they inherit the dark theme,
+   accent color, and motion language of the rest of the UI while keeping
+   native keyboard/screen-reader behavior (opacity-0 input + styled box). */
+input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+  margin: 0;
+  border-radius: 5px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--surface-2);
+  cursor: pointer;
+  vertical-align: -3px;
+  transition: background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+input[type="checkbox"]:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: rgba(96, 165, 250, 0.08);
+}
+input[type="checkbox"]:checked {
+  background: linear-gradient(135deg, var(--accent-strong), var(--indigo));
+  border-color: transparent;
+}
+input[type="checkbox"]:checked::after {
+  content: "";
+  position: absolute;
+  left: 5px;
+  top: 1.5px;
+  width: 4.5px;
+  height: 9px;
+  border: solid #fff;
+  border-width: 0 2px 2px 0;
+  border-radius: 1px;
+  transform: rotate(45deg);
+}
+input[type="checkbox"]:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.28);
+  border-color: var(--accent);
+}
+input[type="checkbox"]:checked:focus-visible {
+  box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.35);
+}
+input[type="checkbox"]:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+input[type="checkbox"]:checked:disabled {
+  background: var(--text-dim);
+  border-color: transparent;
+}
+
 .btn {
   display: inline-flex;
   align-items: center;

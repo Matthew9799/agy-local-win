@@ -76,7 +76,7 @@ pub fn builtin_tool_schemas(
     tools.extend([
         fn_schema(
             "update_steps",
-            "Create or update the live persisted task-card plan for this conversation. Send an `operations` array keyed off the CURRENT plan by 1-based `index` (`add` / `update` / `delete`). An index-less `update` list replaces the whole plan (full-card form). CALL THIS LIVE AT EVERY STAGE TRANSITION — ideally IN PARALLEL with the next stage's first tool call (adds zero extra turns) — never defer step updates to the end of the turn. Work sequentially through the single `in_progress` step; do not jump ahead to later steps without updating the card first. Marking the current step `done` automatically starts the next `pending` step as `in_progress`, and the tool result echoes back the full numbered plan with 1-based indexes.",
+            "Create or update the live persisted task-card plan for this conversation. Send an `operations` array keyed off the CURRENT plan by 1-based `index` (`add` / `update` / `delete`). An index-less `update` list replaces the whole plan (full-card form). CALL THIS LIVE AT EVERY STAGE TRANSITION — ideally IN PARALLEL with the next stage's first tool call (adds zero extra turns) — never defer step updates to the end of the turn. Work sequentially through the single `in_progress` step; do not jump ahead to later steps without updating the card first. Marking the current step `done` automatically starts the next `pending` step as `in_progress`, and the tool result echoes back the full numbered plan with 1-based indexes. Step order is the mandated execution order: never perform work for a `pending` step while an earlier step is not `done`.",
             json!({
                 "type": "object",
                 "properties": {
@@ -200,7 +200,7 @@ pub fn builtin_tool_schemas(
         tools.extend([
             fn_schema(
                 "edit_file",
-                "Edit an existing file using exact Target -> Replacement text replacement. Prefer small focused edits (1-3 chunks per call) or single Target/Replacement for reliability.",
+                "Edit an existing file using exact Target -> Replacement text replacement. Prefer small focused edits (1-3 chunks per call) or single Target/Replacement for reliability. Handles multiple chunks atomically: ALL Edits targets must be found or nothing is written. Target text must match the file exactly (including indentation); re-read the file if unsure. For directory deletion use delete_file with Recursive: true.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -238,10 +238,13 @@ pub fn builtin_tool_schemas(
             ),
             fn_schema(
                 "delete_file",
-                "Delete a file on disk. NOTE: this deletes a single file only — for removing directories or bulk tree deletes use `run_command` with `rm -rf` (the one acceptable shell file-removal case).",
+                "Delete a file or directory on disk. Single files: just pass path. Directories: pass Recursive: true to remove the directory and all contents (this is tracked; preferred over shell rm). Bulk tree removal of build artifacts via `run_command` rm -rf is still permitted.",
                 json!({
                     "type": "object",
-                    "properties": {"path": {"type": "string"}},
+                    "properties": {
+                        "path": {"type": "string"},
+                        "Recursive": {"type": "boolean", "description": "Delete a directory and all its contents."}
+                    },
                     "required": ["path"]
                 }),
             ),

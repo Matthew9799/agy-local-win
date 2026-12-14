@@ -649,6 +649,28 @@ impl AgentRuntime {
                 "content": "Understood. I have reviewed the prior conversation context and will continue from here."
             }));
         }
+        // v5.5.2: server-side plan-recall backstop — re-anchor the model on the
+        // authoritative task card immediately after a compaction/resume so work
+        // does not resume out of order.
+        let plan_steps: Vec<PlanStep> = self
+            .db
+            .plan_steps_get(cid)
+            .iter()
+            .map(|v| PlanStep {
+                title: v["title"].as_str().unwrap_or("").to_string(),
+                status: v["status"].as_str().unwrap_or("pending").to_string(),
+            })
+            .collect();
+        if !plan_steps.is_empty() {
+            cold.push(json!({
+                "role": "user",
+                "content": format!(
+                    "[PLAN RE-ANCHOR] Context was compacted/resumed. This is the authoritative persisted plan — work strictly in this row order and call `get_steps` if you need to confirm state:\n{}",
+                    format_plan_status(&plan_steps)
+                ),
+                "hidden": 1,
+            }));
+        }
         cold.push(json!({"role": "user", "content": prompt}));
         cold
     }
@@ -2104,6 +2126,26 @@ impl AgentRuntime {
                 self.compact_turn_messages(cid, turn, &upstream, &mut messages)
                     .await;
                 last_prompt_tokens = 0;
+                // v5.5.2: plan-recall backstop — keep the authoritative card pinned
+                // in the compacted transcript so the model stays on the active step.
+                let plan_steps: Vec<PlanStep> = self
+                    .db
+                    .plan_steps_get(cid)
+                    .iter()
+                    .map(|v| PlanStep {
+                        title: v["title"].as_str().unwrap_or("").to_string(),
+                        status: v["status"].as_str().unwrap_or("pending").to_string(),
+                    })
+                    .collect();
+                if !plan_steps.is_empty() {
+                    messages.push(json!({
+                        "role": "user",
+                        "content": format!(
+                            "[PLAN RE-ANCHOR] Context was compacted. This is the authoritative persisted plan — work strictly in this row order and call `get_steps` if you need to confirm state:\n{}",
+                            format_plan_status(&plan_steps)
+                        ),
+                    }));
+                }
             }
 
             if turn.loop_notice_pending.swap(false, Ordering::SeqCst) {

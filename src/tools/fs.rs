@@ -202,6 +202,7 @@ fn list_directory_tool(
         entries.push((!is_dir, name, size));
     }
     entries.sort();
+    let total_entries = entries.len();
     let mut lines = Vec::new();
     for (is_file, name, size) in entries.iter().take(400) {
         if !is_file {
@@ -210,7 +211,11 @@ fn list_directory_tool(
             lines.push(format!("{name} ({size} bytes)"));
         }
     }
-    format!("{}\n{}", rp.display(), lines.join("\n"))
+    let mut out = format!("{}\n{}", rp.display(), lines.join("\n"));
+    if total_entries > 400 {
+        out.push_str(&format!("\n...[truncated: showing first 400 of {total_entries} entries]"));
+    }
+    out
 }
 
 fn find_file_tool(
@@ -345,12 +350,13 @@ fn edit_file_tool(
             }
         }
     };
-    let Ok(old) = std::fs::read_to_string(&rp) else {
+    let Ok(old_bytes) = std::fs::read(&rp) else {
         return ToolExecResult {
             output: format!("Error reading {}", rp.display()),
             file_change: None,
         };
     };
+    let old = String::from_utf8_lossy(&old_bytes).into_owned();
     let text = match apply_edits_to_text(&old, args, true) {
         Ok(t) => t,
         Err(msg) => {
@@ -360,6 +366,12 @@ fn edit_file_tool(
             }
         }
     };
+    if text == old {
+        return ToolExecResult {
+            output: format!("No changes: file already matches the requested edit state: {}", rp.display()),
+            file_change: None,
+        };
+    }
     if let Err(e) = std::fs::write(&rp, &text) {
         return ToolExecResult {
             output: format!("Error writing {}: {e}", rp.display()),
@@ -405,6 +417,12 @@ fn create_file_tool(
         .or_else(|| args.get("overwrite"))
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    if rp.is_dir() {
+        return ToolExecResult {
+            output: format!("Error: {} is a directory — `create_file` writes files only.", rp.display()),
+            file_change: None,
+        };
+    }
     let prev = read_text_snapshot(&rp, MAX_DIFF_SNAPSHOT_BYTES);
     let action = if prev.is_some() { "modified" } else { "created" };
 
@@ -523,6 +541,32 @@ fn delete_file_tool(
         }
     };
     let prev = read_text_snapshot(&rp, MAX_DIFF_SNAPSHOT_BYTES).unwrap_or_default();
+    if rp.is_dir() {
+        let recursive = args
+            .get("Recursive")
+            .or_else(|| args.get("recursive"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !recursive {
+            return ToolExecResult {
+                output: format!(
+                    "Error: {} is a directory. Pass Recursive: true to delete it and all contents, or use `run_command` with `rm -rf` for bulk tree removal.",
+                    rp.display()
+                ),
+                file_change: None,
+            };
+        }
+        return match std::fs::remove_dir_all(&rp) {
+            Ok(()) => ToolExecResult {
+                output: format!("Deleted directory {} and all contents", rp.display()),
+                file_change: None,
+            },
+            Err(e) => ToolExecResult {
+                output: format!("Error deleting directory {}: {e}", rp.display()),
+                file_change: None,
+            },
+        };
+    }
     match std::fs::remove_file(&rp) {
         Ok(()) => ToolExecResult {
             output: format!("Deleted {}", rp.display()),

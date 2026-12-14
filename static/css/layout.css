@@ -90,7 +90,6 @@
 .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .toggles-col { display: flex; gap: 12px; flex-wrap: wrap; }
 .toggle-item { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); cursor: pointer; }
-.toggle-item input { accent-color: var(--accent); }
 .mcp-section { display: flex; flex-direction: column; gap: 4px; }
 .mcp-list { display: flex; flex-wrap: wrap; gap: 6px 10px; }
 .mcp-sidebar-btn { display: flex; align-items: center; justify-content: space-between; padding: 6px 10px; }

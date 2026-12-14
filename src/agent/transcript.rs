@@ -262,6 +262,7 @@ pub fn is_framework_injected_user_message(content: &str) -> bool {
         || trimmed.starts_with("[MID-TURN COMPACTED CONTEXT SNAPSHOT]")
         || trimmed.starts_with("[COMPACTED STATE SNAPSHOT]")
         || trimmed.starts_with("System notice:")
+        || trimmed.starts_with("[PLAN RE-ANCHOR]")
         || trimmed.starts_with(INITIAL_REQUEST_MARKER)
         || trimmed.starts_with("<preserved_user_messages>")
 }
