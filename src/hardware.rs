@@ -233,9 +233,10 @@ fn detect_gpu_info(total_ram_gib: f64) -> (String, f64, Vec<GpuInfo>) {
                             }
                         }
                         let is_int = name_is_integrated(&name, gib);
+                        let vendor = vendor_for_name(&name);
                         gpus.push(GpuInfo {
                             name,
-                            vendor: vendor_for_name(&name),
+                            vendor,
                             vram_gib: gib,
                             is_integrated: is_int,
                         });
@@ -293,7 +294,7 @@ fn detect_gpu_info(total_ram_gib: f64) -> (String, f64, Vec<GpuInfo>) {
             }
         }
         if !gpus.is_empty() {
-            gpus.sort_by(|a, b| b.is_integrated.cmp(&a.is_integrated));
+            gpus.sort_by_key(|g| std::cmp::Reverse(g.is_integrated));
             let primary = gpus.first().cloned().unwrap();
             return (primary.name, primary.vram_gib, gpus);
         }

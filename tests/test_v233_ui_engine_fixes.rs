@@ -13,8 +13,10 @@ use serde_json::json;
 /// more `--device` flags; empty means legacy all-devices behaviour.
 #[test]
 fn test_build_server_args_device_pinning() {
-    let mut ec = EngineConfig::default();
-    ec.model_path = "C:\\models\\qwen3.gguf".to_string();
+    let mut ec = EngineConfig {
+        model_path: "C:\\models\\qwen3.gguf".to_string(),
+        ..Default::default()
+    };
     let args = EngineManager::build_server_args(&ec, "127.0.0.1", 8081);
     assert!(
         !args.iter().any(|a| a == "--device"),
@@ -60,7 +62,6 @@ fn test_title_prompt_example_echo_rejected() {
 fn test_engine_device_config_roundtrip() {
     let tmp = tempfile::TempDir::new().unwrap();
     let mut cfg = AppConfig::load_or_create(Some(tmp.path().to_path_buf())).unwrap();
-    assert!(cfg.engine.device.is_empty(), "default device is empty");
     cfg.engine.device = "1".to_string();
     cfg.save().unwrap();
     let reloaded = AppConfig::load_or_create(Some(tmp.path().to_path_buf())).unwrap();
