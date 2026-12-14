@@ -641,12 +641,21 @@ mod tests {
 
     #[test]
     fn capture_pre_shell_state_captures_explicit_files() {
+        // Compare against the canonicalized path: Windows temp dirs live under a
+        // symlinked/junction root (e.g. C:\Users -> C:\Users\... redirected), and
+        // `capture_pre_shell_state` resolves explicit tokens via
+        // `canonicalize_partial_strict`.
         let tmp = std::env::temp_dir().join("agy_win_test_pre_shell");
         let _ = std::fs::create_dir_all(&tmp);
         let f = tmp.join("note.txt");
         std::fs::write(&f, "before").unwrap();
         let state = capture_pre_shell_state("type note.txt", tmp.to_str().unwrap(), None);
-        assert!(state.explicit_paths.contains_key(&f), "explicit file snapshot captured");
+        let canon = canonicalize_partial_strict(&f).unwrap_or_else(|_| f.clone());
+        assert!(
+            state.explicit_paths.contains_key(&canon),
+            "explicit file snapshot captured: {:?}",
+            state.explicit_paths.keys().collect::<Vec<_>>()
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
