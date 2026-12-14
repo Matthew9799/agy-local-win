@@ -394,9 +394,11 @@ struct ChatReq {
 }
 
 fn format_sse_event(f: SseFrame) -> Event {
-    Event::default()
-        .event(f.event)
-        .data(serde_json::to_string(&f.data).unwrap_or_else(|_| "{}".to_string()))
+    // SseFrame.data is ALREADY a serialized JSON string (see LiveTurn::emit).
+    // Serializing it again here double-encodes every frame: the browser's
+    // JSON.parse returns a quoted string, so payload.delta/content/title were
+    // all undefined -> "(empty response)" and "{}" tool cards.
+    Event::default().event(f.event).data(f.data)
 }
 
 fn sse_from_turn_subscription(

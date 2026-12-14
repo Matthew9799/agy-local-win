@@ -2550,3 +2550,156 @@ fn test_file_changes_card_state_persistence_v2_2_10() {
         "the card must mount on any terminal final status"
     );
 }
+
+// ---------------------------------------------------------------------------
+// SSE double-encoding regression: format_sse_event used to run
+// serde_json::to_string(&f.data) on an ALREADY-serialized JSON string, so
+// every data: line arrived as a quoted JSON string literal. The browser's
+// JSON.parse then yielded a string, making payload.delta/content/title/args
+// all undefined -> "(empty response)" chat rows and "{}" tool cards until a
+// page reload re-rendered from the DB. This test drives a real chat turn
+// through the router and parses the SSE stream exactly like the frontend.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_sse_frames_are_single_encoded_json_objects() {
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    let mock_app = Router::new()
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route("/props", get(|| async {
+            Json(json!({
+                "chat_template": "{% if reasoning_effort in ('off', 'low', 'high', 'xhigh') %}{% endif %}",
+                "default_reasoning_level": "high"
+            }))
+        }))
+        .route("/slots", get(|| async {
+            Json(json!([{"id": 0, "n_ctx": 65536, "next_token": {"n_past": 10}}]))
+        }))
+        .route("/v1/models", get(|| async {
+            Json(json!({"data": [{"id": "mock-model"}]}))
+        }))
+        .route("/v1/chat/completions", post(|| async {
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"single-encoded reply\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(Body::from(body))
+                .unwrap()
+        }));
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = AppConfig::load_or_create(Some(tmp.path().to_path_buf())).unwrap();
+    cfg.llama_host = "127.0.0.1".to_string();
+    cfg.llama_port = mock_port;
+    cfg.engine.lazy_load = false;
+    let state = build_state(cfg).unwrap();
+    let app = build_router(state.clone());
+
+    let login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"username":"admin","password":"password1234"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let conv_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/conversations")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"title":"SSE Encoding Probe"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let conv_v: Value = serde_json::from_slice(&axum::body::to_bytes(conv_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let cid = conv_v["conversation"]["id"].as_str().unwrap().to_string();
+
+    let chat_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/conversations/{}/chat", cid))
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"prompt":"encoding check"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_resp.status(), StatusCode::OK);
+    let sse_text = String::from_utf8_lossy(&axum::body::to_bytes(chat_resp.into_body(), 1024 * 1024).await.unwrap()).to_string();
+
+    // Parse the stream the same way static/js/core.js readSseFrames does:
+    // split frames on a blank line, take `data:` lines, JSON.parse them.
+    let mut saw_text_delta = false;
+    let mut saw_done_content = false;
+    for frame in sse_text.split("\n\n") {
+        let mut ev = String::new();
+        let mut data_lines: Vec<&str> = Vec::new();
+        for line in frame.lines() {
+            if let Some(v) = line.strip_prefix("event:") {
+                ev = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("data:") {
+                data_lines.push(v.trim_start_matches(' ').trim_end());
+            }
+        }
+        if data_lines.is_empty() {
+            continue;
+        }
+        let joined = data_lines.join("\n");
+        let parsed: Value = serde_json::from_str(&joined)
+            .unwrap_or_else(|e| panic!("SSE data line must parse as JSON ({ev}): {e} — got: {joined}"));
+        // Double encoding shows up here: a parsed String instead of an object.
+        assert!(
+            parsed.is_object(),
+            "SSE `{ev}` payload must be a JSON object, not a quoted string literal: {joined}"
+        );
+        match ev.as_str() {
+            "text" => {
+                assert!(parsed["delta"].is_string(), "text frame must carry delta: {parsed}");
+                saw_text_delta = true;
+            }
+            "done" => {
+                assert!(parsed["content"].is_string(), "done frame must carry authoritative content: {parsed}");
+                saw_done_content = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_text_delta, "stream must contain a text frame with a readable delta: {sse_text}");
+    assert!(saw_done_content, "stream must contain a done frame with readable content: {sse_text}");
+
+    // The done frame's content must match the persisted assistant message.
+    let msgs = state.db.get_messages(&cid);
+    let asst = msgs.iter().rev().find(|m| m.role == "assistant" && !m.hidden).expect("assistant message persists");
+    assert_eq!(asst.content, "single-encoded reply");
+}
