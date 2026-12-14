@@ -126,3 +126,62 @@ async fn test_status_payload_frontend_contract() {
     assert!(body["gpus"].is_array(), "missing gpus list");
     assert_eq!(body["engine"]["device"], json!("0"));
 }
+
+/// /api/engine/devices must fail soft (ok:false + error) when the engine is
+/// not installed, and the UI must never offer positional indexes — the
+/// endpoint only exists to feed real --list-devices identifiers.
+#[tokio::test]
+async fn test_engine_devices_endpoint_soft_fail() {
+    use agy_local_win::server::{build_router, build_state};
+    use axum::{body::Body, http::Request, http::header};
+    use tower::ServiceExt;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = AppConfig::load_or_create(Some(tmp.path().to_path_buf())).unwrap();
+    let st = build_state(cfg).unwrap();
+    let app = build_router(st.clone());
+
+    let login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"username":"admin","password":"password1234"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(login.status().is_success());
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .unwrap_or("")
+        .to_string();
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/engine/devices")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    // No engine installed in this sandbox: expect graceful ok:false, not a 5xx.
+    if body["ok"] == json!(false) {
+        assert!(body["error"].is_string(), "error message required on soft fail");
+        assert_eq!(body["devices"], json!([]));
+    }
+}

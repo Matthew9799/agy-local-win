@@ -50,45 +50,48 @@
     }
   }
 
-  /* Render detected GPU list (iGPU/dGPU aware) with one-click --device selection. */
+  /* Render the REAL llama.cpp --device choices via the installed server's
+     --list-devices. Windows positional indexes are NOT valid device names. */
   function renderGpuList(status) {
     const { $, api, escapeHtml } = Agy;
     const wrap = $("eng-gpu-list");
     if (!wrap) return;
     const cur = (status?.device || "").trim();
-    api("/api/hardware")
-      .then((hw) => {
-        const gpus = Array.isArray(hw.gpus) ? hw.gpus : [];
-        if (!gpus.length) {
-          wrap.innerHTML = '<div class="muted tiny">No GPU list available.</div>';
+    const curId = cur.split(",")[0]?.trim() || "";
+    api("/api/engine/devices")
+      .then((res) => {
+        if (!res.ok) {
+          wrap.innerHTML = `<div class="muted tiny">${escapeHtml(res.error || "No devices available — install the engine first.")}</div>`;
+          return;
+        }
+        const devices = Array.isArray(res.devices) ? res.devices : [];
+        if (!devices.length) {
+          wrap.innerHTML = '<div class="muted tiny">No devices reported by llama-server.</div>';
           return;
         }
         wrap.innerHTML = "";
-        for (let i = 0; i < gpus.length; i++) {
-          const g = gpus[i];
-          const dev = String(i);
-          const isSel = cur === dev;
+        const addRow = (devId, label, isSel, onUse) => {
           const row = document.createElement("div");
           row.className = "ops-row";
-          row.innerHTML = `<span class="truncate" title="${escapeHtml(g.name)}"><strong>${escapeHtml(g.name)}</strong> <span class="muted tiny">(${escapeHtml(g.vendor)} · ${g.vram_gib > 0 ? Math.round(g.vram_gib) + " GiB" : "UMA"}${g.is_integrated ? " · iGPU" : ""})</span>${isSel ? ' <span class="pill-badge">Active</span>' : ""}</span><button type="button" class="btn ${isSel ? "btn-primary" : "btn-ghost"} btn-xs">Use #${i}</button>`;
-          row.querySelector("button").addEventListener("click", () => {
-            if ($("eng-device-input")) $("eng-device-input").value = dev;
+          row.innerHTML = `<span class="truncate" title="${escapeHtml(label)}"><strong>${escapeHtml(label)}</strong>${isSel ? ' <span class="pill-badge">Active</span>' : ""}</span><button type="button" class="btn ${isSel ? "btn-primary" : "btn-ghost"} btn-xs">Use</button>`;
+          row.querySelector("button").addEventListener("click", onUse);
+          wrap.appendChild(row);
+        };
+        for (const entry of devices) {
+          const devId = String(entry).split(",")[0].trim();
+          const isSel = curId !== "" && devId === curId;
+          addRow(devId, String(entry), isSel, () => {
+            if ($("eng-device-input")) $("eng-device-input").value = devId;
             loadDesktopEnginePanel();
           });
-          wrap.appendChild(row);
         }
-        const allRow = document.createElement("div");
-        allRow.className = "ops-row";
-        const allSel = cur === "";
-        allRow.innerHTML = `<span class="muted tiny">All devices (legacy)</span>${allSel ? ' <span class="pill-badge">Active</span>' : ""}<button type="button" class="btn ${allSel ? "btn-primary" : "btn-ghost"} btn-xs">Use All</button>`;
-        allRow.querySelector("button").addEventListener("click", () => {
+        addRow("", "All devices (offload everywhere)", curId === "", () => {
           if ($("eng-device-input")) $("eng-device-input").value = "";
           loadDesktopEnginePanel();
         });
-        wrap.appendChild(allRow);
       })
-      .catch(() => {
-        wrap.innerHTML = '<div class="muted tiny">Hardware probe unavailable.</div>';
+      .catch((e) => {
+        wrap.innerHTML = `<div class="muted tiny">Device probe failed: ${escapeHtml(e.message || "unavailable")}</div>`;
       });
   }
 

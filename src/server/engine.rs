@@ -32,6 +32,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/engine/start", post(api_engine_start))
         .route("/api/engine/stop", post(api_engine_stop))
         .route("/api/engine/restart", post(api_engine_restart))
+        .route("/api/engine/devices", get(api_engine_devices))
         .route("/api/strata/wake", post(api_strata_wake))
         .route("/api/strata/load", post(api_engine_start))
         .route("/api/strata/unload", post(api_engine_stop))
@@ -618,6 +619,17 @@ async fn api_engine_restart(_auth: AuthSession, State(st): State<AppState>) -> R
     Ok(Json(json!({ "ok": true, "status": st.engine.status().await })))
 }
 
+/// Real, backend-valid `--device` identifiers from the installed llama-server
+/// (`--list-devices`). Windows positional indexes are NOT valid device names.
+async fn api_engine_devices(
+    _auth: AuthSession,
+    State(st): State<AppState>,
+) -> Result<Json<Value>, ApiErr> {
+    match st.engine.list_devices().await {
+        Ok(devices) => Ok(Json(json!({ "ok": true, "devices": devices }))),
+        Err(e) => Ok(Json(json!({ "ok": false, "devices": [], "error": e.to_string() }))),
+    }
+}
 async fn api_strata_wake(_auth: AuthSession, State(st): State<AppState>) -> Json<Value> {
     let mac = st
         .db

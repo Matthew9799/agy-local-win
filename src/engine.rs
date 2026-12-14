@@ -184,6 +184,72 @@ impl EngineManager {
         None
     }
 
+    /// Query the installed `llama-server --list-devices` output and parse the real,
+    /// backend-valid `--device` identifiers (Vulkan: "0,AMD Radeon ..." entries;
+    /// ROCm/HIP: "HIP0,AMD Radeon ..." entries). Windows positional adapter indexes
+    /// are NOT valid device names — this is the only source the UI should offer.
+    pub async fn list_devices(&self) -> Result<Vec<String>> {
+        let cfg = self.cfg.lock().await.clone();
+        let bin = Self::discover_binary(&cfg)
+            .context("llama-server is not installed; run Engine Install first")?;
+
+        let mut cmd = Command::new(&bin);
+        cmd.arg("--list-devices").kill_on_drop(true);
+
+        // Same environment the supervised server runs with: dependency DLL dirs + backend env.
+        let dep_dirs = Self::collect_dependency_dirs(&cfg, &bin);
+        if !dep_dirs.is_empty() {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            let prefix: Vec<String> = dep_dirs.iter().map(|p| p.to_string_lossy().to_string()).collect();
+            let cur_path = std::env::var("PATH").unwrap_or_default();
+            let new_path = if cur_path.is_empty() {
+                prefix.join(sep)
+            } else {
+                format!("{}{}{}", prefix.join(sep), sep, cur_path)
+            };
+            cmd.env("PATH", new_path);
+        }
+        if cfg.engine.backend == "rocm" && cfg.engine.hipblaslt {
+            cmd.env("ROCBLAS_USE_HIPBLASLT", "1");
+        }
+        for (k, v) in &cfg.engine.env {
+            cmd.env(k, v);
+        }
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+            .await
+            .context("llama-server --list-devices timed out")?
+            .context("failed to run llama-server --list-devices")?;
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let mut devices: Vec<String> = Vec::new();
+        for line in text.lines() {
+            let t = line.trim();
+            if t.is_empty()
+                || t.to_ascii_lowercase().starts_with("available devices")
+                || t.starts_with('-')
+            {
+                continue;
+            }
+            // Entries look like "0,AMD Radeon RX 7900 XTX (gfx1100) Vulkan" or "HIP0,...".
+            let dev_id = t.split(',').next().unwrap_or("").trim().to_string();
+            if dev_id.is_empty() {
+                continue;
+            }
+            if !devices.contains(&dev_id) {
+                devices.push(t.to_string());
+            }
+        }
+        if devices.is_empty() {
+            anyhow::bail!("llama-server --list-devices returned no devices");
+        }
+        Ok(devices)
+    }
+
     /// Collect dependency DLL/shared library directories (ROCm/HIP, bin dir, Windows ROCm SDK).
     pub fn collect_dependency_dirs(cfg: &AppConfig, bin_path: &Path) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
