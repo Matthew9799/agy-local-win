@@ -1741,10 +1741,15 @@ impl AgentRuntime {
 
         let mut user_msg_id = String::new();
         if !prompt.trim().is_empty() && subagent_run_id.is_empty() {
+            let is_first_user_msg = !self
+                .db
+                .get_messages(cid)
+                .iter()
+                .any(|m| m.role == "user");
             if let Ok(um) = self.db.add_message(cid, "user", prompt, "done") {
                 user_msg_id = um.id;
             }
-            if allow_ai_title {
+            if allow_ai_title && is_first_user_msg {
                 let first_part = prompt.split("[Attached").next().unwrap_or(prompt);
                 let first_line = first_part
                     .lines()
@@ -1767,6 +1772,7 @@ impl AgentRuntime {
                     );
                     turn.emit("title", json!({"title": auto_title})).await;
                 }
+                self.schedule_conversation_title(cid);
             }
             let db = self.db.clone();
             tokio::task::spawn_blocking(move || {
@@ -2261,9 +2267,6 @@ impl AgentRuntime {
                             true,
                         )
                         .await;
-                }
-                if !meta_ctx.meta_from_llm && allow_ai_title {
-                    self.schedule_conversation_title(cid);
                 }
             }
         }
