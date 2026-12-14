@@ -73,12 +73,13 @@
       applyProviderChrome(ptype, plabel);
       Agy.syncComposerModelChip();
 
+      const reachable = st.desktop_reachable != null ? Boolean(st.desktop_reachable) : Boolean(st.healthy);
       const dot = $("status-dot");
-      const dotCls = "status-dot " + (st.desktop_reachable ? (st.loaded ? "online" : "standby") : "offline");
+      const dotCls = "status-dot " + (reachable ? (st.loaded ? "online" : "standby") : "offline");
       dot.className = dotCls;
       const sideDot = $("sidebar-status-dot");
       if (sideDot) sideDot.className = dotCls;
-      if (st.desktop_reachable) {
+      if (reachable) {
         if (ptype === "strata") {
           $("status-primary").textContent = `${st.model || "Strata"} · ${st.loaded ? "Loaded" : "Standby"}`;
           const gpu = st.gpu ? `${st.gpu.name} (${Math.round(st.gpu.used_mib)}/${Math.round(st.gpu.total_mib)} MiB · ${Math.round(st.gpu.temp_c)}°C)` : `${st.host}:${st.port}`;
@@ -93,6 +94,19 @@
         $("status-secondary").textContent = ptype === "strata"
           ? `${st.host}:${st.port} · Click Wake or open Settings`
           : `${st.base_url || st.host || "Unconfigured"} · Open Settings to configure`;
+      }
+      // Keep the Auto/Review pill aligned with the active conversation's
+      // persisted approval settings whenever status refreshes (covers boot,
+      // remote toggle changes, and stale SSE state).
+      const conv = state.conversations.find((c) => c.id === state.activeConvId);
+      if (conv) {
+        renderApprovalModePill(
+          conv.allow_all_tools && !(conv.review_file_edits == null ? true : Boolean(conv.review_file_edits)) ? "yolo" : "standard",
+          {
+            allow_all_tools: conv.allow_all_tools == null ? false : Boolean(conv.allow_all_tools),
+            review_file_edits: conv.review_file_edits == null ? true : Boolean(conv.review_file_edits),
+          }
+        );
       }
       return st;
     } catch (e) {

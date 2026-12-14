@@ -21,6 +21,7 @@ pub struct EngineStatus {
     pub healthy: bool,
     pub loading: bool,
     pub backend: String,
+    pub device: String,
     pub model_path: String,
     pub model_name: String,
     pub base_url: String,
@@ -258,6 +259,21 @@ impl EngineManager {
             "--metrics".to_string(),
             "--slots".to_string(),
         ];
+        // Pin llama-server to a single adapter on iGPU/dGPU machines: pass the
+        // configured device selection verbatim (Vulkan device index/name or a
+        // ROCm HIP device id). Empty = all devices (legacy behaviour).
+        let dev = ec.device.trim();
+        if !dev.is_empty() {
+            let mut parts = dev.split(',').map(str::trim).filter(|p| !p.is_empty());
+            if let Some(first) = parts.next() {
+                args.push("--device".to_string());
+                args.push(first.to_string());
+                for extra in parts {
+                    args.push("--device".to_string());
+                    args.push(extra.to_string());
+                }
+            }
+        }
         let has_alias = ec.extra_args.iter().any(|a| a == "--alias" || a == "-a");
         if !has_alias {
             let clean_alias = clean_model_display_name(&ec.model_path);
@@ -805,6 +821,7 @@ impl EngineManager {
             healthy,
             loading: *self.is_loading.lock().await,
             backend: cfg.engine.backend.clone(),
+            device: cfg.engine.device.clone(),
             model_path: cfg.engine.model_path.clone(),
             model_name,
             base_url: cfg.llama_base_url(),

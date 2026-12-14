@@ -398,11 +398,26 @@ pub(super) async fn build_status_payload(st: &AppState) -> Value {
         .and_then(|v| v.as_u64())
         .unwrap_or(cfg.engine.idle_unload_minutes as u64);
 
+    // Full adapter list (iGPU/dGPU aware) so the UI can pick the --device target.
+    let gpus = match tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(HardwareProfile::detect),
+    )
+    .await
+    {
+        Ok(Ok(hw)) => hw.gpus,
+        _ => Vec::new(),
+    };
+
     json!({
         "ok": healthy,
+        // Frontend contract aliases: the UI keys its status dot/text on these.
+        "desktop_reachable": healthy,
+        "host": target_url.trim_start_matches("http://").trim_start_matches("https://"),
         "provider_type": conn_type,
         "provider_label": label,
         "label": label,
+        "gpus": gpus,
         "model": resolved_model,
         "models": models,
         "loaded": if is_remote { healthy } else { eng.healthy },

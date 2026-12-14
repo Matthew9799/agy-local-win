@@ -684,6 +684,16 @@
             </div>
             <div class="two-col" style="align-items:end;margin-top:8px;">
               <div class="field-group">
+                <label class="field-label" for="eng-device-input" title="Passes --device to llama-server. On iGPU/dGPU machines pick ONLY the GPU you need.">GPU Device (--device, empty = all GPUs)</label>
+                <input id="eng-device-input" type="text" class="input-text mono" placeholder="e.g. 0 (Vulkan device index / HIP id)" />
+              </div>
+              <div class="field-group">
+                <span class="field-label">Detected GPUs</span>
+                <div id="eng-gpu-list" class="sessions-list" style="max-height:132px;overflow:auto;"></div>
+              </div>
+            </div>
+            <div class="two-col" style="align-items:end;margin-top:8px;">
+              <div class="field-group">
                 <label class="field-label" for="eng-ctx-size">Context Window (tokens)</label>
                 <input id="eng-ctx-size" type="number" class="input-text mono" value="65536" step="1024" min="2048" />
               </div>

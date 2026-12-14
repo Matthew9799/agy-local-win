@@ -150,8 +150,10 @@
     if (_statusPollTimer) clearInterval(_statusPollTimer);
     _statusPollTimer = setInterval(() => {
       if (_sessionEpoch !== myEpoch) return;
-      if (!state.streaming) Agy.refreshStatus();
-    }, 25000);
+      // Poll continuously (including while streaming) so the topbar status
+      // icon reflects engine/provider transitions live.
+      Agy.refreshStatus();
+    }, 10000);
 
     if (_syncPollTimer) clearInterval(_syncPollTimer);
     _syncPollTimer = setInterval(() => {

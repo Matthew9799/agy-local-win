@@ -68,7 +68,7 @@ impl AgentRuntime {
         }
         let upstream = self.resolve_upstream(&conv.model).await;
         let can_call = !upstream.base_url.trim().is_empty()
-            && (!upstream.is_local_managed || self.engine.status().await.healthy);
+            && (!upstream.is_local_managed || self.engine.ensure_loaded().await.is_ok());
         if !can_call {
             return json!({"ok": false, "error": "Upstream not ready"});
         }
@@ -83,11 +83,28 @@ impl AgentRuntime {
              {{\"title\": \"<3-5 word Title-Case title>\"}}\n\n{transcript}"
         );
         let raw = self.one_shot_completion(&upstream, &prompt, 64).await;
-        let new_title = raw
+        let mut new_title = raw
             .as_deref()
             .map(|r| parse_json_or_text_title(&strip_chat_meta_tags(r)))
             .unwrap_or_default();
-        if !new_title.is_empty() && new_title != conv.title {
+        // Small/local models sometimes parrot the prompt's example titles
+        // verbatim ("Run Docker FFmpeg Version", …) or return nothing at all.
+        // Fall back to a deterministic first-user-line title instead.
+        if new_title.is_empty() || is_prompt_example_title(&new_title) {
+            if let Some(first_user) = msgs.iter().find(|m| m["role"].as_str() == Some("user")) {
+                let content = first_user["content"].as_str().unwrap_or("");
+                let first_line = content
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("");
+                new_title = format_clean_chat_title(&clean_push_text(first_line, 56));
+            }
+        }
+        if new_title.is_empty() || is_prompt_example_title(&new_title) {
+            return json!({"ok": false, "error": "No usable title from LLM"});
+        }
+        if new_title != conv.title {
             let _ = self.db.update_conversation(
                 cid,
                 Some(&new_title),
@@ -161,7 +178,7 @@ impl AgentRuntime {
 
         let upstream = self.resolve_upstream(&conv.model).await;
         let can_call_llm = !upstream.base_url.trim().is_empty()
-            && (!upstream.is_local_managed || self.engine.status().await.healthy);
+            && (!upstream.is_local_managed || self.engine.ensure_loaded().await.is_ok());
 
         let mut summary = String::new();
         let mut used_transcript: Option<Vec<Value>> = None;
@@ -327,7 +344,7 @@ pub fn parse_json_or_text_title(raw: &str) -> String {
                 if let Ok(v) = serde_json::from_str::<Value>(&trimmed[start..=end]) {
                     if let Some(t) = v.get("title").and_then(|x| x.as_str()) {
                         let fmt = format_clean_chat_title(t);
-                        if !fmt.is_empty() {
+                        if !fmt.is_empty() && !is_prompt_example_title(&fmt) {
                             return fmt;
                         }
                     }
@@ -336,6 +353,18 @@ pub fn parse_json_or_text_title(raw: &str) -> String {
         }
     }
     parse_title_and_summary(trimmed).0
+}
+
+/// Small/local models sometimes parrot the examples baked into the title
+/// prompt verbatim ("Run Docker FFmpeg Version", "Install Sportarr Docker
+/// Container", …). Those are boilerplate, never real conversation titles.
+fn is_prompt_example_title(t: &str) -> bool {
+    matches!(
+        t.trim().to_ascii_lowercase().as_str(),
+        "run docker ffmpeg version"
+            | "web server access troubleshooting"
+            | "install sportarr docker container"
+    )
 }
 
 pub fn conversation_summary_transcript(messages: &[Value], max_msgs: usize, per_msg: usize) -> String {
@@ -371,6 +400,11 @@ pub fn parse_title_and_summary(raw: &str) -> (String, String) {
                     .and_then(|x| x.as_str())
                     .map(|x| clean_push_text(x, 140))
                     .unwrap_or_default();
+                let t = if t.is_empty() || is_prompt_example_title(&t) {
+                    String::new()
+                } else {
+                    t
+                };
                 if !t.is_empty() || !s.is_empty() {
                     return (t, s);
                 }

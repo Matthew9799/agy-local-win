@@ -85,6 +85,12 @@ pub struct EngineConfig {
     /// Preferred GPU backend: "auto", "vulkan", "rocm", or "cpu"
     #[serde(default = "default_backend")]
     pub backend: String,
+    /// GPU device selection passed verbatim as `--device` (empty = all devices).
+    /// On iGPU/dGPU machines set this to only the GPU you need (e.g. a Vulkan
+    /// device index/name or a ROCm HIP device id) so llama-server never spreads
+    /// layers across adapters it should not touch.
+    #[serde(default)]
+    pub device: String,
     /// Path to llama-server(.exe); auto-discovered inside <data_dir>/engines if empty
     pub binary_path: String,
     /// Path to ROCm / HIP runtime DLL dependency folder inside <data_dir>/engines/rocm-deps
@@ -149,6 +155,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             backend: default_backend(),
+            device: String::new(),
             binary_path: String::new(),
             rocm_deps_dir: String::new(),
             model_path: String::new(),

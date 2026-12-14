@@ -26,6 +26,7 @@
     renderProfilesUi,
     activateProfile,
     applyConfigData,
+    renderApprovalModePill,
     syncComposerModelChip,
     showModelSheetView,
     renderModelSheetList,
@@ -308,6 +309,18 @@
     $("toggle-allow-all").addEventListener("change", syncActiveConvSettings);
     $("toggle-outside-reads").addEventListener("change", syncActiveConvSettings);
     $("toggle-review-edits").addEventListener("change", syncActiveConvSettings);
+    $("toggle-allow-all").addEventListener("change", () => {
+      syncActiveConvSettings();
+      // Keep the topbar Auto/Review pill in lockstep with the approval toggle
+      // even while no turn is streaming (the SSE approval_mode event only
+      // fires at turn start otherwise).
+      const allow = $("toggle-allow-all").checked;
+      const reviewEdits = !$("toggle-review-edits").checked;
+      renderApprovalModePill(allow && reviewEdits ? "yolo" : "standard", {
+        allow_all_tools: allow,
+        review_file_edits: reviewEdits,
+      });
+    });
 
     $("idle-unload-select").addEventListener("change", async () => {
       const mins = Number($("idle-unload-select").value);

@@ -1,6 +1,17 @@
 use serde::{Deserialize, Serialize};
 use sysinfo::System;
 
+/// One physical display adapter discovered on the host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuInfo {
+    pub name: String,
+    pub vendor: String,
+    /// Adapter RAM in GiB (0 when unknown / on unified-memory iGPUs).
+    pub vram_gib: f64,
+    /// True for integrated GPUs sharing system RAM.
+    pub is_integrated: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardwareProfile {
     pub os: String,
@@ -18,6 +29,42 @@ pub struct HardwareProfile {
     pub vulkan_available: bool,
     pub recommended_backend: String,
     pub gfx_target: String,
+    /// Every display adapter found on the host (iGPU/dGPU aware).
+    pub gpus: Vec<GpuInfo>,
+}
+
+/// Heuristic: does this GPU name look like an integrated (iGPU) part?
+fn name_is_integrated(name: &str, gib: f64) -> bool {
+    let low = name.to_lowercase();
+    low.contains("integrated")
+        || low.contains("ap u")
+        || low.contains("uhd graphics")
+        || low.contains("hd graphics")
+        || low.contains("iris")
+        || low.contains("radeon(tm) graphics")
+        || low.contains("780m")
+        || low.contains("760m")
+        || low.contains("890m")
+        || low.contains("880m")
+        || low.contains("860m")
+        || low.contains("840m")
+        || low.contains("8060s")
+        || low.contains("8050s")
+        || low.contains("8040s")
+        || (gib > 0.0 && gib <= 2.0)
+}
+
+fn vendor_for_name(name: &str) -> String {
+    let low = name.to_lowercase();
+    if low.contains("amd") || low.contains("radeon") {
+        "AMD".to_string()
+    } else if low.contains("nvidia") || low.contains("geforce") || low.contains("rtx") || low.contains("gtx") {
+        "NVIDIA".to_string()
+    } else if low.contains("intel") || low.contains("arc") || low.contains("uhd") || low.contains("iris") {
+        "Intel".to_string()
+    } else {
+        "Unknown".to_string()
+    }
 }
 
 impl HardwareProfile {
@@ -36,7 +83,7 @@ impl HardwareProfile {
             .unwrap_or_else(|| "Unknown CPU".to_string());
         let total_ram_gib = (sys.total_memory() as f64) / (1024.0 * 1024.0 * 1024.0);
 
-        let (gpu_name, gpu_vram_gib) = detect_gpu_info(total_ram_gib);
+        let (gpu_name, gpu_vram_gib, gpus) = detect_gpu_info(total_ram_gib);
         let gpu_lower = gpu_name.to_lowercase();
         let cpu_lower = cpu_brand.to_lowercase();
 
@@ -114,6 +161,7 @@ impl HardwareProfile {
             vulkan_available,
             recommended_backend,
             gfx_target,
+            gpus,
         }
     }
 
@@ -135,25 +183,26 @@ impl HardwareProfile {
             vulkan_available: true,
             recommended_backend: if rocm_available { "rocm" } else { "vulkan" }.to_string(),
             gfx_target: "gfx1150".to_string(),
+            gpus: vec![GpuInfo {
+                name: "AMD Radeon 890M Graphics (RDNA 3.5)".to_string(),
+                vendor: "AMD".to_string(),
+                vram_gib: 32.0,
+                is_integrated: true,
+            }],
         }
     }
 }
 
-fn detect_gpu_info(total_ram_gib: f64) -> (String, f64) {
+/// Enumerate ALL display adapters (iGPU + dGPU). First element is the
+/// primary/best GPU for inference (discrete preferred over integrated).
+fn detect_gpu_info(total_ram_gib: f64) -> (String, f64, Vec<GpuInfo>) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        // 1. Fast Registry probe (zero PowerShell/WMI popup overhead)
-        if let Some((reg_name, reg_gib)) = query_windows_registry_gpu() {
-            if !reg_name.is_empty() && !reg_name.to_lowercase().contains("basic display") {
-                let eff_gib = if reg_gib > 0.1 { reg_gib } else { (total_ram_gib * 0.5).min(32.0) };
-                return (reg_name, eff_gib);
-            }
-        }
-
-        // 2. Hidden PowerShell WMI fallback (CREATE_NO_WINDOW guarantees zero console flash)
+        // 1. Hidden PowerShell WMI probe — the only source that lists EVERY adapter
+        // (registry enumeration cannot reliably distinguish iGPU vs dGPU).
         let ps = r#"Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM | ConvertTo-Json -Compress"#;
         if let Ok(out) = std::process::Command::new("powershell")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps])
@@ -168,51 +217,94 @@ fn detect_gpu_info(total_ram_gib: f64) -> (String, f64) {
                     } else {
                         vec![val]
                     };
-                    let mut best_name = String::new();
-                    let mut best_vram = 0.0_f64;
+                    let mut gpus: Vec<GpuInfo> = Vec::new();
                     for item in list {
-                        let name = item["Name"].as_str().unwrap_or("").to_string();
+                        let name = item["Name"].as_str().unwrap_or("").trim().to_string();
                         if name.is_empty() || name.to_lowercase().contains("basic display") {
                             continue;
                         }
                         let raw_bytes = item["AdapterRAM"].as_f64().unwrap_or(0.0);
+                        // WMI AdapterRAM is a u32 — saturates at 4 GiB, so trust the
+                        // registry qwMemorySize whenever the adapter reports real VRAM.
                         let mut gib = raw_bytes / (1024.0 * 1024.0 * 1024.0);
                         if gib >= 3.9 {
                             if let Some(reg_gib) = query_windows_qw_memory_gib() {
                                 gib = reg_gib;
                             }
                         }
-                        if name.to_lowercase().contains("radeon") || gib > best_vram {
-                            best_name = name;
-                            best_vram = gib;
-                        }
+                        let is_int = name_is_integrated(&name, gib);
+                        gpus.push(GpuInfo {
+                            name,
+                            vendor: vendor_for_name(&name),
+                            vram_gib: gib,
+                            is_integrated: is_int,
+                        });
                     }
-                    if !best_name.is_empty() {
-                        if best_vram <= 0.1 {
-                            best_vram = (total_ram_gib * 0.5).min(32.0);
+                    if !gpus.is_empty() {
+                        // Prefer discrete GPU with real VRAM; fall back to first found.
+                        gpus.sort_by(|a, b| {
+                            b.is_integrated
+                                .cmp(&a.is_integrated)
+                                .then(b.vram_gib.partial_cmp(&a.vram_gib).unwrap_or(std::cmp::Ordering::Equal))
+                        });
+                        let eff_default = (total_ram_gib * 0.5).min(32.0);
+                        for g in gpus.iter_mut() {
+                            if g.vram_gib <= 0.1 && g.is_integrated {
+                                g.vram_gib = eff_default;
+                            }
                         }
-                        return (best_name, best_vram);
+                        let primary = gpus.first().cloned().unwrap();
+                        return (primary.name, primary.vram_gib, gpus);
                     }
                 }
+            }
+        }
+
+        // 2. Fast Registry fallback (single-name; multi-adapter machines rely on step 1).
+        if let Some((reg_name, reg_gib)) = query_windows_registry_gpu() {
+            if !reg_name.is_empty() && !reg_name.to_lowercase().contains("basic display") {
+                let eff_gib = if reg_gib > 0.1 { reg_gib } else { (total_ram_gib * 0.5).min(32.0) };
+                let g = GpuInfo {
+                    name: reg_name.clone(),
+                    vendor: vendor_for_name(&reg_name),
+                    vram_gib: eff_gib,
+                    is_integrated: name_is_integrated(&reg_name, eff_gib),
+                };
+                return (reg_name, eff_gib, vec![g]);
             }
         }
     }
 
     #[cfg(not(windows))]
     {
+        let mut gpus: Vec<GpuInfo> = Vec::new();
         if let Ok(out) = std::process::Command::new("lspci").output() {
             let txt = String::from_utf8_lossy(&out.stdout);
             for line in txt.lines() {
                 if line.contains("VGA") || line.contains("Display") || line.contains("3D") {
                     if let Some((_, name)) = line.split_once(": ") {
-                        return (name.trim().to_string(), (total_ram_gib * 0.5).min(32.0));
+                        let name = name.trim().to_string();
+                        let gib = (total_ram_gib * 0.5).min(32.0);
+                        let is_int = name_is_integrated(&name, gib);
+                        let vendor = vendor_for_name(&name);
+                        gpus.push(GpuInfo { name, vendor, vram_gib: gib, is_integrated: is_int });
                     }
                 }
             }
         }
+        if !gpus.is_empty() {
+            gpus.sort_by(|a, b| b.is_integrated.cmp(&a.is_integrated));
+            let primary = gpus.first().cloned().unwrap();
+            return (primary.name, primary.vram_gib, gpus);
+        }
     }
 
-    ("Generic GPU".to_string(), (total_ram_gib * 0.5).min(16.0))
+    let name = "Generic GPU".to_string();
+    (
+        name.clone(),
+        (total_ram_gib * 0.5).min(16.0),
+        vec![GpuInfo { name, vendor: "Unknown".to_string(), vram_gib: 0.0, is_integrated: false }],
+    )
 }
 
 #[cfg(windows)]

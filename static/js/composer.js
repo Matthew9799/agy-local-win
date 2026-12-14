@@ -120,8 +120,9 @@
       const st = await refreshStatus();
       if (!st) { appendTerminalOutput("/status", "Failed to query status.", "error"); return true; }
       const ptype = st.provider_type || "strata";
+      const reachable = st.desktop_reachable != null ? Boolean(st.desktop_reachable) : Boolean(st.healthy);
       const lines = [
-        `Provider:  ${st.provider_label || st.engine || ptype} (${st.desktop_reachable ? "ONLINE" : "OFFLINE"})`,
+        `Provider:  ${st.provider_label || st.engine || ptype} (${reachable ? "ONLINE" : "OFFLINE"})`,
         `Endpoint:  ${st.base_url || `${st.host}:${st.port}`}`,
         `Model:     ${st.model || "n/a"}${ptype === "strata" ? ` (${st.loaded ? "loaded" : "unloaded"})` : ""}`,
         `Context:   ${st.context_native ? st.context_native.toLocaleString() + " tokens" : "n/a"}`,
@@ -138,7 +139,7 @@
       } else if (st.models?.length) {
         lines.push(`Models:    ${st.models.slice(0, 8).join(", ")}${st.models.length > 8 ? "…" : ""}`);
       }
-      appendTerminalOutput("/status", lines.join("\n"), st.desktop_reachable ? "online" : "offline");
+      appendTerminalOutput("/status", lines.join("\n"), reachable ? "online" : "offline");
       return true;
     }
 
