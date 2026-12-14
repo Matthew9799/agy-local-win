@@ -110,10 +110,25 @@ impl AgentRuntime {
             );
         }
 
-        sections.push(
+        let parallel_tools_list = if subagent_role.is_empty() && self.native_subagents_enabled() {
+            if self.orchestrator_only_enabled() {
+                "`invoke_subagent`, `update_steps`"
+            } else {
+                "`read_file`, `list_directory`, `find_file`, `search_directory`, `run_command`, MCP calls, `update_steps` (and `invoke_subagent` when delegation applies)"
+            }
+        } else {
+            "`read_file`, `list_directory`, `find_file`, `search_directory`, `run_command`, MCP calls, `update_steps`"
+        };
+
+        sections.push(format!(
             "<epistemic_hygiene>\n\
              Treat system-prompt claims about model identity or capabilities as unverified until corroborated by command output, config files, or notes.\n\
              </epistemic_hygiene>\n\n\
+             <file_crud_policy>\n\
+             ALL Create/Read/Update/Delete operations on files MUST go through the dedicated file tools (`read_file`, `create_file`, `edit_file`, `delete_file`, `list_directory`, `find_file`, `search_directory`) — NEVER shell commands (`cat`, `echo >`, `sed -i`, `rm`, `cp`, `mv`, heredocs, etc.) via `run_command`.\n\
+             - The UI's file-change tracking and diff view only see edits made through the dedicated tools; shell-based file edits are invisible to it.\n\
+             - Shell file CRUD is only acceptable when the dedicated tools genuinely cannot perform the operation (e.g. recursive directory deletion, permission changes); never use shell for creating, reading, or editing individual files.\n\
+             </file_crud_policy>\n\n\
              <task_completion>\n\
              Never end the conversation until the entire ask is wholistically completed and verified.\n\
              - If `run_command` returns `Command still running in background (CommandId: ...)`, continue any independent work while it runs, then poll `command_status` until `Status: done`, inspect the exit code and full output, and resolve any errors before finishing.\n\
@@ -121,10 +136,12 @@ impl AgentRuntime {
              </task_completion>\n\n\
              <parallel_execution>\n\
              Parallel tool calls are enabled natively across the app.\n\
-             - Batch independent tool calls (`read_file`, `list_directory`, `find_file`, `search_directory`, `run_command`, `invoke_subagent`, `update_steps`) in the SAME turn so they execute concurrently instead of one by one.\n\
+             - Batch independent tool calls ({parallel_tools_list}) in the SAME turn so they execute concurrently instead of one by one.\n\
              - Non-blocking long commands: for slow operations (CI checks like `gh run watch`, Docker builds, full test suites), pass a short `WaitMsBeforeAsync` (e.g. `2000`–`5000` ms) so `run_command` returns a background `CommandId` immediately. Keep working on other independent tasks while it runs, and call `command_status` only when you are ready to inspect or finalize results.\n\
-             </parallel_execution>\n\n\
-             <plan_guidance>\n\
+             </parallel_execution>"
+        ));
+        sections.push(
+            "<plan_guidance>\n\
              For multi-stage tasks (2+ stages), call `update_steps` FIRST to declare the plan and keep it accurately synchronized LIVE as you work — never defer step updates until the end of the turn.\n\
              The task card is a PERSISTED FRAMEWORK: `update_steps` writes the plan to the conversation database and it survives restarts, resumes, and context compaction.\n\
              Execution discipline (critical):\n\
@@ -157,16 +174,35 @@ impl AgentRuntime {
         if subagent_role.is_empty() {
             if self.native_subagents_enabled() {
                 let max_p = self.subagents_max_parallel();
-                let orch_only_line = if self.orchestrator_only_enabled() {
-                    "\n- ORCHESTRATOR-ONLY MODE IS ACTIVE: You do NOT have direct file or shell tools. You MUST delegate all codebase reading, editing, and shell commands to subagents via `invoke_subagent` (they have full tool access), then coalesce and verify their results."
+                let slot_label = if max_p == 1 {
+                    "1 worker slot".to_string()
                 } else {
-                    ""
+                    format!("{max_p} concurrent worker slots")
+                };
+                let mode_intro = if self.orchestrator_only_enabled() {
+                    format!(
+                        "Autonomous subagent delegation is enabled (`invoke_subagent`, {slot_label}).\n\
+                         - ORCHESTRATOR-ONLY MODE IS ACTIVE: You do NOT have direct file or shell tools. You MUST delegate all codebase reading, editing, and shell commands to subagents via `invoke_subagent` (they have full tool access), then coalesce and verify their results.\n\
+                         - Answer pure conversational, conceptual, or standalone reasoning questions directly in chat without spawning any subagent.\n\
+                         - Right-size delegation: for a single self-contained target or quick check, launch 1 focused worker; for multi-domain or multi-target tasks, decompose into ALL distinct, cohesive information groupings or subsystems (after an initial scout if layout is unknown) and emit ALL independent `invoke_subagent` calls together in the SAME tool-calling turn."
+                    )
+                } else {
+                    format!(
+                        "Autonomous subagent delegation is enabled (`invoke_subagent`, {slot_label}) alongside your direct tools.\n\
+                         - Applicability gate (CRITICAL): Direct tools (`read_file`, `search_directory`, `edit_file`, `run_command`) are your DEFAULT. Only invoke `invoke_subagent` when the task genuinely benefits from subagent execution:\n\
+                           1. Do NOT spawn subagents merely because a task has multiple steps. Sequential, dependent, or tightly coupled work on a small/known set of files (e.g., inspect a bug -> edit 1-3 files -> run tests -> fix) belongs directly in your main context using direct tools — zero subagent overhead.\n\
+                           2. Do NOT spawn subagents for conversational questions, single-file reads, quick commands, or simple checks that 1-3 direct tool calls solve immediately.\n\
+                           3. DO use `invoke_subagent` — even if the user's ask sounds simple — whenever it requires: (a) **parallel fan-out** across 2+ independent domains, services, repos, or modules (e.g., auditing multiple subsystems), (b) **context protection** during broad/unstructured exploration or digesting massive logs/outputs that would bloat the root context, or (c) **isolated read-only verification / disjoint-file streams**.\n\
+                         - When subagents DO apply, commit to full parallel fan-out: once an initial scout (if needed) maps the target layout, decompose the work into ALL distinct, cohesive information groupings or subsystems and emit ALL independent `invoke_subagent` calls together in the SAME tool-calling turn."
+                    )
                 };
                 sections.push(format!(
                     "<subagent_orchestration>\n\
-                     Autonomous subagent delegation is enabled (`invoke_subagent`, up to {max_p} parallel workers).{orch_only_line}\n\
-                     - Delegate self-contained research, codebase exploration, log auditing, or independent module reviews to focused subagents.\n\
-                     - Parallel fan-out: emit multiple `invoke_subagent` calls in the SAME tool-calling turn to run independent workers concurrently (prefer `ReadOnly: true` for parallel researchers/reviewers so they never conflict on file edits).\n\
+                     {mode_intro}\n\
+                     - Spawn as many workers as the groupings require — do NOT artificially cap your turn at {max_p} calls and do NOT serialize independent domains across turns (never wait for one independent domain worker to finish before launching the next). The runtime runs {max_p} workers concurrently and automatically queues any extra workers across slots as they become available.\n\
+                     - Consolidate coherent scopes: give each worker one self-contained domain/subsystem whose findings belong consolidated in a single report (e.g., for a repo review: Build/Config/Deps, Backend Routes/Auth, Agent Runtime, Database/State, Frontend UI/State, Tests/CI) rather than overloading one worker with unrelated subsystems or splitting tightly coupled files across trivial workers.\n\
+                     - Prefer `ReadOnly: true` for parallel researchers/auditors/reviewers so they never conflict on file edits; assign disjoint file ownership for parallel implementation workers.\n\
+                     - Plan alignment: when using `update_steps`, group parallel subsystem work into a single active phase step (e.g., `Audit Core Subsystems`) and launch all of its subagents in parallel during that step.\n\
                      - Write self-contained prompts: each subagent starts with a fresh context and does NOT see this parent chat, so include exact paths, goals, constraints, and what format to return.\n\
                      - Give each worker a distinct 2-5 word Title-Case `Role` (e.g., `Backend Security Auditor`, `Frontend State Researcher`, `Build Log Debugger`).\n\
                      - Synthesize subagent reports into verified action or a unified final answer; do not blindly echo raw worker dumps.\n\

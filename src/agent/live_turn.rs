@@ -1,5 +1,6 @@
 //! Live turn SSE broadcast state, pending tool approvals, and pending interactive questions.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -147,6 +148,11 @@ pub struct LiveTurn {
     pub content: std::sync::Mutex<String>,
     pub assistant_msg_id: std::sync::Mutex<String>,
     pub total_tokens: AtomicU64,
+    /// Pre-write file snapshots + edit ordering for file-change diff tracking
+    /// (v5.5.0 port of agy-local-web 6e3efd5); also receives subagent-merged edits.
+    pub file_snapshots: std::sync::Mutex<HashMap<String, Option<String>>>,
+    pub edited_file_order: std::sync::Mutex<Vec<String>>,
+    pub file_changes: std::sync::Mutex<Vec<Value>>,
 }
 
 impl LiveTurn {
@@ -170,6 +176,9 @@ impl LiveTurn {
             content: std::sync::Mutex::new(String::new()),
             assistant_msg_id: std::sync::Mutex::new(String::new()),
             total_tokens: AtomicU64::new(0),
+            file_snapshots: std::sync::Mutex::new(HashMap::new()),
+            edited_file_order: std::sync::Mutex::new(Vec::new()),
+            file_changes: std::sync::Mutex::new(Vec::new()),
         }
     }
 

@@ -45,7 +45,8 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/ops/summary", get(api_ops_summary))
         .route("/api/ops/fail2ban/unban", post(api_ok_true))
         .route("/api/ops/run-script", post(api_ok_true))
-        .route("/api/ops/self-update", post(api_ok_true))
+        // v5.5.1 (port of agy-local-web 444ab1f): self-update route removed — Windows
+        // builds update via the installer/service; no self-update API surface.
         .route("/api/backup/export", get(api_backup_export))
         .route("/api/ops/file-backups", get(api_file_backup_status))
         .route("/api/ops/file-backups/sweep", post(api_file_backup_sweep))

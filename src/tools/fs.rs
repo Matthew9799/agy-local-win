@@ -569,7 +569,7 @@ fn execute_sync_fs_tool_inner(
             None,
         ),
         "update_steps" => (plain("Steps updated.".to_string()), None),
-        "edit_file" | "replace_file_content" => {
+        "edit_file" | "replace_file_content" | "patch_file" => {
             if read_only {
                 (plain("Error: read-only mode prevents editing files.".to_string()), None)
             } else {

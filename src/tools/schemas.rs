@@ -238,7 +238,7 @@ pub fn builtin_tool_schemas(
             ),
             fn_schema(
                 "delete_file",
-                "Delete a file on disk.",
+                "Delete a file on disk. NOTE: this deletes a single file only — for removing directories or bulk tree deletes use `run_command` with `rm -rf` (the one acceptable shell file-removal case).",
                 json!({
                     "type": "object",
                     "properties": {"path": {"type": "string"}},
@@ -247,7 +247,7 @@ pub fn builtin_tool_schemas(
             ),
             fn_schema(
                 "run_command",
-                "Execute a shell command in the workspace (bash on Linux/macOS, cmd.exe on Windows). Defaults to waiting up to 45s before returning a background CommandId. For long-running CI checks, builds, or test suites, pass a short WaitMsBeforeAsync (e.g. 2000-5000) so it backgrounds immediately and you can do other work in parallel, then poll `command_status` until Status is `done` before finishing.",
+                "Execute a shell command in the workspace (bash on Linux/macOS, cmd.exe on Windows). Defaults to waiting up to 45s before returning a background CommandId. For long-running CI checks, builds, or test suites, pass a short WaitMsBeforeAsync (e.g. 2000-5000) so it backgrounds immediately and you can do other work in parallel, then poll `command_status` until Status is `done` before finishing. NEVER use this for file create/read/edit/delete (cat, echo >, sed -i, rm, cp, mv) — those MUST go through the dedicated file tools so the UI tracks the change.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -290,17 +290,22 @@ pub fn builtin_tool_schemas(
     }
 
     if enable_subagents {
+        let subagent_desc = if delegate_only {
+            "Delegate workspace or shell subtasks to an autonomous subagent (orchestrator-only mode: direct file/shell tools are disabled; answer pure conversational or no-tool questions directly without calling this). Use 1 focused worker for a single self-contained target, or emit multiple invoke_subagent calls in the SAME turn for independent domain groupings; the runtime runs workers concurrently up to the configured slot limit and queues additional workers automatically."
+        } else {
+            "Delegate a subtask to an autonomous subagent ONLY when subagent execution is warranted: (1) 2+ independent workstreams, targets, or subsystems that benefit from parallel fan-out, (2) broad/noisy exploration or large log digestion that would bloat the main context, or (3) isolated read-only/disjoint verification. Do NOT call this for single-file lookups, straightforward edits, or linear dependent multi-step work — handle those directly with your own tools. When subagents ARE warranted (even in a simple-sounding multi-target ask), emit all independent invoke_subagent calls in the SAME turn without self-limiting to the slot count; the runtime queues across slots automatically."
+        };
         tools.push(fn_schema(
             "invoke_subagent",
-            "Delegate a self-contained subtask to an autonomous subagent and receive its findings.",
+            subagent_desc,
             json!({
                 "type": "object",
                 "properties": {
-                    "Prompt": {"type": "string", "description": "Clear task prompt and what to return"},
+                    "Prompt": {"type": "string", "description": "Clear, self-contained task prompt (subagents do not see parent chat), including exact paths, scope, and what to return"},
                     "Role": {"type": "string", "description": "Confident, succinct 2-5 word Title-Case job role (e.g. 'Config File Auditor', 'Server Log Troubleshooter')"},
                     "Model": {"type": "string", "description": "Optional model override"},
                     "Workspace": {"type": "string", "description": "Optional workspace override"},
-                    "ReadOnly": {"type": "boolean"}
+                    "ReadOnly": {"type": "boolean", "description": "Set true for read-only exploration, auditing, or review workers so parallel workers never conflict on edits"}
                 },
                 "required": ["Prompt", "Role"]
             }),

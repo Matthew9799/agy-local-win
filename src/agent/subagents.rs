@@ -48,7 +48,7 @@ impl AgentRuntime {
         self.db
             .get_setting("subagents_orchestrator_only")
             .and_then(|v| v.as_bool())
-            .unwrap_or(true)
+            .unwrap_or(false)
     }
 
     pub fn subagents_max_parallel(&self) -> usize {
@@ -504,6 +504,38 @@ impl AgentRuntime {
         } else {
             "done"
         };
+
+        // v5.5.0 (port of agy-local-web 6e3efd5): surface subagent file edits on the
+        // parent conversation's live file-change tracking so worker edits appear in
+        // the parent UI diff view.
+        let (child_snaps, child_order) = {
+            let mut snaps = std::collections::HashMap::new();
+            let mut order = Vec::new();
+            for t in &cleanup.inserted_turns {
+                let order_snap = lock_unpoison(&t.edited_file_order).clone();
+                let snaps_snap = lock_unpoison(&t.file_snapshots).clone();
+                for p in &order_snap {
+                    if !snaps.contains_key(p) {
+                        if let Some(s) = snaps_snap.get(p) {
+                            snaps.insert(p.clone(), s.clone());
+                            order.push(p.clone());
+                        }
+                    }
+                }
+                for (p, s) in &snaps_snap {
+                    if !snaps.contains_key(p) {
+                        snaps.insert(p.clone(), s.clone());
+                        order.push(p.clone());
+                    }
+                }
+            }
+            (snaps, order)
+        };
+        if !child_snaps.is_empty() {
+            self.merge_subagent_file_changes(&parent_cid, child_snaps, child_order)
+                .await;
+        }
+
         self.db.subagent_run_update(
             &rid,
             Some(status),

@@ -10,9 +10,13 @@ const PATH_ARG_KEYS: &[&str] = &[
     "path",
     "Path",
     "TargetFile",
+    "TargetPath",
     "file_path",
+    "filepath",
     "AbsolutePath",
     "FilePath",
+    "file",
+    "filename",
     "Path_",
 ];
 

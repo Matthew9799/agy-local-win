@@ -48,7 +48,7 @@
       const nativeEl = $("subagents-native");
       if (nativeEl) nativeEl.checked = Boolean(s.native_enabled);
       const orchOnlyEl = $("subagents-orchestrator-only");
-      if (orchOnlyEl) orchOnlyEl.checked = s.orchestrator_only == null ? true : Boolean(s.orchestrator_only);
+      if (orchOnlyEl) orchOnlyEl.checked = Boolean(s.orchestrator_only);
       _orchMaxParallel = Number(s.max_parallel ?? 2);
       _orchActiveCount = Number(s.active ?? 0);
       const badge = $("subagents-badge");

@@ -229,7 +229,7 @@
     }
     wrap.appendChild(timeline);
 
-    if (latestFileChanges && Array.isArray(latestFileChanges.files) && latestFileChanges.files.length) {
+    if (m.status !== "streaming" && latestFileChanges && Array.isArray(latestFileChanges.files) && latestFileChanges.files.length) {
       wrap.appendChild(buildFileChangesCardEl(latestFileChanges, { cid: state.activeConvId, msgId: m.id || "" }));
     }
 
@@ -314,6 +314,29 @@
 
     wrap.querySelector(".msg-footer")?.remove();
     wrap.appendChild(buildAssistantFooter(m, index));
+
+    if (m.status !== "streaming") {
+      const fcSeg = [...(m.segments || [])].reverse().find((s) => s.type === "file_changes" && Array.isArray(s.files) && s.files.length);
+      if (fcSeg) mountFileChangesCard(wrap, fcSeg, state.activeConvId, m.id || "");
+    }
+  }
+
+  function mountFileChangesCard(wrap, fcSeg, cid, msgId) {
+    if (!wrap) return null;
+    const old = wrap.querySelector(":scope > .fc-card");
+    if (!fcSeg || !Array.isArray(fcSeg.files) || !fcSeg.files.length) {
+      if (old) old.remove();
+      return null;
+    }
+    const fresh = buildFileChangesCardEl(fcSeg, { cid: cid || state.activeConvId, msgId: msgId || "" });
+    if (old && old.classList.contains("is-collapsed")) fresh.classList.add("is-collapsed");
+    if (old) old.replaceWith(fresh);
+    else {
+      const anchor = wrap.querySelector(":scope > .shared-files-tray") || wrap.querySelector(":scope > .msg-footer");
+      if (anchor) wrap.insertBefore(fresh, anchor);
+      else wrap.appendChild(fresh);
+    }
+    return fresh;
   }
 
   const INITIAL_RENDER_WINDOW = 20;
@@ -442,6 +465,7 @@
     INITIAL_RENDER_WINDOW,
     renderMessageNode,
     buildAssistantFooter,
+    mountFileChangesCard,
     finalizeAssistantRow,
     renderMessages,
     isNearBottom,

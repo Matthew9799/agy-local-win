@@ -17,8 +17,8 @@
     buildSubagentsProgressPanelHtml,
     buildToolCardHtml,
     buildStepsCardHtml,
-    buildFileChangesCardEl,
     buildSharedFilesCardEl,
+    mountFileChangesCard,
     renderMessageNode,
     finalizeAssistantRow,
     renderMessages,
@@ -682,6 +682,13 @@
         if (finalStatus === "done") el.open = false;
       });
       wrapEl.querySelectorAll(".agy-working-line").forEach((el) => el.remove());
+      if (finalStatus === "done" || finalStatus === "error" || finalStatus === "cancelled") {
+        flushTextRender(true);
+        const fcSeg = [...asstMsg.segments].reverse().find((s) => s.type === "file_changes" && Array.isArray(s.files) && s.files.length);
+        if (fcSeg) {
+          mountFileChangesCard(wrapEl, fcSeg, state.activeConvId, asstMsg.id || "");
+        }
+      }
     };
 
     const flushThoughtRender = (finalize = false) => {
@@ -952,20 +959,9 @@
             const existingIdx = asstMsg.segments.findIndex((s) => s.type === "file_changes");
             if (existingIdx >= 0) asstMsg.segments[existingIdx] = fcSeg;
             else asstMsg.segments.push(fcSeg);
+            // Defer rendering the code-change table until the final turn finishes responding.
             const wrapEl = getLiveWrap();
-            if (wrapEl) {
-              const fresh = buildFileChangesCardEl(fcSeg, { cid: state.activeConvId, msgId: asstMsg.id || "" });
-              const old = wrapEl.querySelector(":scope > .fc-card");
-              const prev = wrapEl.querySelector(":scope > .fc-card.is-collapsed");
-              if (prev) fresh.classList.add("is-collapsed");
-              if (old) old.replaceWith(fresh);
-              else {
-                const footerEl = wrapEl.querySelector(":scope > .msg-footer");
-                if (footerEl) wrapEl.insertBefore(fresh, footerEl);
-                else wrapEl.appendChild(fresh);
-              }
-            }
-            scrollToBottom(false);
+            wrapEl?.querySelector(":scope > .fc-card")?.remove();
           } else if (evName === "shared_files" && Array.isArray(payload.files) && payload.files.length) {
             const sfSeg = { type: "shared_files", files: payload.files };
             const existingIdx = asstMsg.segments.findIndex((s) => s.type === "shared_files");

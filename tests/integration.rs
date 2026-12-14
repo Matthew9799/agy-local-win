@@ -2365,11 +2365,11 @@ fn test_notify_turn_done_dedupes_when_push_subscribed_v2_2_9() {
 }
 
 #[test]
-fn test_static_assets_cache_bumped_v82_modular() {
+fn test_static_assets_cache_bumped_v83_modular() {
     let html = std::fs::read_to_string("static/index.html").unwrap();
     let sw = std::fs::read_to_string("static/sw.js").unwrap();
 
-    assert!(sw.contains("const CACHE = \"agy-local-v82\""), "sw.js CACHE must be v82");
+    assert!(sw.contains("const CACHE = \"agy-local-v83\""), "sw.js CACHE must be v83");
     for css in [
         "tokens",
         "primitives",
@@ -2382,7 +2382,7 @@ fn test_static_assets_cache_bumped_v82_modular() {
         "modals",
         "responsive",
     ] {
-        let needle = format!("/static/css/{css}.css?v=82");
+        let needle = format!("/static/css/{css}.css?v=83");
         assert!(html.contains(&needle), "index.html must reference {needle}");
         assert!(sw.contains(&needle), "sw.js SHELL must pin {needle}");
     }
@@ -2404,12 +2404,12 @@ fn test_static_assets_cache_bumped_v82_modular() {
         "settings",
         "desktop-engine",
     ] {
-        let needle = format!("/static/js/{js_mod}.js?v=82");
+        let needle = format!("/static/js/{js_mod}.js?v=83");
         assert!(html.contains(&needle), "index.html must reference {needle}");
         assert!(sw.contains(&needle), "sw.js SHELL must pin {needle}");
     }
-    assert!(html.contains("src=\"/static/app.js?v=82\""), "index.html must reference app.js?v=82");
-    assert!(sw.contains("\"/static/app.js?v=82\""), "sw.js SHELL must pin app.js?v=82");
+    assert!(html.contains("src=\"/static/app.js?v=83\""), "index.html must reference app.js?v=83");
+    assert!(sw.contains("\"/static/app.js?v=83\""), "sw.js SHELL must pin app.js?v=83");
     assert!(html.contains("id=\"desktop-engine-block\""), "Win desktop engine block must be preserved");
     assert!(html.contains("id=\"conn-probed-models\""), "Win probed model pills container must be preserved");
     assert!(html.contains("id=\"btn-open-model-manager\""), "Win model manager button must be preserved");
@@ -2520,24 +2520,32 @@ fn test_file_changes_card_state_persistence_v2_2_10() {
         "toggling must persist the new choice"
     );
 
-    // Both call sites pass the per-chat identity.
+    // v5.5.0 (port of agy-local-web 6e3efd5): file-changes card is deferred to turn
+    // end and mounted via the shared mountFileChangesCard helper carrying cid+msgId.
     assert!(
-        messages_js.contains("buildFileChangesCardEl(latestFileChanges, { cid: state.activeConvId, msgId: m.id || \"\" });")
-            || messages_js.contains("buildFileChangesCardEl(latestFileChanges, { cid: state.activeConvId, msgId: m.id || \"\" }));"),
-        "the persisted re-render must pass cid+msgId"
+        messages_js.contains("function mountFileChangesCard(wrap, fcSeg, cid, msgId)"),
+        "the shared mountFileChangesCard helper must exist"
     );
     assert!(
-        streaming_js.contains("buildFileChangesCardEl(fcSeg, { cid: state.activeConvId, msgId: asstMsg.id || \"\" });"),
-        "the live SSE handler must pass cid+msgId"
+        messages_js.contains("buildFileChangesCardEl(fcSeg, { cid: cid || state.activeConvId, msgId: msgId || \"\" })"),
+        "mountFileChangesCard must build the card with the persisted cid+msgId identity"
+    );
+    assert!(
+        streaming_js.contains("mountFileChangesCard(wrapEl, fcSeg, state.activeConvId, asstMsg.id || \"\");"),
+        "the finalize handler must mount the deferred file-changes card with cid+msgId"
     );
 
-    // The live handler must not re-open a collapsed card when replacing it.
+    // The live SSE handler must defer rendering until the turn finishes.
     assert!(
-        streaming_js.contains("const prev = wrapEl.querySelector(\":scope > .fc-card.is-collapsed\");"),
-        "the live handler must carry the collapsed state across replacements"
+        streaming_js.contains("Defer rendering the code-change table until the final turn finishes responding."),
+        "the live SSE handler must not render the card mid-turn"
     );
     assert!(
-        streaming_js.contains("if (prev) fresh.classList.add(\"is-collapsed\");"),
-        "the replacement card must inherit the collapsed state"
+        streaming_js.contains("wrapEl?.querySelector(\":scope > .fc-card\")?.remove();"),
+        "the live SSE handler must drop any stale card while streaming"
+    );
+    assert!(
+        streaming_js.contains("if (finalStatus === \"done\" || finalStatus === \"error\" || finalStatus === \"cancelled\")"),
+        "the card must mount on any terminal final status"
     );
 }

@@ -12,16 +12,16 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=23" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/css/tokens.css?v=82" />
-  <link rel="stylesheet" href="/static/css/primitives.css?v=82" />
-  <link rel="stylesheet" href="/static/css/layout.css?v=82" />
-  <link rel="stylesheet" href="/static/css/chat.css?v=82" />
-  <link rel="stylesheet" href="/static/css/markdown.css?v=82" />
-  <link rel="stylesheet" href="/static/css/activity.css?v=82" />
-  <link rel="stylesheet" href="/static/css/composer.css?v=82" />
-  <link rel="stylesheet" href="/static/css/drawer.css?v=82" />
-  <link rel="stylesheet" href="/static/css/modals.css?v=82" />
-  <link rel="stylesheet" href="/static/css/responsive.css?v=82" />
+  <link rel="stylesheet" href="/static/css/tokens.css?v=83" />
+  <link rel="stylesheet" href="/static/css/primitives.css?v=83" />
+  <link rel="stylesheet" href="/static/css/layout.css?v=83" />
+  <link rel="stylesheet" href="/static/css/chat.css?v=83" />
+  <link rel="stylesheet" href="/static/css/markdown.css?v=83" />
+  <link rel="stylesheet" href="/static/css/activity.css?v=83" />
+  <link rel="stylesheet" href="/static/css/composer.css?v=83" />
+  <link rel="stylesheet" href="/static/css/drawer.css?v=83" />
+  <link rel="stylesheet" href="/static/css/modals.css?v=83" />
+  <link rel="stylesheet" href="/static/css/responsive.css?v=83" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -843,8 +843,8 @@
                 <span><strong>Automatic model-spawned subagents</strong> <span class="muted tiny">(enables <code>invoke_subagent</code> &amp; parallel fan-out)</span></span>
               </label>
               <label class="toggle-item">
-                <input id="subagents-orchestrator-only" type="checkbox" checked />
-                <span><strong>Orchestrator-only root model</strong> <span class="muted tiny">(root model delegates all file/shell work to subagents &amp; only coalesces results)</span></span>
+                <input id="subagents-orchestrator-only" type="checkbox" />
+                <span><strong>Orchestrator-only root model</strong> <span class="muted tiny">(optional strict mode: strips direct file/shell tools from the root model so all workspace work delegates to subagents)</span></span>
               </label>
               <label class="toggle-item">
                 <input id="subagents-enabled" type="checkbox" />
@@ -1245,22 +1245,22 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/js/core.js?v=82" defer></script>
-  <script src="/static/js/markdown.js?v=82" defer></script>
-  <script src="/static/js/auth.js?v=82" defer></script>
-  <script src="/static/js/context-pill.js?v=82" defer></script>
-  <script src="/static/js/models.js?v=82" defer></script>
-  <script src="/static/js/conversations.js?v=82" defer></script>
-  <script src="/static/js/attachments.js?v=82" defer></script>
-  <script src="/static/js/tools-ui.js?v=82" defer></script>
-  <script src="/static/js/messages.js?v=82" defer></script>
-  <script src="/static/js/streaming.js?v=82" defer></script>
-  <script src="/static/js/composer.js?v=82" defer></script>
-  <script src="/static/js/drawers.js?v=82" defer></script>
-  <script src="/static/js/subagents.js?v=82" defer></script>
-  <script src="/static/js/workflows.js?v=82" defer></script>
-  <script src="/static/js/settings.js?v=82" defer></script>
-  <script src="/static/js/desktop-engine.js?v=82" defer></script>
-  <script src="/static/app.js?v=82" defer></script>
+  <script src="/static/js/core.js?v=83" defer></script>
+  <script src="/static/js/markdown.js?v=83" defer></script>
+  <script src="/static/js/auth.js?v=83" defer></script>
+  <script src="/static/js/context-pill.js?v=83" defer></script>
+  <script src="/static/js/models.js?v=83" defer></script>
+  <script src="/static/js/conversations.js?v=83" defer></script>
+  <script src="/static/js/attachments.js?v=83" defer></script>
+  <script src="/static/js/tools-ui.js?v=83" defer></script>
+  <script src="/static/js/messages.js?v=83" defer></script>
+  <script src="/static/js/streaming.js?v=83" defer></script>
+  <script src="/static/js/composer.js?v=83" defer></script>
+  <script src="/static/js/drawers.js?v=83" defer></script>
+  <script src="/static/js/subagents.js?v=83" defer></script>
+  <script src="/static/js/workflows.js?v=83" defer></script>
+  <script src="/static/js/settings.js?v=83" defer></script>
+  <script src="/static/js/desktop-engine.js?v=83" defer></script>
+  <script src="/static/app.js?v=83" defer></script>
 </body>
 </html>

@@ -48,8 +48,9 @@ pub fn is_spurious_cancel_chunk(chunk: &str) -> bool {
 
 pub use ask_user::{format_ask_user_answer_result, parse_ask_user_args};
 pub use diff::{
-    build_file_diff_entry, compute_approval_diff, compute_approval_diff_with_policy,
-    read_text_snapshot,
+    build_file_diff_entry, capture_pre_shell_state, collect_post_shell_changes,
+    compute_approval_diff, compute_approval_diff_with_policy, read_text_snapshot,
+    PreShellFileState, DIFF_SNAPSHOT_MAX_BYTES,
 };
 pub use fs::{
     execute_sync_fs_tool, execute_sync_fs_tool_with_tid, execute_tool, execute_tool_with_policy,
