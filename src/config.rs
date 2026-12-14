@@ -195,7 +195,7 @@ impl AppConfig {
             if let Ok(local) = std::env::var("LOCALAPPDATA") {
                 return PathBuf::from(local).join("AgyLocal");
             }
-            return PathBuf::from(r"C:\ProgramData\AgyLocal");
+            PathBuf::from(r"C:\ProgramData\AgyLocal")
         }
         #[cfg(not(windows))]
         {
@@ -224,7 +224,7 @@ impl AppConfig {
             if let Ok(profile) = std::env::var("USERPROFILE") {
                 return PathBuf::from(profile);
             }
-            return PathBuf::from(r"C:\");
+            PathBuf::from(r"C:\")
         }
         #[cfg(not(windows))]
         {
