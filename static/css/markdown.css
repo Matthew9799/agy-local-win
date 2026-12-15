@@ -69,6 +69,26 @@
   justify-content: center;
 }
 
+.md-chart-block {
+  position: relative;
+  margin: 12px 0;
+  padding: 12px;
+  border-radius: 10px;
+  background: #0d121c;
+  border: 1px solid var(--border);
+  min-height: 220px;
+  height: 280px;
+}
+.md-chart-block canvas { width: 100% !important; height: 100% !important; }
+.md-chart-block .chart-empty,
+.md-chart-block .chart-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  min-height: 190px;
+}
+
 .leaked-tool-card {
   margin: 8px 0;
   padding: 7px 10px;

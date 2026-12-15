@@ -1,0 +1,19 @@
+# Vendored frontend assets — pinned versions, verified by Dockerfile at build time.
+# Regenerate: curl the URL, then `sha256sum` the file and update this manifest.
+# NOTE: no inline comments allowed after the filename — sha256sum -c treats the
+# whole remainder of the line as the path.
+#
+# addon-fit.min.js       — @xterm/addon-fit@0.10.0 (lib/addon-fit.min.js)
+# chart.umd.min.js       — chart.js@4.4.7 (dist/chart.umd.min.js)
+# highlight-dark.min.css — highlight.js@11.10.0 (build/styles/github-dark.min.css)
+# highlight.min.js       — highlight.js@11.10.0 (build/highlight.min.js)
+# mermaid.min.js         — mermaid@11.4.1 (dist/mermaid.min.js)
+# xterm.min.css          — @xterm/xterm@5.5.0 (css/xterm.min.css)
+# xterm.min.js           — @xterm/xterm@5.5.0 (lib/xterm.min.js)
+a6a7bbb33569f16aa3e18d71425e34d035fc89a0b7e8cba084f8855f91aa38f1  addon-fit.min.js
+206b6e8bb00fc7bba2c7ee80ca41db3e9e05ba7be0aa35abeba9cfd5357f5d0e  chart.umd.min.js
+9f208d022102b1d0c7aebfecd8e42ca7997d5de636649d2b31ea63093d809019  highlight-dark.min.css
+471ef9ae90c407af440fcdc48edfeeb562106b3267bd12d99071c162fb52ed32  highlight.min.js
+a43bc1afd446f9c4cc66ac5dd45d02e8d65e26fc5344ec0ef787f88d6ddb6f9e  mermaid.min.js
+f7f724aea2bb620a6482bfb8e4bdecfae1152b0c7facef55fbda61f3b6cfedb2  xterm.min.css
+4196e242ef1cf4c2adead8d97f4a772a69576076f70b095e004b4abbb049e7bf  xterm.min.js

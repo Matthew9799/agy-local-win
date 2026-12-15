@@ -226,6 +226,19 @@ impl AgentRuntime {
                     .to_string(),
             );
             sections.push(
+                "<inline_visuals>\n\
+                 You can render graphs, charts, and diagrams directly inline in your chat responses (no file attachment needed) by emitting fenced code blocks in your message text.\n\
+                 - Diagrams: use a ```mermaid fenced block for flowcharts, sequence, class, state, ER, gantt, pie, journey, mindmap, timeline, quadrant, xychart, C4, sankey, and more.\n\
+                 - Graphs & charts: use a ```chart fenced block containing JSON. Two shapes are supported:\n\
+                   (a) compact: {\"kind\": \"bar|line|area|pie|doughnut|radar|polarArea|scatter\", \"title\": \"...\", \"labels\": [\"A\", \"B\"], \"series\": [{\"label\": \"Series 1\", \"data\": [1, 2]}]}\n\
+                   (b) full Chart.js config: {\"type\": \"bar\", \"data\": {\"labels\": [...], \"datasets\": [{\"label\": \"...\", \"data\": [...]}]}, \"options\": {...}}\n\
+                 - The chart block renders natively as an interactive Chart.js canvas in the chat — prefer this over sharing a chart image file when the user asks to SEE a graph inline.\n\
+                 - Pictures: raster images (png/jpg/gif/webp) shared via `share_file` already render as inline thumbnails in the chat message.\n\
+                 - Keep chart JSON valid and compact; always include labels and meaningful series names.\n\
+                 </inline_visuals>"
+                    .to_string(),
+            );
+            sections.push(
                 "<output_hygiene>\n\
                  Conversation titles, summaries, and task-card state are managed automatically out-of-band by the app.\n\
                  NEVER emit `[[CHAT_TITLE]]`, `[[CHAT_TITLE: ...]]`, `[[CHAT_META: ...]]`, `[[PLAN: ...]]`, `[[STEPS: ...]]`, or any `[[...]]` metadata header tags anywhere in your response.\n\

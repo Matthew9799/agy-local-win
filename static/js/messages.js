@@ -40,7 +40,7 @@
           }).join("")}</div>`
         : "";
       const bubbleHtml = parsed.cleanText ? `<div class="msg-bubble user">${escapeHtml(parsed.cleanText)}</div>` : "";
-      row.innerHTML = `${cardsHtml}${bubbleHtml}<div class="msg-actions"><button type="button" class="btn btn-ghost btn-xs act-fork">⑂ Edit &amp; Fork</button></div>`;
+      row.innerHTML = cardsHtml + bubbleHtml + `<div class="msg-actions"><button type="button" class="btn btn-ghost btn-xs act-fork">⑂ Edit &amp; Fork</button></div>`;
       row.querySelectorAll(".chat-upload-card").forEach((btn) => {
         btn.addEventListener("click", () => {
           const f = parsed.files[Number(btn.dataset.uploadIdx)];

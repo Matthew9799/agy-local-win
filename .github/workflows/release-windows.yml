@@ -32,6 +32,9 @@ jobs:
           for f in static/app.js static/sw.js static/js/*.js; do
             node --check "$f"
           done
+      - name: Verify vendored frontend asset checksums
+        working-directory: static/vendor
+        run: sha256sum -c VENDOR_CHECKSUMS.sha256
       - name: Run full Rust test suite (Linux)
         run: cargo test --locked -- --nocapture
 

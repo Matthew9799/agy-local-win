@@ -1,4 +1,4 @@
-/* Markdown rendering & progressive enhancement (code copy, hljs, mermaid) */
+/* Markdown rendering & progressive enhancement (code copy, hljs, mermaid, inline charts) */
 (() => {
   "use strict";
   const Agy = window.Agy;
@@ -70,6 +70,14 @@
     });
   }
 
+  function isChartLang(lang) {
+    return lang === "chart" || lang === "charts" || lang === "chartjs";
+  }
+
+  function isMermaidSource(code) {
+    return /^\s*(graph\s+|flowchart\s+|sequenceDiagram|classDiagram|stateDiagram|erDiagram|gantt|pie\b|journey|gitGraph|mindmap|timeline|quadrantChart|xychart|C4Context|sankey|block-beta|architecture-beta|packet-beta|radar-beta|treemap|zenuml|mermaid)/im.test(code);
+  }
+
   function renderMarkdown(md, streaming = false) {
     if (!md) return "";
     const codeBlocks = [];
@@ -82,7 +90,7 @@
     }
     let text = raw.replace(/```([a-zA-Z0-9_+-]*)[^\n]*\n([\s\S]*?)```/g, (_, lang, code) => {
       const idx = codeBlocks.length;
-      codeBlocks.push({ lang: (lang || "text").toLowerCase(), code });
+      codeBlocks.push({ lang: (lang || "").toLowerCase(), code });
       return `\n\u0000CODE${idx}\u0000\n`;
     });
     // Contain any raw unparsed/truncated <tool_call> XML leaked into text
@@ -147,8 +155,11 @@
     });
     html = html.replace(/\u0000CODE(\d+)\u0000/g, (_, idxStr) => {
       const blk = codeBlocks[Number(idxStr)];
-      if (blk.lang === "mermaid") {
+      if (blk.lang === "mermaid" || (blk.lang !== "text" && isMermaidSource(blk.code))) {
         return `<div class="mermaid-wrap"><div class="mermaid">${escapeHtml(blk.code)}</div></div>`;
+      }
+      if (isChartLang(blk.lang)) {
+        return `<div class="md-chart-block" data-chart-src="${escapeHtml(blk.code)}"><div class="chart-empty muted small">Preparing chart…</div></div>`;
       }
       const cls = blk.lang && blk.lang !== "text" ? `language-${escapeHtml(blk.lang)}` : "";
       return `<div class="code-block"><div class="code-header"><span>${escapeHtml(blk.lang)}</span><button type="button" class="code-copy">Copy</button></div><pre><code class="${cls}">${escapeHtml(blk.code)}</code></pre></div>`;
@@ -196,6 +207,119 @@
       if (window.mermaid) runMermaid();
       else loadScriptOnce("/static/vendor/mermaid.min.js").then(runMermaid).catch(() => {});
     }
+    renderChartBlocks(container);
+  }
+
+  // ---------- Inline chart blocks (Chart.js) ----------
+  // Fenced ```chart blocks render as real charts instead of code. Two shapes are
+  // supported: (1) JSON Chart.js config {type, data, options}, (2) compact
+  // {kind, title, labels, series:[{label, data}]}. The latter is normalized to
+  // a Chart.js config, and JSON.parse is only attempted on strict JSON (keys
+  // must be double-quoted) so bare-identifier models never throw.
+
+  const CHART_PALETTE = ["#60a5fa", "#34d399", "#f59e0b", "#f472b6", "#a78bfa", "#22d3ee", "#fb923c", "#f87171"];
+
+  function strictJsonParse(s) {
+    const trimmed = String(s || "").trim();
+    if (!trimmed.startsWith("{") || !trimmed.includes('"')) return null;
+    try { return JSON.parse(trimmed); } catch { return null; }
+  }
+
+  function extractFirstJsonObject(s) {
+    const start = String(s || "").indexOf("{");
+    if (start < 0) return null;
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    for (let i = start; i < String(s).length; i++) {
+      const c = String(s)[i];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (c === "\\") esc = true;
+        else if (c === '"') inStr = false;
+        continue;
+      }
+      if (c === '"') inStr = true;
+      else if (c === "{") depth++;
+      else if (c === "}") { depth--; if (depth === 0) { try { return JSON.parse(String(s).slice(start, i + 1)); } catch { return null; } } }
+    }
+    return null;
+  }
+
+  function parseChartData(rawCode) {
+    const src = String(rawCode || "").trim();
+    if (!src) return null;
+    const parsed = strictJsonParse(src) || extractFirstJsonObject(src);
+    if (!parsed || typeof parsed !== "object") return null;
+    if (parsed.type && parsed.data) return { config: parsed, title: parsed.title || "" };
+    const kind = String(parsed.kind || parsed.chart || "").toLowerCase();
+    const labels = Array.isArray(parsed.labels) ? parsed.labels.map((l) => String(l)) : [];
+    const seriesRaw = Array.isArray(parsed.series) ? parsed.series : Array.isArray(parsed.datasets) ? parsed.datasets : [];
+    const series = seriesRaw
+      .filter((s) => s && typeof s === "object" && Array.isArray(s.data))
+      .map((s, i) => ({ label: String(s.label ?? `Series ${i + 1}`), data: s.data, kind: s.kind }));
+    if (!series.length || !series.some((s) => s.data.length)) return null;
+    const kindToType = { bar: "bar", column: "bar", line: "line", area: "line", pie: "pie", doughnut: "doughnut", donut: "doughnut", radar: "radar", polararea: "polarArea", scatter: "scatter" };
+    const type = kindToType[kind] || (kind === "" ? "bar" : null);
+    if (!type) return null;
+    const datasets = series.map((s, i) => ({
+      label: s.label,
+      data: s.data,
+      kind: s.kind,
+      borderColor: CHART_PALETTE[i % CHART_PALETTE.length],
+      backgroundColor: type === "line" ? "transparent" : CHART_PALETTE[i % CHART_PALETTE.length] + "B3",
+      tension: 0.3,
+      fill: type === "line" && kind === "area",
+    }));
+    return { config: { type, data: { labels, datasets } }, title: String(parsed.title || "") };
+  }
+
+  function chartConfigFor(type, config, title) {
+    const cfg = JSON.parse(JSON.stringify(config || {}));
+    if (!cfg.type) cfg.type = "bar";
+    if (cfg.type === "scatter") {
+      cfg.options = cfg.options || {};
+      cfg.options.scales = { x: { type: "linear", position: "bottom" }, y: { type: "linear" } };
+    }
+    const opts = cfg.options && typeof cfg.options === "object" ? cfg.options : (cfg.options = {});
+    opts.responsive = true;
+    opts.maintainAspectRatio = false;
+    if (!opts.plugins) opts.plugins = {};
+    opts.plugins.legend = { display: true, labels: { color: "#9aa4b2", boxWidth: 12 } };
+    if (!opts.scales && cfg.type !== "pie" && cfg.type !== "doughnut" && cfg.type !== "polarArea" && cfg.type !== "radar") {
+      opts.scales = { x: { ticks: { color: "#9aa4b2" }, grid: { color: "rgba(255,255,255,0.06)" } }, y: { ticks: { color: "#9aa4b2" }, grid: { color: "rgba(255,255,255,0.06)" }, beginAtZero: true } };
+    }
+    if (title && !(opts.plugins.title && opts.plugins.title.display)) {
+      opts.plugins.title = { display: true, text: String(title), color: "#e6edf3" };
+    }
+    return cfg;
+  }
+
+  let _chartInstances = [];
+
+  function renderChartBlocks(container) {
+    const nodes = [...container.querySelectorAll(".md-chart-block:not([data-chart-done])")];
+    if (!nodes.length) return;
+    const run = () => {
+      const live = nodes.filter((n) => !n.dataset.chartDone);
+      if (!live.length) return;
+      live.forEach((node) => {
+        node.dataset.chartDone = "1";
+        try {
+          const parsed = parseChartData(node.dataset.chartSrc || "");
+          if (!parsed || !window.Chart) { node.innerHTML = `<div class="chart-fallback muted small">Chart could not be rendered.</div>`; return; }
+          const canvas = document.createElement("canvas");
+          node.innerHTML = "";
+          node.appendChild(canvas);
+          const chart = new window.Chart(canvas, chartConfigFor(parsed.config.type, parsed.config, parsed.title));
+          _chartInstances.push(chart);
+        } catch {
+          node.innerHTML = `<div class="chart-fallback muted small">Chart could not be rendered.</div>`;
+        }
+      });
+    };
+    if (window.Chart) run();
+    else loadScriptOnce("/static/vendor/chart.umd.min.js").then(run).catch(() => {});
   }
 
   Object.assign(Agy, {
@@ -203,5 +327,7 @@
     stripMarkdownPreview,
     renderMarkdown,
     enhanceRenderedMarkdown,
+    parseChartData,
+    chartConfigFor,
   });
 })();

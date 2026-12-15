@@ -809,12 +809,15 @@
       if (!hunks.length) {
         codeDiv.innerHTML = `<div class="dr-trunc-note">No textual diff preview available (${escapeHtml(f.status || "changed")}).</div>`;
       } else {
-        codeDiv.innerHTML = hunks.map((h) => {
-          const gapHtml = Number(h.gap_before || 0) > 0
-            ? `<div class="dr-gap"><span>+${Number(h.gap_before)} more lines</span></div>`
-            : "";
-          return gapHtml + buildHunkLinesHtml(h.lines || []);
-        }).join("");
+        const hunkHtml = [];
+        for (const h of hunks) {
+          const gap = Number(h.gap_before || 0);
+          if (gap > 0) {
+            hunkHtml.push(`<div class="dr-gap"><span>+${gap} more lines</span></div>`);
+          }
+          hunkHtml.push(buildHunkLinesHtml(h.lines || []));
+        }
+        codeDiv.innerHTML = hunkHtml.join("");
       }
       fBody.appendChild(codeDiv);
       if (f.truncated) {

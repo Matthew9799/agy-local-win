@@ -119,7 +119,7 @@
           <span class="auto-stat-pill">${Number(s.total_schedules || 0)} automations</span>
           <span class="auto-stat-pill">${Number(s.enabled_schedules || 0)} enabled</span>
           <span class="auto-stat-pill">${Number(s.total_runs || 0)} runs</span>
-          ${s.running_runs ? `<span class="auto-stat-pill">${Number(s.running_runs)} running</span>` : ""}
+          <span class="auto-stat-pill">${Number(s.running_runs || 0)} running</span>
         `;
       }
       const schedules = data.schedules || [];
@@ -189,8 +189,8 @@
       $("ops-metrics").innerHTML = `
         <h4>Host Resources</h4>
         <div class="ops-grid">
-          <div class="ops-metric"><div class="muted small">CPU Load (1/5/15m)</div><div class="val">${ops.load.join(" / ")}</div></div>
-          <div class="ops-metric"><div class="muted small">RAM Used</div><div class="val">${ops.ram.used_gb} / ${ops.ram.total_gb} GB</div></div>
+          <div class="ops-metric"><div class="muted small">CPU Load (1/5/15m)</div><div class="val">${escapeHtml(ops.load.join(" / "))}</div></div>
+          <div class="ops-metric"><div class="muted small">RAM Used</div><div class="val">${escapeHtml(`${ops.ram.used_gb} / ${ops.ram.total_gb}`)} GB</div></div>
           ${diskHtml}
         </div>
       `;
