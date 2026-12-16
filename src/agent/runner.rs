@@ -188,7 +188,11 @@ struct TurnRunCtx<'a> {
     /// Full MCP tool specs — the schema source for on-demand activation.
     mcp_all: Vec<McpToolSpec>,
     /// v5.6.0: mutable deferred-tool state shared across the whole turn.
-    deferred_state: Arc<tokio::sync::Mutex<DeferredTurnState>>,
+    /// std::sync (not tokio) mutex: every critical section is pure in-memory
+    /// access with no await while held, matching the web repo. A tokio
+    /// mutex here forced `blocking_lock()` in sync contexts, which panics
+    /// when called from inside an async runtime worker thread.
+    deferred_state: Arc<std::sync::Mutex<DeferredTurnState>>,
     prompt: &'a str,
     assistant_msg_id: String,
     subagent_run_id: &'a str,
@@ -1438,7 +1442,7 @@ impl AgentRuntime {
                 }
             }
             if !requested.is_empty() {
-                let mut guard = ctx.deferred_state.lock().await;
+                let mut guard = lock_unpoison(&ctx.deferred_state);
                 let ds = &mut *guard;
                 if !ds.0.is_empty() {
                     let loaded =
@@ -1842,7 +1846,7 @@ impl AgentRuntime {
                 // next step onward via the per-step tool-set re-derivation).
                 let query = args_val["query"].as_str().unwrap_or("");
                 let (matches, activated_now, already_active) = {
-                    let mut guard = ctx.deferred_state.lock().await;
+                    let mut guard = lock_unpoison(&ctx.deferred_state);
                     let ds = &mut *guard;
                     let matches = search_deferred_tools(&ds.0, query);
                     let names: Vec<String> = matches
@@ -1937,7 +1941,7 @@ impl AgentRuntime {
             if is_unknown_tool_result(&tool_result) {
                 let unknown_name = parse_unknown_tool_name(&tool_result).unwrap_or_default();
                 let known_deferred = {
-                    let ds = ctx.deferred_state.lock().await;
+                    let ds = lock_unpoison(&ctx.deferred_state);
                     !unknown_name.is_empty()
                         && ds.0.iter().any(|d| d.exposed_name == unknown_name)
                 };
@@ -1948,11 +1952,11 @@ impl AgentRuntime {
                         "deferred MCP tool called without an advertised schema — repairing"
                     );
                     let repaired = {
-                        let ds = ctx.deferred_state.lock().await;
+                        let ds = lock_unpoison(&ctx.deferred_state);
                         deferred_dead_end_result(&unknown_name, &args_val, &ds.0, &ds.1)
                     };
                     {
-                        let mut guard = ctx.deferred_state.lock().await;
+                        let mut guard = lock_unpoison(&ctx.deferred_state);
                         let ds = &mut *guard;
                         let want = vec![unknown_name.clone()];
                         let loaded =
@@ -2339,21 +2343,14 @@ impl AgentRuntime {
         } else {
             Vec::new()
         };
-        let deferred_state: Arc<tokio::sync::Mutex<DeferredTurnState>> = Arc::new(
-            tokio::sync::Mutex::new((std::mem::take(&mut deferred_catalog), Vec::new(), Vec::new())),
+        let deferred_state: Arc<std::sync::Mutex<DeferredTurnState>> = Arc::new(
+            std::sync::Mutex::new((std::mem::take(&mut deferred_catalog), Vec::new(), Vec::new())),
         );
-        // Freshly created: uncontended and not yet shared across await points,
-        // so a blocking lock here cannot deadlock (the guard is dropped before
-        // any `.await`). Later step-loop access uses `.lock().await`.
-        let deferred_empty = {
-            let guard = deferred_state.blocking_lock();
-            guard.0.is_empty()
-        };
-        let tool_schemas = if !deferred_empty {
+        let tool_schemas = if !lock_unpoison(&deferred_state).0.is_empty() {
             // Build schemas with the eager MCP tools only, then append the
             // `mcp_search` gateway tool whose result carries the deferred catalog.
             let catalog_snapshot: Vec<String> = {
-                let guard = deferred_state.blocking_lock();
+                let guard = lock_unpoison(&deferred_state);
                 guard.0.iter().map(|d| d.exposed_name.clone()).collect()
             };
             let eager_mcp: Vec<McpToolSpec> = mcp_tools
@@ -2500,7 +2497,7 @@ impl AgentRuntime {
             // included from the next request onward. No-op when nothing was
             // activated.
             let tool_schemas = {
-                let ds = run_ctx.deferred_state.lock().await;
+                let ds = lock_unpoison(&run_ctx.deferred_state);
                 if ds.2.is_empty() {
                     tool_schemas.clone()
                 } else {
