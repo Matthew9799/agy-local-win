@@ -47,17 +47,18 @@ jobs:
       - name: Verify vendored frontend asset checksums
         working-directory: static/vendor
         run: sha256sum -c VENDOR_CHECKSUMS.sha256
-      - name: Pre-build test binaries
-        # Separate build step: compiles once, and the run step below reuses
-        # the identical artifacts (zero rebuild, sub-second).
-        run: cargo test --locked --no-run
-      - name: Run full Rust test suite (Linux)
+      - name: Install cargo-nextest (prebuilt)
+        # Prebuilt release binary (~5s download+extract) instead of `cargo
+        # install` compiling from source (~5min on the hosted runner).
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -sSL "https://get.nexte.st/latest/linux" | tar zxf - -C "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Run full Rust test suite (Linux, nextest parallel)
         # nextest (same rationale as the Windows job): process-per-test across
         # all cores, no long-pole serialization of one slow test binary. The
         # suite is hermetic, so parallel scheduling is safe.
-        run: |
-          cargo install cargo-nextest --locked --quiet
-          cargo nextest run --locked
+        run: cargo nextest run --locked
 
   test-and-build-windows:
     runs-on: windows-latest
@@ -89,8 +90,16 @@ jobs:
       # retry-free fail-fast reporting. Same tests, same assertions; the
       # `--test-threads=8` cargo run was already near this, but nextest also
       # removes the long-pole serialization of one slow test binary.
-      - name: Install cargo-nextest
-        run: cargo install cargo-nextest --locked --quiet
+      - name: Install cargo-nextest (prebuilt)
+        # Prebuilt release binary (~5s) instead of `cargo install` compiling
+        # from source (~5min on the hosted runner).
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://get.nexte.st/latest/windows" -OutFile "$env:RUNNER_TEMP\nextest.zip"
+          Expand-Archive -Path "$env:RUNNER_TEMP\nextest.zip" -DestinationPath "$env:RUNNER_TEMP\nextest"
+          New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.cargo\bin" | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\nextest\cargo-nextest.exe" "$env:USERPROFILE\.cargo\bin\"
+          Add-Content $env:GITHUB_PATH "$env:USERPROFILE\.cargo\bin"
 
       - name: Pre-build test binaries
         # `cargo nextest build` does not exist; cargo test --no-run compiles
