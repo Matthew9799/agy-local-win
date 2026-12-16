@@ -210,6 +210,11 @@ impl Database {
         ensure_column(&conn, "conversations", "summary_updated_at", "REAL NOT NULL DEFAULT 0");
         ensure_column(&conn, "conversations", "resume_note", "TEXT NOT NULL DEFAULT ''");
         ensure_column(&conn, "conversations", "mcp_servers_json", "TEXT NOT NULL DEFAULT '[]'");
+        // v5.5.8+ (port): MCP server registry enrichment — description +
+        // source_path let the scanner dedupe re-discovered scripts and let the
+        // Settings UI show provenance (mirrors agy-local-web's registry fields).
+        ensure_column(&conn, "mcp_servers", "description", "TEXT NOT NULL DEFAULT ''");
+        ensure_column(&conn, "mcp_servers", "source_path", "TEXT NOT NULL DEFAULT ''");
         ensure_column(&conn, "messages", "file_changes_json", "TEXT NOT NULL DEFAULT '[]'");
         ensure_column(&conn, "messages", "hidden", "INTEGER NOT NULL DEFAULT 0");
 

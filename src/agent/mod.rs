@@ -11,6 +11,14 @@ mod subagents;
 mod summaries;
 mod transcript;
 
+pub mod context_hygiene;
+
+pub use context_hygiene::{
+    build_reflection_notes_block, build_reflection_prompt, build_turn_trajectory_digest,
+    clear_stale_tool_results_named, parse_reflection_reply, reflection_enabled,
+    store_reflection_note, CLEAR_MIN_CHARS, CLEAR_KEEP_RECENT,
+};
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;

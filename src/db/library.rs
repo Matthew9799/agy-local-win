@@ -185,7 +185,7 @@ impl Database {
     pub fn list_mcp_servers(&self) -> Vec<serde_json::Value> {
         let conn = self.conn();
         let mut stmt = conn
-            .prepare("SELECT id, name, transport, command, args_json, url, env_json, enabled, source FROM mcp_servers ORDER BY created_at DESC")
+            .prepare("SELECT id, name, transport, command, args_json, url, env_json, enabled, source, COALESCE(description,''), COALESCE(source_path,'') FROM mcp_servers ORDER BY created_at DESC")
             .unwrap();
         stmt.query_map([], |r| {
             let args_s: String = r.get(4)?;
@@ -200,6 +200,8 @@ impl Database {
                 "env": serde_json::from_str::<serde_json::Value>(&env_s).unwrap_or_else(|_| serde_json::json!({})),
                 "enabled": r.get::<_, i64>(7)? != 0,
                 "source": r.get::<_, String>(8)?,
+                "description": r.get::<_, String>(9)?,
+                "source_path": r.get::<_, String>(10)?,
             }))
         })
         .unwrap()
@@ -227,12 +229,14 @@ impl Database {
             .unwrap_or_else(|| serde_json::json!({}));
         let enabled = item["enabled"].as_bool().unwrap_or(true);
         let source = item["source"].as_str().unwrap_or("manual");
+        let description = item["description"].as_str().unwrap_or("");
+        let source_path = item["source_path"].as_str().unwrap_or("");
 
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO mcp_servers (id, name, transport, command, args_json, url, env_json, enabled, source, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
-             ON CONFLICT(id) DO UPDATE SET name=excluded.name, transport=excluded.transport, command=excluded.command, args_json=excluded.args_json, url=excluded.url, env_json=excluded.env_json, enabled=excluded.enabled",
+            "INSERT INTO mcp_servers (id, name, transport, command, args_json, url, env_json, enabled, source, description, source_path, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, transport=excluded.transport, command=excluded.command, args_json=excluded.args_json, url=excluded.url, env_json=excluded.env_json, enabled=excluded.enabled, description=excluded.description, source_path=excluded.source_path",
             params![
                 id,
                 name,
@@ -243,9 +247,12 @@ impl Database {
                 serde_json::to_string(&env)?,
                 enabled as i64,
                 source,
+                description,
+                source_path,
                 now_ts()
             ],
         )?;
+        crate::mcp::invalidate_mcp_discovery_cache();
         Ok(serde_json::json!({
             "id": id,
             "name": name,
@@ -255,7 +262,9 @@ impl Database {
             "url": url,
             "env": env,
             "enabled": enabled,
-            "source": source
+            "source": source,
+            "description": description,
+            "source_path": source_path
         }))
     }
 
@@ -265,12 +274,14 @@ impl Database {
             "UPDATE mcp_servers SET enabled = ?1 WHERE id = ?2",
             params![enabled as i64, id],
         )?;
+        crate::mcp::invalidate_mcp_discovery_cache();
         Ok(n > 0)
     }
 
     pub fn delete_mcp_server(&self, id: &str) -> Result<bool> {
         let conn = self.conn();
         let n = conn.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])?;
+        crate::mcp::invalidate_mcp_discovery_cache();
         Ok(n > 0)
     }
 }

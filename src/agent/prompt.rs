@@ -5,6 +5,7 @@ use std::path::Path;
 use crate::db::Conversation;
 use crate::skills;
 
+use super::context_hygiene::build_reflection_notes_block;
 use super::AgentRuntime;
 
 pub const COMPACT_MARKER: &str = "[AGY_COMPACT]";
@@ -83,6 +84,17 @@ impl AgentRuntime {
 
         if !conv.resume_note.trim().is_empty() {
             sections.push(format!("<resume_note>\n{}\n</resume_note>", conv.resume_note.trim()));
+        }
+
+        // v5.5.8 (port): read-back half of the reflection loop — durable lessons
+        // extracted post-turn are injected here for every subsequent turn.
+        // Stable within a conversation once written (the reflection one-shot is
+        // spawned at turn end, after this prompt is built), so KV-prefix-safe.
+        if subagent_role.is_empty() {
+            let lessons_block = build_reflection_notes_block(self, &conv.id);
+            if !lessons_block.is_empty() {
+                sections.push(lessons_block);
+            }
         }
 
         if !skills_prompt.is_empty() {
@@ -248,6 +260,21 @@ impl AgentRuntime {
         }
 
         sections.push(COMPACTION_PROTOCOL.to_string());
+
+        // v5.6.0 (port): lazy MCP tool-loading contract — mirrors the web repo's
+        // `mcp_tool_policy` section so the model knows `mcp_search` finds AND
+        // loads deferred schemas, and must never emulate a discovered tool.
+        sections.push(
+            "<mcp_tool_policy>\n\
+             Lazily-loaded MCP tools follow a HARD CONTRACT — no exceptions, no guessing from memory:\n\
+             - Before attempting any task an MCP tool might cover (web search, email, notes, domain integrations), call `mcp_search` FIRST to check the deferred catalog. Never claim a tool exists or is unavailable based on assumption.\n\
+             - `mcp_search` both finds AND loads: every tool it lists is activated immediately and its full schema is attached to your tool list on the NEXT step. After it returns a match, call that tool by its exact name in your next step — do NOT search again for the same tool, and do NOT fall back to `run_command`/curl emulation when the tool exists.\n\
+             - If the tool does NOT exist in the catalog (search returned no match, or the catalog is empty/unavailable), revert to command-line calls (`run_command`, curl, CLIs) or other built-in tools — never stall waiting for a tool that will not load.\n\
+             - Never fabricate results for an MCP capability: report exactly which path you took (MCP tool vs shell fallback) when it matters.\n\
+             </mcp_tool_policy>"
+                .to_string(),
+        );
+
         sections.join("\n\n")
     }
 }

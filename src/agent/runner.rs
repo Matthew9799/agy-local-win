@@ -27,6 +27,11 @@ use crate::tools::{
     parse_ask_user_args, parse_step_operations, read_text_snapshot, step_to_json, truncate_chars,
     PlanStep, PreShellFileState, ToolExecResult, DIFF_SNAPSHOT_MAX_BYTES,
 };
+use crate::mcp::McpToolSpec;
+use crate::tools::{
+    activate_deferred_tools, is_unknown_tool_result, parse_unknown_tool_name, partition_mcp_tools,
+    search_deferred_tools, DeferredToolEntry, MCP_SEARCH_TOOL_NAME,
+};
 use crate::util::{lock_unpoison, now_ts};
 
 use super::live_turn::{LiveTurn, PendingApproval, PendingQuestion, QueuedPrompt, SseFrame};
@@ -44,6 +49,77 @@ use super::{AgentRuntime, HelperLlmGuard};
 const MAX_CONV_LOCKS: usize = 512;
 const MAX_LIVE_TRANSCRIPTS: usize = 128;
 const MAX_TERM_LRU: usize = 256;
+
+/// Max deferred tools whose schemas `mcp_search` activates per call
+/// (port of agy-local-web v5.6.0).
+const MCP_SEARCH_ACTIVATE_LIMIT: usize = 5;
+
+/// v5.6.0 (port): per-turn mutable deferred-tool state shared across the turn
+/// loop (Mutex guard so `&mut` catalog updates are visible to every later
+/// step's request build):
+/// - `0`: remaining deferred catalog entries (activated tools are removed)
+/// - `1`: activated tool names (idempotence across repeated activations)
+/// - `2`: full JSON schemas loaded on demand, appended to each request
+type DeferredTurnState = (Vec<DeferredToolEntry>, Vec<String>, Vec<Value>);
+
+/// v5.6.1 (port): render the self-describing recovery result for a deferred
+/// MCP tool called before its schema was advertised. Pure rendering half so it
+/// is unit-testable without a live turn: takes the catalog / activated names
+/// and the call args directly.
+fn deferred_dead_end_result(
+    fn_name: &str,
+    args_val: &Value,
+    catalog: &[DeferredToolEntry],
+    activated: &[String],
+) -> String {
+    let requested = args_val
+        .get("query")
+        .or_else(|| args_val.get("Query"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let hits = match &requested {
+        Some(q) => search_deferred_tools(catalog, q),
+        None => search_deferred_tools(catalog, ""),
+    };
+    let mut out = format!(
+        "Error: `{fn_name}` is not a callable tool — the runtime has no schema for it \
+         (lazy MCP tools are only callable once their schema has been advertised)."
+    );
+    if let Some(q) = &requested {
+        out.push_str(&format!(
+            "\nCatalog search for `{q}` returned {} match(es): {}",
+            hits.len(),
+            if hits.is_empty() {
+                "none".to_string()
+            } else {
+                hits.iter()
+                    .map(|h| h["name"].as_str().unwrap_or("").to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        ));
+    }
+    if !catalog.is_empty() {
+        let names: Vec<String> = catalog.iter().map(|d| d.exposed_name.clone()).collect();
+        out.push_str(&format!(
+            "\nRemaining deferred catalog ({}): {}",
+            names.len(),
+            names.join(", ")
+        ));
+    }
+    if !activated.is_empty() {
+        out.push_str(&format!(
+            "\nAlready activated this turn: {}",
+            activated.join(", ")
+        ));
+    }
+    out.push_str(
+        "\nRecover: call `mcp_search` with the capability keywords to load the schema, \nthen call the tool by its exact exposed name.",
+    );
+    out
+}
 
 fn is_tool_error_output(out: &str) -> bool {
     out.starts_with("Error:") || out.starts_with("Error ") || out.starts_with("Tool panicked:")
@@ -107,6 +183,12 @@ struct TurnRunCtx<'a> {
     read_only: bool,
     allow_subagents: bool,
     orchestrator_only: bool,
+    /// Discovered MCP tool specs for this turn, keyed by exposed name.
+    mcp_map: HashMap<String, McpToolSpec>,
+    /// Full MCP tool specs — the schema source for on-demand activation.
+    mcp_all: Vec<McpToolSpec>,
+    /// v5.6.0: mutable deferred-tool state shared across the whole turn.
+    deferred_state: Arc<tokio::sync::Mutex<DeferredTurnState>>,
     prompt: &'a str,
     assistant_msg_id: String,
     subagent_run_id: &'a str,
@@ -1342,6 +1424,37 @@ impl AgentRuntime {
             "tool_calls": step.tool_calls,
         }));
 
+        // v5.6.0 (port): on-demand schema activation — when this step called
+        // deferred MCP tools by name (discovered via `mcp_search`), load their
+        // full schemas now so the NEXT request advertises them. Before this,
+        // the call executed but the schema was never advertised — a dead-end
+        // for strict-schema clients and for the model on follow-up calls.
+        {
+            let mut requested: Vec<String> = Vec::new();
+            for tc in step.tool_calls.iter() {
+                let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
+                if ctx.mcp_map.contains_key(&name) && !requested.contains(&name) {
+                    requested.push(name);
+                }
+            }
+            if !requested.is_empty() {
+                let mut guard = ctx.deferred_state.lock().await;
+                let ds = &mut *guard;
+                if !ds.0.is_empty() {
+                    let loaded =
+                        activate_deferred_tools(&mut ds.0, &mut ds.1, &ctx.mcp_all, &requested);
+                    if !loaded.is_empty() {
+                        ds.2.extend(loaded);
+                        tracing::info!(
+                            cid = ctx.cid,
+                            tools = ?requested,
+                            "activated deferred MCP tool schema(s) on call"
+                        );
+                    }
+                }
+            }
+        }
+
         // Pre-launch parallel-safe `invoke_subagent` calls when auto-approved (yolo mode or ReadOnly: true),
         // skipping past non-mutating plan bookkeeping and read-only calls, and stopping before any
         // mutating, interactive, or approval-required call so ordering guarantees stay intact.
@@ -1461,7 +1574,12 @@ impl AgentRuntime {
                 }
                 let is_parallel_fs = is_parallel_read_fs_tool(&low)
                     || (low == "run_command" && !needs_approval(&ctx.approval_mode, &fn_name));
-                if !is_parallel_fs {
+                // v5.5.8 (port): auto-approved MCP calls join the parallel prefix
+                // (same policy as agy-local-web: MCP tools in non-yolo modes are
+                // pre-launchable when the approval policy does not gate them).
+                let is_mcp = ctx.mcp_map.contains_key(&fn_name)
+                    && !needs_approval(&ctx.approval_mode, &fn_name);
+                if !is_parallel_fs && !is_mcp {
                     break;
                 }
                 let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
@@ -1502,6 +1620,22 @@ impl AgentRuntime {
                 let read_only = ctx.read_only;
                 let sk = skills_dir.clone();
                 let is_run_cmd = fn_name.eq_ignore_ascii_case("run_command");
+                if is_mcp {
+                    // v5.5.8 (port): MCP tool call — dispatch to the MCP client
+                    // instead of the builtin FS/shell executor.
+                    let mcp_spec = ctx.mcp_map.get(&fn_name).cloned().expect("is_mcp checked");
+                    let handle = tokio::spawn(async move {
+                        let out = crate::mcp::call_mcp_tool(&mcp_spec, args_val).await;
+                        let err = if is_tool_error_output(&out) {
+                            out.clone()
+                        } else {
+                            String::new()
+                        };
+                        (out, err, None, None)
+                    });
+                    prelaunched_parallel.insert(idx, (t_idx, handle));
+                    continue;
+                }
                 let handle = tokio::spawn(async move {
                     let (exec_res, used_tid, pre_shell) = tokio::task::spawn_blocking(move || {
                         let pre_shell = if is_run_cmd && !read_only {
@@ -1641,6 +1775,7 @@ impl AgentRuntime {
                 || prelaunched_par.is_some()
                 || (ctx.orchestrator_only && !fn_name.eq_ignore_ascii_case("invoke_subagent"))
                 || sub_ro_auto
+                || fn_name.eq_ignore_ascii_case(MCP_SEARCH_TOOL_NAME)
             {
                 true
             } else if parse_err.is_some() {
@@ -1699,6 +1834,78 @@ impl AgentRuntime {
             } else if !approved {
                 tool_err = "Tool execution denied by user.".to_string();
                 "Denied by user.".to_string()
+            } else if fn_name.eq_ignore_ascii_case(MCP_SEARCH_TOOL_NAME) {
+                // v5.5.8/v5.6.0 (port): `mcp_search` returns matching deferred-tool
+                // catalog entries AND activates the top matches immediately — a
+                // match is only useful if the model can call it on the very next
+                // request, so its full schema is loaded now (advertised from the
+                // next step onward via the per-step tool-set re-derivation).
+                let query = args_val["query"].as_str().unwrap_or("");
+                let (matches, activated_now, already_active) = {
+                    let mut guard = ctx.deferred_state.lock().await;
+                    let ds = &mut *guard;
+                    let matches = search_deferred_tools(&ds.0, query);
+                    let names: Vec<String> = matches
+                        .iter()
+                        .take(MCP_SEARCH_ACTIVATE_LIMIT)
+                        .filter_map(|m| m["name"].as_str().map(str::to_string))
+                        .collect();
+                    let loaded =
+                        activate_deferred_tools(&mut ds.0, &mut ds.1, &ctx.mcp_all, &names);
+                    ds.2.extend(loaded);
+                    let q = query.trim().to_ascii_lowercase();
+                    let already: Vec<String> = ds
+                        .1
+                        .iter()
+                        .filter(|n| {
+                            !q.is_empty()
+                                && q.split_whitespace()
+                                    .any(|tok| n.to_ascii_lowercase().contains(tok))
+                        })
+                        .cloned()
+                        .collect();
+                    (matches.clone(), ds.2.clone(), already)
+                };
+                let mut out = if matches.is_empty() {
+                    if ctx.mcp_map.is_empty() {
+                        "No MCP tools are attached to this conversation."
+                    } else {
+                        "No deferred matches — all attached MCP tools are already fully advertised."
+                    }
+                    .to_string()
+                } else {
+                    format!(
+                        "Deferred MCP tool matches for `{query}`:\n{}",
+                        serde_json::to_string_pretty(&matches)
+                            .unwrap_or_else(|_| format!("{matches:?}"))
+                    )
+                };
+                if !activated_now.is_empty() {
+                    let names: Vec<String> = activated_now
+                        .iter()
+                        .filter_map(|v| v["function"]["name"].as_str().map(str::to_string))
+                        .collect();
+                    out.push_str(&format!(
+                        "\nActivated full schema(s) for: {}. Call {} by exact name in your next step.",
+                        names.join(", "),
+                        names.join(", ")
+                    ));
+                }
+                if !already_active.is_empty() {
+                    out.push_str(&format!(
+                        "\nAlready activated this turn: {}",
+                        already_active.join(", ")
+                    ));
+                }
+                out
+            } else if let Some(mcp_spec) = ctx.mcp_map.get(&fn_name).cloned() {
+                // v5.5.8 (port): serial-path MCP dispatch (approval-gated or
+                // single-call steps that were not pre-launched).
+                let out = crate::mcp::call_mcp_tool(&mcp_spec, args_val.clone()).await;
+                if is_tool_error_output(&out) {
+                    tool_err = out.clone();
+                }
+                out
             } else {
                 self.record_pre_write_snapshot_and_backup(
                     ctx,
@@ -1720,6 +1927,48 @@ impl AgentRuntime {
                 )
                 .await
             };
+
+            // v5.6.1 (port): deferred-call repair — an `Unknown tool 'x'` result
+            // for a name the lazy-loading catalog knows about means the call
+            // reached the runtime with no advertised schema. Replace the opaque
+            // error with the catalog state + recovery instructions, and
+            // activate the schema now so the NEXT request can carry it.
+            let mut tool_result = tool_result;
+            if is_unknown_tool_result(&tool_result) {
+                let unknown_name = parse_unknown_tool_name(&tool_result).unwrap_or_default();
+                let known_deferred = {
+                    let ds = ctx.deferred_state.lock().await;
+                    !unknown_name.is_empty()
+                        && ds.0.iter().any(|d| d.exposed_name == unknown_name)
+                };
+                if known_deferred {
+                    tracing::warn!(
+                        cid = ctx.cid,
+                        tool = %unknown_name,
+                        "deferred MCP tool called without an advertised schema — repairing"
+                    );
+                    let repaired = {
+                        let ds = ctx.deferred_state.lock().await;
+                        deferred_dead_end_result(&unknown_name, &args_val, &ds.0, &ds.1)
+                    };
+                    {
+                        let mut guard = ctx.deferred_state.lock().await;
+                        let ds = &mut *guard;
+                        let want = vec![unknown_name.clone()];
+                        let loaded =
+                            activate_deferred_tools(&mut ds.0, &mut ds.1, &ctx.mcp_all, &want);
+                        ds.2.extend(loaded);
+                    }
+                    tool_result = repaired;
+                    tool_err = format!(
+                        "Error: deferred MCP tool `{unknown_name}` was called before its schema was advertised; schema activated for the next request."
+                    );
+                } else if unknown_name.is_empty() {
+                    tool_result = format!(
+                        "{tool_result}\n\nIf this is an MCP tool, call `mcp_search` to list the deferred catalog and use its exact exposed name."
+                    );
+                }
+            }
 
             if is_file_modify_tool(&fn_name) && tool_err.is_empty() {
                 self.refresh_turn_file_changes(arts, &ctx.workspace);
@@ -2052,12 +2301,97 @@ impl AgentRuntime {
 
         let allow_subagents = subagent_run_id.is_empty() && self.native_subagents_enabled();
         let orchestrator_only = allow_subagents && self.orchestrator_only_enabled();
-        let tool_schemas = builtin_tool_schemas(
-            read_only,
-            allow_subagents,
-            subagent_run_id.is_empty(),
-            orchestrator_only,
+
+        // v5.5.8 lazy tool loading ("Tools Tax" mitigation, port of
+        // agy-local-web 26dfb39/ef70d51/873c0d2/45db153/919760b): discover
+        // this conversation's MCP tools once per turn. When more than
+        // MCP_DEFER_THRESHOLD tools are attached, advertise only a compact
+        // catalog via the `mcp_search` gateway tool and load full schemas on
+        // demand (see `activate_deferred_tools`). The catalog is decided once
+        // per turn BEFORE any request is built so the split is KV-prefix safe.
+        let selected_mcp_ids: Vec<String> = conv.mcp_servers.clone();
+        let mcp_tools =
+            crate::mcp::discover_enabled_mcp_tools(&self.db, &selected_mcp_ids).await;
+        let mcp_map: HashMap<String, McpToolSpec> = mcp_tools
+            .iter()
+            .map(|t| (t.exposed_name.clone(), t.clone()))
+            .collect();
+        let deferred_threshold = self
+            .db
+            .get_setting("mcp_defer_threshold")
+            .and_then(|v| v.as_i64())
+            .filter(|t| *t >= 4)
+            .unwrap_or(10) as usize;
+        let mcp_defer_enabled = self
+            .db
+            .get_setting("mcp_defer_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let mut deferred_catalog: Vec<DeferredToolEntry> = if mcp_tools.len() > deferred_threshold
+            && mcp_defer_enabled
+            && subagent_run_id.is_empty()
+        {
+            // Subagent turns keep the full eager set: their tool surface is
+            // small and short-lived; deferral would only add discovery latency.
+            let all_names: Vec<String> = mcp_tools.iter().map(|t| t.exposed_name.clone()).collect();
+            let (_eager, deferred) = partition_mcp_tools(&mcp_tools, &all_names);
+            deferred
+        } else {
+            Vec::new()
+        };
+        let deferred_state: Arc<tokio::sync::Mutex<DeferredTurnState>> = Arc::new(
+            tokio::sync::Mutex::new((std::mem::take(&mut deferred_catalog), Vec::new(), Vec::new())),
         );
+        // Freshly created: uncontended and not yet shared across await points,
+        // so a blocking lock here cannot deadlock (the guard is dropped before
+        // any `.await`). Later step-loop access uses `.lock().await`.
+        let deferred_empty = {
+            let guard = deferred_state.blocking_lock();
+            guard.0.is_empty()
+        };
+        let tool_schemas = if !deferred_empty {
+            // Build schemas with the eager MCP tools only, then append the
+            // `mcp_search` gateway tool whose result carries the deferred catalog.
+            let catalog_snapshot: Vec<String> = {
+                let guard = deferred_state.blocking_lock();
+                guard.0.iter().map(|d| d.exposed_name.clone()).collect()
+            };
+            let eager_mcp: Vec<McpToolSpec> = mcp_tools
+                .iter()
+                .filter(|t| !catalog_snapshot.contains(&t.exposed_name))
+                .cloned()
+                .collect();
+            let mut tools = builtin_tool_schemas(
+                read_only,
+                allow_subagents,
+                subagent_run_id.is_empty(),
+                orchestrator_only,
+                &eager_mcp,
+            );
+            tools.push(json!({
+                "type": "function",
+                "function": {
+                    "name": MCP_SEARCH_TOOL_NAME,
+                    "description": "Search the catalog of lazily-loaded MCP tools by keyword. Returns matching tool names and descriptions and activates their full schemas for the next step. MANDATORY CONTRACT: if you need an MCP capability (web, email, notes, domain integrations), search here FIRST before any other approach. If the tool exists in the results, call it BY ITS EXPOSED NAME — do not emulate it with run_command. If it does not exist after searching, revert to command-line tools.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "Keyword(s) describing the capability needed"}
+                        },
+                        "required": ["query"]
+                    }
+                }
+            }));
+            tools
+        } else {
+            builtin_tool_schemas(
+                read_only,
+                allow_subagents,
+                subagent_run_id.is_empty(),
+                orchestrator_only,
+                &mcp_tools,
+            )
+        };
 
         let run_ctx = TurnRunCtx {
             cid,
@@ -2069,6 +2403,9 @@ impl AgentRuntime {
             read_only,
             allow_subagents,
             orchestrator_only,
+            mcp_map,
+            mcp_all: mcp_tools.clone(),
+            deferred_state: deferred_state.clone(),
             prompt,
             assistant_msg_id: assistant_msg_id.clone(),
             subagent_run_id,
@@ -2157,6 +2494,21 @@ impl AgentRuntime {
                 );
                 messages.push(json!({"role": "user", "content": super::LOOP_RESTART_NOTICE}));
             }
+
+            // v5.6.0 (port): re-derive the advertised tool set each step so
+            // schemas activated on demand (after an `mcp_search` + call) are
+            // included from the next request onward. No-op when nothing was
+            // activated.
+            let tool_schemas = {
+                let ds = run_ctx.deferred_state.lock().await;
+                if ds.2.is_empty() {
+                    tool_schemas.clone()
+                } else {
+                    let mut tools = tool_schemas.clone();
+                    tools.extend(ds.2.iter().cloned());
+                    tools
+                }
+            };
 
             let step_out = self
                 .stream_openai_step(
@@ -2606,7 +2958,33 @@ impl AgentRuntime {
                     messages.push(json!({"role": "assistant", "content": reply_for_transcript}));
                 }
             }
-            self.save_live_transcript(cid, &messages);
+            self.save_live_transcript_hygiene(cid, &messages);
+
+            // v5.5.8 (port): post-turn reflection — best-effort one-shot LLM call
+            // curating a durable lesson from the turn's actual tool trajectory.
+            // Runs as a SEPARATE short request so it cannot touch the
+            // conversation KV prefix; gated by `agent_reflection_enabled`
+            // (default OFF).
+            if super::context_hygiene::reflection_enabled(self) && !acc_text.trim().is_empty() {
+                let trajectory =
+                    super::context_hygiene::build_turn_trajectory_digest(&messages, &acc_text);
+                let reflection_upstream = upstream.clone();
+                let this = self.clone();
+                let cid_r = cid.to_string();
+                tokio::spawn(async move {
+                    let prompt = super::context_hygiene::build_reflection_prompt(&trajectory);
+                    if let Some(reply) = this
+                        .one_shot_completion(&reflection_upstream, &prompt, 256)
+                        .await
+                    {
+                        if let Some(lesson) =
+                            super::context_hygiene::parse_reflection_reply(&reply)
+                        {
+                            super::context_hygiene::store_reflection_note(&this, &cid_r, &lesson);
+                        }
+                    }
+                });
+            }
 
             if !acc_text.trim().is_empty()
                 && !interrupted_for_queue

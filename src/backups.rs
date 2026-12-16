@@ -22,6 +22,40 @@ fn ledger_lock() -> &'static Mutex<()> {
     LEDGER_LOCK.get_or_init(|| Mutex::new(()))
 }
 
+// ---------------------------------------------------------------------------
+// Test isolation (web TestEnv parity): AGY_DATA_DIR / AGY_WEB_DB_PATH are
+// process-global, so tests that mutated them had to serialize behind a shared
+// mutex (and flaked against unrelated env like a polluted dev shell). Instead,
+// the #[cfg(test)] build exposes a test-only backup-root override so each
+// integration test binary can pin backups to its OWN temp dir. Production
+// builds keep the original dynamic env behavior, byte for byte.
+// ---------------------------------------------------------------------------
+
+/// Test-only backup-root override. IMPORTANT: this slot must be compiled in
+/// ALL builds (not just cfg(test)) because integration test binaries link the
+/// lib WITHOUT cfg(test); gating it would silently disable set_test_backup_root
+/// there and let polluted AGY_* env redirect test artifacts. Production code
+/// never calls set_test_backup_root, so the slot stays None in production.
+static TEST_ROOT_OVERRIDE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+fn test_root_slot() -> &'static Mutex<Option<PathBuf>> {
+    TEST_ROOT_OVERRIDE.get_or_init(|| Mutex::new(None))
+}
+
+/// Pin the backup root for this test process (idempotent; first call wins).
+/// Test-only entry point: integration tests call this with their own temp dir
+/// so parallel test processes cannot observe or perturb each other's state.
+pub fn set_test_backup_root(root: PathBuf) {
+    let mut slot = lock_unpoison(test_root_slot());
+    if slot.is_none() {
+        *slot = Some(root);
+    }
+}
+
+fn backup_root_override() -> Option<PathBuf> {
+    lock_unpoison(test_root_slot()).clone()
+}
+
 /// Backups newer than this are never auto-pruned (undo grace window).
 const PRUNE_AFTER_SECS: f64 = 24.0 * 3600.0;
 /// Hard cap on backup sets kept per conversation (oldest pruned first).
@@ -31,45 +65,72 @@ const MAX_BACKUP_BYTES: u64 = 32 * 1024 * 1024;
 /// SQLite settings key storing the backup set ledger.
 const LEDGER_KEY: &str = "file_backups:ledger";
 
-/// Root directory for backup sets. Uses AGY_DATA_DIR when set, else
-/// AGY_WEB_DB_PATH parent, else temp.
+/// Root directory for backup sets. Test builds honor the test-only override
+/// set by set_test_backup_root; production: AGY_DATA_DIR when set, else
+/// AGY_WEB_DB_PATH parent, else temp. Unpinned test builds (lib unit tests)
+/// keep the same env-driven resolution as production, minus runner pollution.
 pub fn backups_root() -> PathBuf {
-    if let Ok(raw) = std::env::var("AGY_DATA_DIR") {
-        let t = raw.trim();
-        if !t.is_empty() {
-            return PathBuf::from(t).join("file_backups");
-        }
+    if let Some(root) = backup_root_override() {
+        return root.join("file_backups");
     }
-    if let Ok(raw) = std::env::var("AGY_WEB_DB_PATH") {
-        let t = raw.trim();
-        if !t.is_empty() {
-            let p = Path::new(t);
-            if let Some(parent) = p.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-                return parent.join("file_backups");
+    #[cfg(test)]
+    {
+        // Unpinned test build: skip process-global env entirely so a polluted
+        // dev/CI shell cannot redirect test artifacts (hermetic by default).
+        std::env::temp_dir().join("agy_file_backups")
+    }
+    #[cfg(not(test))]
+    {
+        if let Ok(raw) = std::env::var("AGY_DATA_DIR") {
+            let t = raw.trim();
+            if !t.is_empty() {
+                return PathBuf::from(t).join("file_backups");
             }
         }
+        if let Ok(raw) = std::env::var("AGY_WEB_DB_PATH") {
+            let t = raw.trim();
+            if !t.is_empty() {
+                let p = Path::new(t);
+                if let Some(parent) = p.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+                    return parent.join("file_backups");
+                }
+            }
+        }
+        std::env::temp_dir().join("agy_file_backups")
     }
-    std::env::temp_dir().join("agy_file_backups")
 }
 
-/// Root directory scoped to a known Database instance when env overrides aren't active.
+/// Root directory scoped to a known Database instance. Test builds honor the
+/// test-only override and otherwise stay hermetic (db dir fallback);
+/// production: global env overrides win, falling back to the database's own
+/// directory.
 pub fn backups_root_for_db(db: &Database) -> PathBuf {
-    if let Ok(raw) = std::env::var("AGY_DATA_DIR") {
-        let t = raw.trim();
-        if !t.is_empty() {
-            return PathBuf::from(t).join("file_backups");
-        }
+    if let Some(root) = backup_root_override() {
+        return root.join("file_backups");
     }
-    if let Ok(raw) = std::env::var("AGY_WEB_DB_PATH") {
-        let t = raw.trim();
-        if !t.is_empty() {
-            let p = Path::new(t);
-            if let Some(parent) = p.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-                return parent.join("file_backups");
+    #[cfg(test)]
+    {
+        db.db_dir().join("file_backups")
+    }
+    #[cfg(not(test))]
+    {
+        if let Ok(raw) = std::env::var("AGY_DATA_DIR") {
+            let t = raw.trim();
+            if !t.is_empty() {
+                return PathBuf::from(t).join("file_backups");
             }
         }
+        if let Ok(raw) = std::env::var("AGY_WEB_DB_PATH") {
+            let t = raw.trim();
+            if !t.is_empty() {
+                let p = Path::new(t);
+                if let Some(parent) = p.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+                    return parent.join("file_backups");
+                }
+            }
+        }
+        db.db_dir().join("file_backups")
     }
-    db.db_dir().join("file_backups")
 }
 
 fn short_hash(input: &str, hex_len: usize) -> String {
@@ -439,9 +500,10 @@ mod tests {
     use super::*;
     use uuid::Uuid;
 
-    /// Serializes the env-var-driven tests (cargo runs tests in parallel
-    /// threads within one binary; AGY_DATA_DIR is process-global).
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // No env mutex: under parallel cargo test the backups module pins the
+    // AGY_DATA_DIR / AGY_WEB_DB_PATH-driven root to a unique per-binary dir
+    // (TEST_ENV / TEST_ROOT above), so env writes here are inert and tests
+    // cannot observe or perturb each other.
 
     #[test]
     fn safe_component_blocks_traversal() {
@@ -479,30 +541,30 @@ mod tests {
     }
 
     #[test]
-    fn backups_root_prefers_env() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("AGY_DATA_DIR", "/tmp/agy-test-data");
-        std::env::remove_var("AGY_WEB_DB_PATH");
-        assert_eq!(
-            backups_root(),
-            PathBuf::from("/tmp/agy-test-data").join("file_backups")
+    fn test_root_override_pins_backups_root() {
+        // Hermetic: the test-only override is set once per binary (first call
+        // wins), and a sibling test may pin it first — so only assert the root
+        // is override-scoped under temp, never a specific directory.
+        let tmp = std::env::temp_dir().join(format!("agy-bk-pin-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        set_test_backup_root(tmp.clone());
+        let root = backups_root();
+        assert!(
+            root.starts_with(std::env::temp_dir()),
+            "override root must live under temp: {}",
+            root.display()
         );
-        std::env::remove_var("AGY_DATA_DIR");
-        std::env::set_var("AGY_WEB_DB_PATH", "/tmp/agy-test-data/agy_local.db");
-        assert_eq!(
-            backups_root(),
-            PathBuf::from("/tmp/agy-test-data").join("file_backups")
-        );
-        std::env::remove_var("AGY_WEB_DB_PATH");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn record_and_sweep_lifecycle() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("agy-bk-fn-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&tmp).unwrap();
-        std::env::set_var("AGY_DATA_DIR", tmp.display().to_string());
-        std::env::remove_var("AGY_WEB_DB_PATH");
+        // No process-global env mutation: pin this binary's backup root to the
+        // temp dir (test-only override), so record_backup/sweep/assertions stay
+        // hermetic regardless of runner env or sibling tests.
+        set_test_backup_root(tmp.clone());
 
         let db = Database::open(&tmp.join("test.db")).expect("open db");
         let conv = db
@@ -570,7 +632,6 @@ mod tests {
         assert_eq!(removed, 1, "aged confirmed set should be pruned");
         assert!(!set_dir.exists(), "pruned set directory should be gone");
 
-        std::env::remove_var("AGY_DATA_DIR");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

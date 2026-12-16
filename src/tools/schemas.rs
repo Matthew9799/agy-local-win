@@ -18,9 +18,19 @@ pub fn builtin_tool_schemas(
     enable_subagents: bool,
     enable_ask_user: bool,
     orchestrator_only: bool,
+    mcp_tools: &[crate::mcp::McpToolSpec],
 ) -> Vec<Value> {
     let delegate_only = orchestrator_only && enable_subagents;
     let mut tools = Vec::new();
+    // Port of agy-local-web v5.5.8+ (26dfb39/ef70d51): advertise the eager MCP
+    // tool schemas discovered for this turn alongside the builtins. Empty slice
+    // = no MCP tools attached (pre-port behavior). Read-only and
+    // orchestrator-only modes never see MCP tools (mirrors the web policy).
+    if !read_only && !delegate_only {
+        for mt in mcp_tools {
+            tools.push(mt.openai_schema.clone());
+        }
+    }
     if !delegate_only {
         tools.extend([
             fn_schema(
@@ -319,5 +329,157 @@ pub fn builtin_tool_schemas(
 }
 
 pub fn openai_tool_definitions() -> Vec<Value> {
-    builtin_tool_schemas(false, false, true, false)
+    builtin_tool_schemas(false, false, true, false, &[])
+}
+
+/// v5.5.8 (port of agy-local-web): catalog entries for MCP tools deferred out
+/// of the request payload. Only the name + one-line description are advertised
+/// (via the `mcp_search` tool result), never the full JSON schema — that is the
+/// whole point of the "Tools Tax" mitigation.
+#[derive(Clone)]
+pub struct DeferredToolEntry {
+    pub exposed_name: String,
+    pub description: String,
+}
+
+/// Split MCP tool schemas into (eager, deferred). Tools whose exposed name
+/// appears in `deferred_ok` are advertised only through the compact catalog and
+/// loaded on demand by `mcp_search`. Empty `deferred_ok` defers nothing
+/// (default-off; safe for KV-prefix stability because the split is decided once
+/// per conversation turn before any request is built).
+pub fn partition_mcp_tools(
+    mcp_tools: &[crate::mcp::McpToolSpec],
+    deferred_ok: &[String],
+) -> (Vec<Value>, Vec<DeferredToolEntry>) {
+    let mut eager = Vec::new();
+    let mut deferred = Vec::new();
+    for mt in mcp_tools {
+        if deferred_ok.iter().any(|d| d == &mt.exposed_name) {
+            deferred.push(DeferredToolEntry {
+                exposed_name: mt.exposed_name.clone(),
+                description: mt.openai_schema["function"]["description"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .take(200)
+                    .collect(),
+            });
+        } else {
+            eager.push(mt.openai_schema.clone());
+        }
+    }
+    (eager, deferred)
+}
+
+/// v5.6.0 (port): canonical name of the lazy-loading gateway tool advertised
+/// when MCP schemas are deferred. Callers (runner, prompt builder) should use
+/// this constant instead of a bare "mcp_search" literal so the two never drift.
+pub const MCP_SEARCH_TOOL_NAME: &str = "mcp_search";
+
+/// v5.6.0 (port): activate deferred MCP tools on demand. When the model calls a
+/// tool by a name that is currently only in the deferred catalog (discovered via
+/// `mcp_search`), its FULL JSON schema is resolved from `all_tools` and the
+/// entry is removed from `catalog` so the next request advertises the real
+/// schema — closing the dead-end where discovery returned name+description but
+/// the schema was never loaded into the tool set. `loaded` makes activation
+/// idempotent across repeated calls within a turn.
+pub fn activate_deferred_tools(
+    catalog: &mut Vec<DeferredToolEntry>,
+    loaded: &mut Vec<String>,
+    all_tools: &[crate::mcp::McpToolSpec],
+    names: &[String],
+) -> Vec<Value> {
+    let mut schemas = Vec::new();
+    for name in names {
+        if loaded.iter().any(|l| l == name) {
+            continue;
+        }
+        loaded.push(name.clone());
+        if let Some(pos) = catalog
+            .iter()
+            .position(|d| d.exposed_name.eq_ignore_ascii_case(name))
+        {
+            catalog.remove(pos);
+        }
+        if let Some(spec) = all_tools
+            .iter()
+            .find(|t| t.exposed_name.eq_ignore_ascii_case(name))
+        {
+            schemas.push(spec.openai_schema.clone());
+        }
+    }
+    schemas
+}
+
+/// v5.6.1 (port): the exact runtime error text a call to an UNKNOWN tool name
+/// produces. Single source of truth so the deferred-call repair path in the
+/// agent runner and its tests can never drift from `execute_sync_fs_tool`.
+pub const UNKNOWN_TOOL_ERROR_PREFIX: &str = "Unknown tool '";
+
+/// v5.6.1 (port): classify a tool result as "the runtime did not know this tool
+/// name" — the observable symptom of the lazy-loading dead-end. Only this exact
+/// shape counts; near-misses must not be mistaken for a dispatch failure.
+pub fn is_unknown_tool_result(out: &str) -> bool {
+    let Some(rest) = out.strip_prefix(UNKNOWN_TOOL_ERROR_PREFIX) else {
+        return false;
+    };
+    rest.trim_end().ends_with('\'')
+}
+
+/// v5.6.1 (port): extract the tool name from an unknown-tool result
+/// (`"Unknown tool 'web_search'"` -> `Some("web_search")`).
+pub fn parse_unknown_tool_name(out: &str) -> Option<String> {
+    if !is_unknown_tool_result(out) {
+        return None;
+    }
+    let inner = out[UNKNOWN_TOOL_ERROR_PREFIX.len()..].trim_end();
+    let inner = inner.strip_suffix('\'').unwrap_or(inner);
+    let name = inner.trim().to_string();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// v5.5.9 (port): rank deferred-tool catalog entries for an `mcp_search`
+/// query. Case-insensitive over name + description, two tiers: full-query
+/// substring (phrase) matches first, then entries where ANY whitespace token
+/// matches. Empty query = full catalog.
+fn deferred_match_rank(entry: &DeferredToolEntry, q: &str) -> Option<usize> {
+    let name = entry.exposed_name.to_ascii_lowercase();
+    let desc = entry.description.to_ascii_lowercase();
+    if name.contains(q) || desc.contains(q) {
+        return Some(0);
+    }
+    let mut best: Option<usize> = None;
+    for token in q.split_whitespace() {
+        if token.len() < 2 {
+            continue; // skip 1-char tokens: too noisy to rank on
+        }
+        if name.contains(token) || desc.contains(token) {
+            let rank = if name.contains(token) { 1 } else { 2 };
+            best = Some(best.map_or(rank, |b: usize| b.min(rank)));
+        }
+    }
+    best
+}
+
+/// v5.5.9 (port): render the deferred-tool catalog for the `mcp_search`
+/// result (phrase matches first, then token matches; stable within each tier).
+pub fn search_deferred_tools(catalog: &[DeferredToolEntry], query: &str) -> Vec<Value> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut ranked: Vec<(usize, &DeferredToolEntry)> = Vec::new();
+    for t in catalog {
+        if q.is_empty() {
+            ranked.push((0, t));
+        } else if let Some(rank) = deferred_match_rank(t, &q) {
+            ranked.push((rank, t));
+        }
+    }
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked
+        .into_iter()
+        .map(|(_, t)| json!({"name": t.exposed_name, "description": t.description}))
+        .collect()
 }

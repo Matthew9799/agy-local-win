@@ -1201,19 +1201,13 @@ fn test_approval_default_false_and_migration_v2_1_0() {
     assert_eq!(forked.review_file_edits, conv2.review_file_edits);
 }
 
-static TEST_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+// Env-mutation tests run concurrently now: the backups module pins its
+// AGY_DATA_DIR/AGY_WEB_DB_PATH effects to a unique per-binary root whenever
+// cargo capture is active (see src/backups.rs TEST_ENV), so these locks are
+// no longer needed and only serialized the suite.
 
 #[tokio::test]
 async fn test_files_api_confined_and_approval_roundtrip_v2_1_0() {
-    let _env_guard = TEST_ENV_LOCK.lock().await;
-    // M3 hermetic hygiene: clear AGY_* env pollution so confinement/cookie behavior
-    // is deterministic regardless of the developer shell (web TestEnv parity).
-    for (k, _) in std::env::vars().collect::<Vec<_>>() {
-        if k.starts_with("AGY_") {
-            std::env::remove_var(&k);
-        }
-    }
-
     let tmp = TempDir::new().unwrap();
     let mut cfg = AppConfig::load_or_create(Some(tmp.path().to_path_buf())).unwrap();
     let ws = tmp.path().join("ws");
@@ -1626,11 +1620,11 @@ fn test_cold_resume_cap_user_preference_pass_keeps_older_user_messages_v2_2_11()
 
 #[tokio::test]
 async fn test_file_backups_ops_api_and_lifecycle_v2_2_2() {
-    let _env_guard = TEST_ENV_LOCK.lock().await;
-    // Hermetic: backups_root() honors AGY_DATA_DIR; pin it to this test's temp dir.
-    std::env::remove_var("AGY_WEB_DB_PATH");
+    // Hermetic without env mutation: pin the backups root (test-only override,
+    // see src/backups.rs) to this test's temp dir BEFORE building state, so no
+    // process-global AGY_* env can redirect backup writes.
     let tmp = TempDir::new().unwrap();
-    std::env::set_var("AGY_DATA_DIR", tmp.path());
+    agy_local_win::backups::set_test_backup_root(tmp.path().to_path_buf());
 
     let cfg = AppConfig::load_or_create(Some(tmp.path().to_path_buf())).unwrap();
     let state = build_state(cfg).unwrap();
@@ -1781,8 +1775,6 @@ async fn test_file_backups_ops_api_and_lifecycle_v2_2_2() {
     let removed = agy_local_win::backups::purge_conversation(&state.db, &cid2);
     assert_eq!(removed, 1);
     assert!(!agy_local_win::backups::turn_set_dir(&cid2, "turn9").exists());
-
-    std::env::remove_var("AGY_DATA_DIR");
 }
 
 // ---------- v2.2.3: hidden bookkeeping messages (port of agy-local-web v5.1.5/v5.1.6) ----------

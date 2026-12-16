@@ -63,6 +63,17 @@ tempfile = "3.13"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 
+# Test-cycle speed: dev/test builds compile without LTO and keep debug info
+# light (debug = 0 halves link time and disk churn); release keeps full LTO.
+[profile.dev]
+opt-level = 1
+lto = false
+debug = 0
+
+[profile.test]
+opt-level = 1
+debug = 0
+
 [profile.release]
 opt-level = 3
 lto = true
