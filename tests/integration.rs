@@ -2476,7 +2476,7 @@ fn test_auto_start_prompt_and_schema_mention_v2_2_10() {
         upd["function"]["description"]
             .as_str()
             .unwrap_or("")
-            .contains("automatically starts the next `pending` step as `in_progress`"),
+            .contains("auto-starts the next `pending` one"),
         "update_steps schema must document the auto-start behaviour"
     );
 }

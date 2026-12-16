@@ -35,20 +35,20 @@ pub fn builtin_tool_schemas(
         tools.extend([
             fn_schema(
                 "read_file",
-                "Read a slice of lines from a file (up to 800 lines per read). Also accepts alias view_file.",
+                "Read a text file by line range. Returns at most 800 lines per call (default: 400 lines from StartLine). Page through large files with StartLine/EndLine instead of re-reading from the top; use search_directory first to locate the relevant lines. Also accepts alias view_file.",
                 json!({
                     "type": "object",
                     "properties": {
                         "path": {"type": "string", "description": "File path to read (workspace-relative or absolute)"},
                         "StartLine": {"type": "integer", "description": "1-based start line (default 1)"},
-                        "EndLine": {"type": "integer", "description": "1-based inclusive end line (default 400)"}
+                        "EndLine": {"type": "integer", "description": "1-based inclusive end line (default: StartLine + 399; capped at StartLine + 799)"}
                     },
                     "required": ["path"]
                 }),
             ),
             fn_schema(
                 "list_directory",
-                "List immediate entries in a directory sorted with subdirectories first.",
+                "List the immediate entries of one directory (non-recursive; subdirectories first; first 400 entries). Use find_file for recursive name lookups.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -58,25 +58,25 @@ pub fn builtin_tool_schemas(
             ),
             fn_schema(
                 "find_file",
-                "Search for files/directories by substring or filename glob under a root path.",
+                "Find files/directories by NAME (substring or glob) recursively under a root path. Skips .git, node_modules, target and __pycache__. To search file CONTENTS use search_directory.",
                 json!({
                     "type": "object",
                     "properties": {
                         "SearchDirectory": {"type": "string", "description": "Root directory to search"},
-                        "Pattern": {"type": "string", "description": "Filename pattern / substring"}
+                        "Pattern": {"type": "string", "description": "Filename substring or glob, e.g. `*.rs` or `schema`"}
                     },
                     "required": ["Pattern"]
                 }),
             ),
             fn_schema(
                 "search_directory",
-                "Grep text or regex across files under a directory.",
+                "Search file CONTENTS line by line with a regex (falls back to a literal match if the pattern is not valid regex). Returns up to 150 matches as `path:line:text` (lines truncated to 240 chars); skips .git, node_modules, target, __pycache__, binary files and files over 1 MB. Narrow SearchPath or make Query more specific if results are truncated.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "SearchPath": {"type": "string", "description": "Directory or file path to search"},
-                        "Query": {"type": "string", "description": "Search pattern or regex"},
-                        "MatchPerLine": {"type": "boolean"}
+                        "SearchPath": {"type": "string", "description": "Directory or single file to search (defaults to the workspace root)"},
+                        "Query": {"type": "string", "description": "Regex or literal text to find (matched per line)"},
+                        "MatchPerLine": {"type": "boolean", "description": "Accepted for compatibility; results are always one line per match."}
                     },
                     "required": ["Query"]
                 }),
@@ -86,7 +86,7 @@ pub fn builtin_tool_schemas(
     tools.extend([
         fn_schema(
             "update_steps",
-            "Create or update the live persisted task-card plan for this conversation. Send an `operations` array keyed off the CURRENT plan by 1-based `index` (`add` / `update` / `delete`). An index-less `update` list replaces the whole plan (full-card form). CALL THIS LIVE AT EVERY STAGE TRANSITION — ideally IN PARALLEL with the next stage's first tool call (adds zero extra turns) — never defer step updates to the end of the turn. Work sequentially through the single `in_progress` step; do not jump ahead to later steps without updating the card first. Marking the current step `done` automatically starts the next `pending` step as `in_progress`, and the tool result echoes back the full numbered plan with 1-based indexes. Step order is the mandated execution order: never perform work for a `pending` step while an earlier step is not `done`.",
+            "Create or update the live persisted task-card plan for this conversation. Send an `operations` array keyed by the CURRENT plan's 1-based `index` (`add` / `update` / `delete`); an index-less `update` list replaces the whole plan. Call it live at each stage transition, in parallel with the next stage's first tool call, never batched at the end of the turn. Steps run in order: exactly one is `in_progress`, and marking it `done` auto-starts the next `pending` one. The result echoes the full numbered plan with indexes. Use it for multi-stage work only, not for single quick actions.",
             json!({
                 "type": "object",
                 "properties": {
@@ -210,15 +210,16 @@ pub fn builtin_tool_schemas(
         tools.extend([
             fn_schema(
                 "edit_file",
-                "Edit an existing file using exact Target -> Replacement text replacement. Prefer small focused edits (1-3 chunks per call) or single Target/Replacement for reliability. Handles multiple chunks atomically: ALL Edits targets must be found or nothing is written. Target text must match the file exactly (including indentation); re-read the file if unsure. For directory deletion use delete_file with Recursive: true.",
+                "Edit an existing file by exact text replacement. Use `Target`+`Replacement` for one change, or `Edits` (array of {Target, Replacement}) for several in one atomic call (all must match or nothing is written). Target must match the file exactly, including whitespace and indentation, so read the file first; include enough surrounding context to be unambiguous. CAUTION: with the single Target form EVERY occurrence is replaced; with `Edits` each target replaces only its FIRST occurrence, applied in order. An error such as \"Target text not found\" means your Target is stale or inexact: re-read the file rather than retrying the same text. Use create_file for new files and delete_file for deletions.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string"},
-                        "Target": {"type": "string"},
-                        "Replacement": {"type": "string"},
+                        "path": {"type": "string", "description": "File to edit (workspace-relative or absolute)"},
+                        "Target": {"type": "string", "description": "Exact existing text to replace (single-edit form; replaces every occurrence)"},
+                        "Replacement": {"type": "string", "description": "Text to put in place of Target"},
                         "Edits": {
                             "type": "array",
+                            "description": "Multiple {Target, Replacement} edits applied in order, atomically (first occurrence of each Target)",
                             "items": {
                                 "type": "object",
                                 "properties": {
@@ -234,14 +235,14 @@ pub fn builtin_tool_schemas(
             ),
             fn_schema(
                 "create_file",
-                "Create or overwrite a file with Content (creates parent directories automatically).",
+                "Create a file with Content, creating parent directories automatically. By default an existing file is OVERWRITTEN (Overwrite defaults to true); set Append: true to add to the end instead. Prefer edit_file for changing part of an existing file.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string"},
-                        "Content": {"type": "string"},
-                        "Overwrite": {"type": "boolean"},
-                        "Append": {"type": "boolean"}
+                        "path": {"type": "string", "description": "File to write (workspace-relative or absolute)"},
+                        "Content": {"type": "string", "description": "Full text to write (or append)"},
+                        "Overwrite": {"type": "boolean", "description": "Replace an existing file (default true)"},
+                        "Append": {"type": "boolean", "description": "Append Content to the end of the file instead of replacing it (default false)"}
                     },
                     "required": ["path", "Content"]
                 }),
@@ -252,7 +253,7 @@ pub fn builtin_tool_schemas(
                 json!({
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string"},
+                        "path": {"type": "string", "description": "File or directory to delete"},
                         "Recursive": {"type": "boolean", "description": "Delete a directory and all its contents."}
                     },
                     "required": ["path"]
@@ -260,27 +261,27 @@ pub fn builtin_tool_schemas(
             ),
             fn_schema(
                 "run_command",
-                "Execute a shell command in the workspace (bash on Linux/macOS, cmd.exe on Windows). Defaults to waiting up to 45s before returning a background CommandId. For long-running CI checks, builds, or test suites, pass a short WaitMsBeforeAsync (e.g. 2000-5000) so it backgrounds immediately and you can do other work in parallel, then poll `command_status` until Status is `done` before finishing. NEVER use this for file create/read/edit/delete (cat, echo >, sed -i, rm, cp, mv) — those MUST go through the dedicated file tools so the UI tracks the change.",
+                "Run a non-interactive shell command in the workspace (bash on Linux/macOS, cmd.exe on Windows) and return its output and exit code. Each call is a fresh shell unless RunPersistent is set, so chain dependent steps with && or pass Cwd rather than relying on a previous `cd`/`export`. If it is still running after WaitMsBeforeAsync (default 45000 ms) you get a background CommandId: keep working on independent tasks, then poll `command_status` until Status is `done` and check the exit code before relying on the result. For slow work (CI, builds, test suites) pass a short WaitMsBeforeAsync (2000-5000) to background it immediately. Do NOT use this to create/read/edit/delete individual files (cat, echo >, sed -i, rm, cp, mv): use the dedicated file tools so the UI tracks changes. Avoid commands that wait for input; use send_command_input only for genuinely interactive prompts.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "CommandLine": {"type": "string"},
-                        "Cwd": {"type": "string"},
+                        "CommandLine": {"type": "string", "description": "The shell command to run"},
+                        "Cwd": {"type": "string", "description": "Working directory (default: the workspace)"},
                         "toolSummary": {"type": "string", "description": "Optional brief 2-5 word summary of this command"},
                         "WaitMsBeforeAsync": {"type": "integer", "description": "Milliseconds to wait synchronously (200-180000, default 45000)"},
-                        "RunPersistent": {"type": "boolean"},
-                        "RequestedTerminalID": {"type": "string"}
+                        "RunPersistent": {"type": "boolean", "description": "Run in a persistent shell session so cwd/env changes carry over to later calls (default false)"},
+                        "RequestedTerminalID": {"type": "string", "description": "Reuse a specific persistent terminal by id (implies RunPersistent)"}
                     },
                     "required": ["CommandLine"]
                 }),
             ),
             fn_schema(
                 "command_status",
-                "Check status and wait for output of a background run_command by CommandId. Always wait until Status is `done` for test/build commands.",
+                "Check a background run_command by CommandId, waiting up to WaitDurationSeconds for it to finish. Returns Status (running/done), exit code and output. A command is only finished when Status is `done`: for tests and builds, keep polling and read the exit code before reporting success.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "CommandId": {"type": "string"},
+                        "CommandId": {"type": "string", "description": "CommandId returned by run_command"},
                         "WaitDurationSeconds": {"type": "integer", "description": "Seconds to wait for completion (default 15, max 120)"}
                     },
                     "required": ["CommandId"]
@@ -288,13 +289,13 @@ pub fn builtin_tool_schemas(
             ),
             fn_schema(
                 "send_command_input",
-                "Send stdin input or terminate a running background command.",
+                "Send text to the stdin of a running background command (e.g. answer a prompt; include a trailing newline), or set Terminate: true to stop it.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "CommandId": {"type": "string"},
-                        "Input": {"type": "string"},
-                        "Terminate": {"type": "boolean"}
+                        "CommandId": {"type": "string", "description": "CommandId of the running command"},
+                        "Input": {"type": "string", "description": "Text to write to stdin"},
+                        "Terminate": {"type": "boolean", "description": "Stop the command instead of sending input"}
                     },
                     "required": ["CommandId"]
                 }),

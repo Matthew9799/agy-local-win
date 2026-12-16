@@ -147,6 +147,42 @@ impl AgentRuntime {
             .clone()
     }
 
+    /// Apply the title produced by the in-context bookkeeping call.
+    /// Title only replaces generic/auto titles; a real user-named title is kept.
+    async fn apply_bookkeeping_title(&self, cid: &str, conv: &crate::db::Conversation, title: &str) {
+        if title.is_empty() || is_prompt_example_title(title) || title == conv.title {
+            return;
+        }
+        let existing = conv.title.trim();
+        let is_generic =
+            existing.is_empty() || existing == "New Chat" || existing.starts_with("Chat ");
+        let first_user_prompt_title = self
+            .db
+            .get_messages(cid)
+            .iter()
+            .filter(|m| m.role == "user")
+            .count()
+            <= 1;
+        if !is_generic && !first_user_prompt_title {
+            return;
+        }
+        let _ = self.db.update_conversation(
+            cid,
+            Some(title),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        self.emit_live_event_if_open(cid, "title", json!({"title": title}))
+            .await;
+    }
+
     pub(super) async fn emit_live_event_if_open(&self, cid: &str, event: &str, data: Value) {
         let turn_opt = { self.active_turns.lock().await.get(cid).cloned() };
         if let Some(t) = turn_opt {
@@ -235,15 +271,27 @@ impl AgentRuntime {
                     tools,
                     eff_reasoning,
                     &upstream,
-                    192,
+                    256,
                 )
                 .await
             {
-                let cleaned = clean_sidebar_text(&raw, 160);
+                // Port of agy-local-web 25d2dc5: one in-context bookkeeping call
+                // yields title + sidebar summary + push text as a JSON object.
+                // The ask and reply are persisted as a hidden message pair so the
+                // next turn continues from the same KV prefix.
+                let (title, side, push) = parse_bookkeeping_reply(&raw);
+                let cleaned = if !side.is_empty() {
+                    clean_sidebar_text(&side, 160)
+                } else if !push.is_empty() {
+                    clean_sidebar_text(&push, 160)
+                } else {
+                    clean_sidebar_text(&raw, 160)
+                };
                 if !cleaned.is_empty() {
                     summary = cleaned.clone();
+                    self.apply_bookkeeping_title(cid, &conv, &title).await;
                     if base_transcript.is_some() {
-                        ctx_messages.push(json!({"role": "assistant", "content": &summary}));
+                        ctx_messages.push(json!({"role": "assistant", "content": raw.trim()}));
                         used_transcript = Some(ctx_messages);
                     }
                 }
@@ -333,6 +381,29 @@ impl AgentRuntime {
             "estimated": is_est,
         })
     }
+}
+
+/// Parse the in-context bookkeeping reply into (title, sidebar summary, push
+/// text). Falls back to treating a non-JSON reply as the summary sentence
+/// (older prompt versions and degenerate model output stay compatible).
+pub fn parse_bookkeeping_reply(raw: &str) -> (String, String, String) {
+    let cleaned = strip_thinking_blocks(&strip_chat_meta_tags(raw));
+    let t = cleaned.trim();
+    if let (Some(a), Some(b)) = (t.find('{'), t.rfind('}')) {
+        if b > a {
+            if let Ok(v) = serde_json::from_str::<Value>(&t[a..=b]) {
+                let g = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
+                let title = format_clean_chat_title(g("title"));
+                let side = clean_push_text(g("summary"), 140);
+                let mut push = clean_push_text(g("push"), 140);
+                if push.is_empty() {
+                    push = side.clone();
+                }
+                return (title, side, push);
+            }
+        }
+    }
+    (String::new(), String::new(), clean_push_text(t, 140))
 }
 
 pub fn parse_json_or_text_title(raw: &str) -> String {

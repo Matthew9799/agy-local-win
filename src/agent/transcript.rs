@@ -839,8 +839,16 @@ pub fn prepare_continuation_messages(
     if out.is_empty() || out[0]["role"].as_str() != Some("system") {
         return None;
     }
+    // PREFIX INVARIANT (port of agy-local-web 25d2dc5): the stored system
+    // message is NEVER rewritten on a warm continuation. The prompt is rebuilt
+    // every turn and drifts (durable lessons, resume notes, skills, settings);
+    // replacing message[0] would invalidate the whole KV prefix and force a
+    // full re-prefill. A drifted prompt only takes effect on the next cold
+    // start (new/compacted conversation).
     if out[0]["content"].as_str() != Some(system_prompt) {
-        out[0] = json!({"role": "system", "content": system_prompt});
+        tracing::debug!(
+            "warm continuation: system prompt drifted; keeping stored prompt to preserve KV prefix"
+        );
     }
     out.push(json!({"role": "user", "content": new_prompt}));
     Some(out)
