@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::util::lock_unpoison;
 pub use crate::util::now_ts;
+pub use agent_state::{build_mandatory_notes_block, AgentNoteRow, MANDATORY_NOTE_TAG};
 pub use recovery::RecoveryReport;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
