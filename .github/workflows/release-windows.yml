@@ -36,7 +36,11 @@ jobs:
         working-directory: static/vendor
         run: sha256sum -c VENDOR_CHECKSUMS.sha256
       - name: Run full Rust test suite (Linux)
-        run: cargo test --locked -- --nocapture
+        # Explicit parallelism: the suite is hermetic (no fixed ports, no
+        # process-global env mutation — see src/backups.rs test isolation), so
+        # the runner's cores are fully usable. NOTE: --nocapture forces cargo
+        # back to a single test thread; raw logs stay available via run --log.
+        run: cargo test --locked -- --test-threads=8
 
   test-and-build-windows:
     runs-on: windows-latest
@@ -57,7 +61,9 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Run full Rust test suite (Windows MSVC)
-        run: cargo test --locked -- --nocapture
+        # Same hermetic-parallel rationale as the Linux job; drop --nocapture
+        # so cargo can run tests on many threads instead of serializing.
+        run: cargo test --locked -- --test-threads=8
 
       - name: Build single stripped release .exe
         run: cargo build --release --locked --target x86_64-pc-windows-msvc

@@ -35,11 +35,10 @@ fn test_confine_log_path_rejects_traversal() {
 #[tokio::test]
 async fn test_csp_headers_svg_attachment_and_upload_cap() {
     let tmp = TempDir::new().unwrap();
-    let data_dir = tmp.path().join("data");
     let ws = tmp.path().join("workspace");
     std::fs::create_dir_all(&ws).unwrap();
-    // AGY_DATA_DIR points uploads+logs at the temp dir.
-    std::env::set_var("AGY_DATA_DIR", &data_dir);
+    // uploads/logs resolve under the per-test AppConfig data dir — no process-
+    // global env mutation needed (keeps parallel cargo test hermetic).
 
     let mut cfg = AppConfig::load_or_create(Some(tmp.path().to_path_buf())).unwrap();
     cfg.default_workspace = ws.clone();
