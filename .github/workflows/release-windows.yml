@@ -93,7 +93,9 @@ jobs:
         run: cargo install cargo-nextest --locked --quiet
 
       - name: Pre-build test binaries
-        run: cargo nextest build --locked
+        # `cargo nextest build` does not exist; cargo test --no-run compiles
+        # the same test binaries nextest will execute (zero rebuild after).
+        run: cargo test --locked --no-run
 
       - name: Run full Rust test suite (Windows MSVC, nextest parallel)
         # Same hermetic-parallel rationale as the Linux job; nextest runs each
