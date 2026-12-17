@@ -42,7 +42,6 @@
   .stream-banner,
   .queue-banner,
   .compaction-banner,
-  .loop-banner,
   .approval-dock {
     width: min(860px, calc(100% - 20px));
   }

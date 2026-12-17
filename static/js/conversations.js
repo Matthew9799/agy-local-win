@@ -596,6 +596,11 @@
         }
       }
     } catch {}
+    // v5.7.1 (port): re-notify a persisted loop-detection notice for this
+    // conversation (the inline timeline divider is restored by the live-turn
+    // replay; this restores the toast so the user can see roughly when the
+    // loop was triggered).
+    Agy.renotifyLoopNotice?.(cid);
   }
 
   async function syncActiveConvSettings() {

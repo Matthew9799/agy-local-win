@@ -346,22 +346,21 @@
 .pulse-dot.red { background: var(--red); }
 .pulse-dot.subtle { width: 7px; height: 7px; background: #94a3b8; box-shadow: none; animation: pulseSubtle 2.4s ease-in-out infinite; flex-shrink: 0; }
 
-.loop-banner {
-  max-width: 860px;
-  width: min(860px, calc(100% - 28px));
-  margin: 0 auto 6px;
-  padding: 7px 12px;
-  border-radius: 12px;
-  background: rgba(248, 113, 113, 0.13);
-  border: 1px solid rgba(248, 113, 113, 0.45);
-  color: #fca5a5;
-  font-size: 12.5px;
-  font-weight: 500;
+/* v5.7.1 (port): loop alert is now an inline timeline divider (compaction-divider
+   model) — persistent, shows roughly when it triggered, survives refresh via
+   the live-turn replay + sessionStorage re-notify. The old floating
+   #loop-banner element and its auto-hide timer were removed. */
+.loop-divider {
   display: flex;
   align-items: center;
   gap: 8px;
+  font-size: 11.5px;
+  color: #fca5a5;
+  background: rgba(248, 113, 113, 0.10);
+  border: 1px solid rgba(248, 113, 113, 0.40);
+  border-radius: 8px;
+  padding: 5px 10px;
 }
-.loop-banner.hidden { display: none; }
 
 .queue-banner {
   max-width: 860px;

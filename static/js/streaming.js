@@ -216,29 +216,122 @@
     }, 250);
   }
 
-  let _loopBannerTimer = null;
-  function showLoopBanner(detail) {
-    const banner = $("loop-banner");
-    const txt = $("loop-banner-text");
-    if (!banner) return;
-    if (txt) txt.textContent = detail || "Thinking output is repeating itself — recovery queued";
-    banner.classList.remove("hidden");
-    // v5.7.0 (port): auto-hide after the configured window so the banner doesn't
-    // linger forever. The delay lives on Agy.state so tests can shorten it
-    // deterministically.
-    const delayMs = Number(state.loopBannerAutoHideMs) > 0 ? Number(state.loopBannerAutoHideMs) : 8000;
-    clearTimeout(_loopBannerTimer);
-    _loopBannerTimer = setTimeout(() => {
-      _loopBannerTimer = null;
-      banner.classList.add("hidden");
-    }, delayMs);
+  // v5.7.1 (port of web v5.7.1): the loop alert follows the inline compaction-
+  // divider model — a persistent notice inside the live message timeline (never
+  // auto-dismissed) plus a cid-scoped sessionStorage record so it can be
+  // re-notified after a page refresh. The old floating #loop-banner with an 8s
+  // auto-hide timer was re-triggered by the live-turn history replay on every
+  // reconnect/refresh and then vanished, which read as a bug.
+  //
+  // Replay discrimination: every SSE payload carries the live turn's `gen`
+  // (injected by LiveTurn::emit). A loop_detected whose gen matches the stored
+  // record's gen is a REPLAY of the same turn — the divider is re-added
+  // idempotently and the original record (with its original timestamp) is
+  // preserved. A different gen is a NEW detection in a later turn — a fresh
+  // record + divider replace the old one.
+  const LOOP_NOTICE_STORE_KEY = "agy_loop_notice";
+
+  // Module-level live-timeline lookup: mirrors consumeSseResponse's getLiveWrap
+  // fallback (the last assistant row in #messages) so showLoopBanner works both
+  // from the SSE handler and as a standalone Agy export (tests).
+  function getLiveTimelineEl() {
+    const box = $("messages");
+    if (!box) return null;
+    const wrap = box.lastElementChild?.querySelector?.(".msg-assistant") || null;
+    if (!wrap) return null;
+    let tl = wrap.querySelector(".msg-timeline");
+    if (!tl) {
+      tl = document.createElement("div");
+      tl.className = "msg-timeline";
+      wrap.appendChild(tl);
+    }
+    return tl;
+  }
+
+  function formatLoopNoticeTime(ts) {
+    try {
+      return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    } catch {
+      return "";
+    }
+  }
+
+  function readLoopNotice(cid) {
+    try {
+      const raw = sessionStorage.getItem(LOOP_NOTICE_STORE_KEY);
+      if (!raw) return null;
+      const rec = JSON.parse(raw);
+      if (!rec || rec.cid !== cid) return null;
+      return rec;
+    } catch {
+      return null;
+    }
+  }
+
+  function buildLoopNoticeEl(detail, ts) {
+    const div = document.createElement("div");
+    div.className = "loop-divider";
+    const when = formatLoopNoticeTime(ts);
+    div.textContent = when
+      ? `Loop detected at ${when} — thinking output was repeating; recovery notice queued for the next step`
+      : "Loop detected — thinking output was repeating; recovery notice queued for the next step";
+    div.title = detail || "";
+    return div;
+  }
+  Agy.buildLoopNoticeEl = buildLoopNoticeEl;
+
+  // Append the inline divider to the live timeline (idempotent per turn: a
+  // replayed loop_detected must not stack a second divider).
+  function appendLoopDivider(detail, ts) {
+    const tl = getLiveTimelineEl();
+    if (!tl || tl.querySelector(".loop-divider")) return;
+    tl.appendChild(buildLoopNoticeEl(detail, ts));
+  }
+
+  // Public API used by tests and the SSE handler. `gen` is the live turn's
+  // generation id (carried on every SSE payload); when it matches the stored
+  // record the event is a replay of the SAME turn — the original record and
+  // its timestamp are preserved. A standalone call without gen always records
+  // a fresh notice.
+  function showLoopBanner(detail, gen = null) {
+    const existing = readLoopNotice(state.activeConvId);
+    const isReplay = gen != null && existing && existing.gen === gen;
+    const ts = isReplay ? existing.ts : Date.now();
+    appendLoopDivider(detail, ts);
+    if (isReplay) return;
+    try {
+      sessionStorage.setItem(LOOP_NOTICE_STORE_KEY, JSON.stringify({
+        cid: state.activeConvId,
+        detail: detail || "",
+        ts,
+        gen,
+      }));
+    } catch {}
   }
 
   function hideLoopBanner() {
-    const banner = $("loop-banner");
-    if (banner) banner.classList.add("hidden");
-    clearTimeout(_loopBannerTimer);
-    _loopBannerTimer = null;
+    // Kept as an explicit no-op so older callers/tests stay valid; the notice
+    // is now a persistent timeline divider and is intentionally NOT cleared on
+    // turn settle or new-turn start (same lifecycle as the compaction divider).
+  }
+
+  // Re-notify a persisted loop notice after a conversation (re)load — the
+  // inline divider is re-rendered by the live-turn replay, this only restores
+  // the toast so the user can see roughly when the loop was triggered. Same
+  // 5-minute expiry window as the compaction summary toast.
+  function renotifyLoopNotice(cid) {
+    try {
+      const raw = sessionStorage.getItem(LOOP_NOTICE_STORE_KEY);
+      if (!raw) return;
+      const rec = JSON.parse(raw);
+      if (!rec || rec.cid !== cid || Date.now() - rec.ts > 300000) {
+        sessionStorage.removeItem(LOOP_NOTICE_STORE_KEY);
+        return;
+      }
+      showToast("Loop detected during this turn — recovery notice was queued", 4500);
+    } catch {
+      try { sessionStorage.removeItem(LOOP_NOTICE_STORE_KEY); } catch {}
+    }
   }
 
   function setStreamingUi(active, bannerText = "") {
@@ -264,7 +357,6 @@
       stopStartupProgress();
       setLiveActivity("", "");
       updateLiveThoughtPeek("");
-      hideLoopBanner();
     }
     if (bannerText) $("stream-banner-text").textContent = bannerText;
     syncFloatingPill(bannerText);
@@ -875,7 +967,6 @@
             if (userMsg) userMsg.id = payload.user_message_id || userMsg.id;
             asstMsg.id = payload.assistant_message_id || asstMsg.id;
             if (asstRow && asstMsg.id) asstRow.dataset.msgId = asstMsg.id;
-            hideLoopBanner();
           } else if (evName === "title" && payload.title) {
             const c = state.conversations.find((x) => x.id === cid);
             if (c && c.title !== payload.title) {
@@ -1005,8 +1096,20 @@
           } else if (evName === "loop_detected") {
             if (isActiveConv()) {
               stopStartupProgress();
-              showLoopBanner(payload.detail || "Thinking output is repeating itself — recovery queued");
-              showToast("Loop detected in thinking output — recovery notice queued", 5000);
+              // v5.7.1 (port): inline persistent divider (compaction-divider
+              // model). payload.gen is the live turn's generation id: a gen
+              // matching the stored record means this is a REPLAY of the same
+              // turn (reconnect/refresh) — the divider is re-added idempotently
+              // and the original timestamp is kept; any other gen is a NEW
+              // detection and records a fresh notice. The toast only fires on a
+              // fresh detection; the post-refresh toast is restored by
+              // renotifyLoopNotice() on conversation load.
+              const prior = readLoopNotice(cid);
+              const isReplay = Boolean(prior) && prior.gen === payload.gen;
+              showLoopBanner(payload.detail || "Thinking output is repeating itself — recovery queued", payload.gen);
+              if (!isReplay) {
+                showToast("Loop detected in thinking output — recovery notice queued", 5000);
+              }
             }
           } else if (evName === "thought") {
             asstMsg.thoughts += payload.delta || "";
@@ -1325,6 +1428,7 @@
     startCompactionProgress,
     showLoopBanner,
     hideLoopBanner,
+    renotifyLoopNotice,
     setStreamingUi,
     syncFloatingPill,
     setDrawerMaximized,

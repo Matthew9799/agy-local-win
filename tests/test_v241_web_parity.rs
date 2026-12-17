@@ -415,44 +415,79 @@ fn test_thinking_loop_reset_clears_fuzzy_state_v5_6_9() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn test_loop_banner_auto_hide_contract_v5_7_0() {
+fn test_loop_notice_persistent_divider_contract_v5_7_1() {
     let streaming = std::fs::read_to_string("static/js/streaming.js").unwrap();
     let core = std::fs::read_to_string("static/js/core.js").unwrap();
+    let conversations = std::fs::read_to_string("static/js/conversations.js").unwrap();
+    let html = std::fs::read_to_string("static/index.html").unwrap();
+    let css = std::fs::read_to_string("static/css/chat.css").unwrap();
 
-    // The auto-hide delay lives on Agy.state so tests can shorten it
-    // deterministically.
+    // v5.7.1 (port): the loop alert is now a PERSISTENT inline timeline divider
+    // (compaction-divider model) — the floating #loop-banner element and its
+    // auto-hide timer are gone.
     assert!(
-        core.contains("loopBannerAutoHideMs: 8000"),
-        "state must carry loopBannerAutoHideMs default"
+        !html.contains("id=\"loop-banner\""),
+        "floating loop-banner element must be removed from index.html"
     );
     assert!(
-        streaming.contains("let _loopBannerTimer = null;"),
-        "streaming.js must track the auto-hide timer"
+        !core.contains("loopBannerAutoHideMs"),
+        "auto-hide delay state must be removed (no auto-dismiss)"
     );
     assert!(
-        streaming.contains("state.loopBannerAutoHideMs"),
-        "showLoopBanner must read the configurable delay from state"
-    );
-    // Show arms the timer; hide cancels it (no orphaned hide after settle).
-    let show_start = streaming
-        .find("function showLoopBanner(detail)")
-        .expect("showLoopBanner must exist");
-    let show_body = &streaming[show_start..show_start + 900];
-    assert!(
-        show_body.contains("_loopBannerTimer = setTimeout("),
-        "showLoopBanner must arm the auto-hide timer"
+        !streaming.contains("_loopBannerTimer"),
+        "auto-hide timer must be removed"
     );
     assert!(
-        show_body.contains("clearTimeout(_loopBannerTimer)"),
-        "showLoopBanner must cancel any prior timer (re-arm on each show)"
+        css.contains(".loop-divider"),
+        "chat.css must define the inline .loop-divider style"
     );
-    let hide_start = streaming
-        .find("function hideLoopBanner()")
-        .expect("hideLoopBanner must exist");
-    let hide_body = &streaming[hide_start..hide_start + 400];
+
+    // The notice is persisted cid-scoped with a timestamp for post-refresh
+    // re-notify, and the divider is appended to the live timeline.
     assert!(
-        hide_body.contains("clearTimeout(_loopBannerTimer)"),
-        "hideLoopBanner must cancel the auto-hide timer"
+        streaming.contains("agy_loop_notice"),
+        "streaming.js must persist the loop notice under agy_loop_notice"
+    );
+    assert!(
+        streaming.contains("cid: state.activeConvId"),
+        "loop notice record must be scoped to the active conversation"
+    );
+    assert!(
+        streaming.contains("function appendLoopDivider("),
+        "streaming.js must append the inline divider to the live timeline"
+    );
+    assert!(
+        streaming.contains("className = \"loop-divider\""),
+        "the notice element must carry the loop-divider class"
+    );
+
+    // Replay discrimination: the SSE handler compares payload.gen against the
+    // stored record's gen so a reconnect/refresh replay keeps the ORIGINAL
+    // timestamp instead of re-stamping it.
+    assert!(
+        streaming.contains("prior.gen === payload.gen"),
+        "handler must discriminate replay vs new detection via payload.gen"
+    );
+
+    // hideLoopBanner remains exported as a no-op for caller/test compatibility.
+    assert!(
+        streaming.contains("function hideLoopBanner()"),
+        "hideLoopBanner must remain (no-op) for compatibility"
+    );
+    assert!(
+        streaming.contains("renotifyLoopNotice"),
+        "streaming.js must expose renotifyLoopNotice"
+    );
+
+    // Conversation (re)load re-notifies the persisted notice (toast), same
+    // 5-minute expiry window as the compaction summary.
+    assert!(
+        conversations.contains("Agy.renotifyLoopNotice?.(cid)"),
+        "conversations.js must re-notify the persisted loop notice on load"
+    );
+    assert!(
+        streaming.contains("Date.now() - rec.ts > 300000"),
+        "re-notify must expire after 5 minutes (parity with compaction summary)"
     );
 }
 
