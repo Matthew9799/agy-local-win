@@ -17,8 +17,8 @@ use crate::agent::context_hygiene;
 use crate::agent::{AgentRuntime, HelperLlmGuard, LOOP_RESTART_NOTICE};
 use crate::tools::{
     builtin_tool_schemas, detect_leaked_tool_call, extract_leaked_tool_calls, finalize_steps,
-    format_plan_status, is_complete_step_status, partition_mcp_tools, step_to_json,
-    truncate_chars, PlanStep, PreShellFileState,
+    format_plan_status, is_complete_step_status, step_to_json, truncate_chars, PlanStep,
+    PreShellFileState,
 };
 use crate::util::lock_unpoison;
 
@@ -34,7 +34,6 @@ use crate::agent::transcript::{
     build_resume_history_from_db, estimate_messages_tokens, prepare_continuation_messages,
 };
 use crate::mcp::McpToolSpec;
-use crate::tools::{DeferredToolEntry, MCP_SEARCH_TOOL_NAME};
 
 impl AgentRuntime {
     fn build_initial_turn_messages(
@@ -345,13 +344,15 @@ impl AgentRuntime {
         let allow_subagents = subagent_run_id.is_empty() && self.native_subagents_enabled();
         let orchestrator_only = allow_subagents && self.orchestrator_only_enabled();
 
-        // v5.5.8 lazy tool loading ("Tools Tax" mitigation, port of
-        // agy-local-web 26dfb39/ef70d51/873c0d2/45db153/919760b): discover
-        // this conversation's MCP tools once per turn. When more than
-        // MCP_DEFER_THRESHOLD tools are attached, advertise only a compact
-        // catalog via the `mcp_search` gateway tool and load full schemas on
-        // demand (see `activate_deferred_tools`). The catalog is decided once
-        // per turn BEFORE any request is built so the split is KV-prefix safe.
+        // v5.8.0 (port of agy-local-web v5.8.0): every enabled MCP tool's FULL
+        // schema is advertised on every request — the lazy/deferred loading
+        // (v5.5.8..v5.7.1) is removed. Rationale: the engine matches the KV cache
+        // on the rendered prompt prefix, and the tools array renders AHEAD of all
+        // messages, so any mid- or cross-turn change to the advertised tools SET
+        // forces a full re-prefill (0 KV tokens reused). Deferral churned that
+        // set every time a schema was activated on demand; with a small MCP tool
+        // inventory the token cost of advertising everything is far cheaper than
+        // the re-prefill it caused. See /home/matt/prefill_probe/FINDINGS_R2.md.
         let selected_mcp_ids: Vec<String> = conv.mcp_servers.clone();
         let mcp_tools =
             crate::mcp::discover_enabled_mcp_tools(&self.db, &selected_mcp_ids).await;
@@ -359,125 +360,13 @@ impl AgentRuntime {
             .iter()
             .map(|t| (t.exposed_name.clone(), t.clone()))
             .collect();
-        let deferred_threshold = self
-            .db
-            .get_setting("mcp_defer_threshold")
-            .and_then(|v| v.as_i64())
-            .filter(|t| *t >= 4)
-            .unwrap_or(10) as usize;
-        let mcp_defer_enabled = self
-            .db
-            .get_setting("mcp_defer_enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        let mut deferred_catalog: Vec<DeferredToolEntry> = if mcp_tools.len() > deferred_threshold
-            && mcp_defer_enabled
-            && subagent_run_id.is_empty()
-        {
-            // Subagent turns keep the full eager set: their tool surface is
-            // small and short-lived; deferral would only add discovery latency.
-            let all_names: Vec<String> = mcp_tools.iter().map(|t| t.exposed_name.clone()).collect();
-            let (_eager, deferred) = partition_mcp_tools(&mcp_tools, &all_names);
-            deferred
-        } else {
-            Vec::new()
-        };
-        // v5.6.8 (port): re-seed persisted activations (top-level turns only —
-        // subagent turns start fresh and have no warm KV prefix to protect).
-        // Seeding only happens while lazy deferral is active; names that are no
-        // longer discoverable are dropped silently, and the next persist writes
-        // back only what this turn can still resolve (converges on the live set).
-        let mut deferred_seeded: Vec<String> = Vec::new();
-        let mut deferred_schemas: Vec<Value> = Vec::new();
-        if subagent_run_id.is_empty() && !deferred_catalog.is_empty() {
-            for name in self.get_deferred_tools_state(cid) {
-                if name.is_empty() || name == MCP_SEARCH_TOOL_NAME {
-                    continue;
-                }
-                if let Some(pos) = deferred_catalog
-                    .iter()
-                    .position(|d| d.exposed_name.eq_ignore_ascii_case(&name))
-                {
-                    deferred_catalog.remove(pos);
-                }
-                if let Some(spec) = mcp_tools.iter().find(|t| t.exposed_name == name) {
-                    deferred_schemas.push(spec.openai_schema.clone());
-                    deferred_seeded.push(name);
-                }
-            }
-            if !deferred_seeded.is_empty() {
-                tracing::info!(
-                    cid = cid,
-                    n = deferred_seeded.len(),
-                    "re-seeded persisted deferred MCP activations (KV-prefix stability)"
-                );
-            }
-        }
-        let deferred_state: Arc<std::sync::Mutex<super::DeferredTurnState>> = Arc::new(
-            std::sync::Mutex::new((
-                std::mem::take(&mut deferred_catalog),
-                deferred_seeded,
-                deferred_schemas,
-            )),
+        let tool_schemas = builtin_tool_schemas(
+            read_only,
+            allow_subagents,
+            subagent_run_id.is_empty(),
+            orchestrator_only,
+            &mcp_tools,
         );
-        // v5.6.8 (port): deferral stays "active" for the turn whenever anything
-        // is still deferred OR anything was re-seeded — gating on the catalog
-        // alone would drop `mcp_search` and re-advertise the seeded tools twice
-        // (eager + appended `ds.2`) when seeding empties the catalog.
-        let deferral_active = {
-            let ds = lock_unpoison(&deferred_state);
-            !ds.0.is_empty() || !ds.1.is_empty()
-        };
-        let tool_schemas = if deferral_active {
-            // Build schemas with the eager MCP tools only, then append the
-            // `mcp_search` gateway tool whose result carries the deferred catalog.
-            // v5.6.8 (port): the eager set ALSO excludes the re-seeded names —
-            // they are appended (in activation order) from the deferred state on
-            // every step, so including them here would duplicate them in the
-            // tools array and break the byte-identity the KV prefix needs.
-            let catalog_snapshot: Vec<String> = {
-                let guard = lock_unpoison(&deferred_state);
-                let mut names: Vec<String> =
-                    guard.0.iter().map(|d| d.exposed_name.clone()).collect();
-                names.extend(guard.1.iter().cloned());
-                names
-            };
-            let eager_mcp: Vec<McpToolSpec> = mcp_tools
-                .iter()
-                .filter(|t| !catalog_snapshot.contains(&t.exposed_name))
-                .cloned()
-                .collect();
-            let mut tools = builtin_tool_schemas(
-                read_only,
-                allow_subagents,
-                subagent_run_id.is_empty(),
-                orchestrator_only,
-                &eager_mcp,
-            );
-            tools.push(json!({
-                "type": "function",
-                "function": {
-                    "name": MCP_SEARCH_TOOL_NAME,
-                    "description": "Search the catalog of lazily-loaded MCP tools by keyword. Returns matching tool names and descriptions and activates their full schemas for the next step. MANDATORY CONTRACT: if you need an MCP capability (web, email, notes, domain integrations), search here FIRST before any other approach. If the tool exists in the results, call it BY ITS EXPOSED NAME — do not emulate it with run_command. If it does not exist after searching, revert to command-line tools.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "query": {"type": "string", "description": "Keyword(s) describing the capability needed"}
-                        },
-                        "required": ["query"]
-                    }
-                }
-            }));
-            tools
-        } else {
-            builtin_tool_schemas(
-                read_only,
-                allow_subagents,
-                subagent_run_id.is_empty(),
-                orchestrator_only,
-                &mcp_tools,
-            )
-        };
 
         let run_ctx = TurnRunCtx {
             cid,
@@ -490,8 +379,6 @@ impl AgentRuntime {
             allow_subagents,
             orchestrator_only,
             mcp_map,
-            mcp_all: mcp_tools.clone(),
-            deferred_state: deferred_state.clone(),
             prompt,
             assistant_msg_id: assistant_msg_id.clone(),
             subagent_run_id,
@@ -581,21 +468,9 @@ impl AgentRuntime {
                 messages.push(json!({"role": "user", "content": LOOP_RESTART_NOTICE}));
             }
 
-            // v5.6.0 (port): re-derive the advertised tool set each step so
-            // schemas activated on demand (after an `mcp_search` + call) are
-            // included from the next request onward. No-op when nothing was
-            // activated.
-            let tool_schemas = {
-                let ds = lock_unpoison(&run_ctx.deferred_state);
-                if ds.2.is_empty() {
-                    tool_schemas.clone()
-                } else {
-                    let mut tools = tool_schemas.clone();
-                    tools.extend(ds.2.iter().cloned());
-                    tools
-                }
-            };
-
+            // The advertised tool set is FIXED for the whole turn (all enabled
+            // MCP schemas up front), so every step sends byte-identical tools —
+            // the KV cache prefix stays valid across steps and turns.
             let step_out = self
                 .stream_openai_step(
                     cid,
@@ -1046,19 +921,6 @@ impl AgentRuntime {
             }
             self.save_live_transcript_hygiene(cid, &messages);
 
-            // v5.6.8 (port): persist the FINAL advertised deferred-tool activation
-            // set (seeded + newly activated this turn, in activation order) so the
-            // next turn re-seeds the SAME tools array the engine just cached.
-            // Without this the tools array would shrink back to the base set at
-            // the boundary, invalidating the whole KV prefix (0 tokens reused).
-            let final_deferred_names: Vec<String> = {
-                let ds = lock_unpoison(&run_ctx.deferred_state);
-                ds.1.clone()
-            };
-            if !final_deferred_names.is_empty() {
-                self.set_deferred_tools_state(cid, &final_deferred_names);
-            }
-
             // v5.5.8 (port): post-turn reflection — best-effort one-shot LLM call
             // curating a durable lesson from the turn's actual tool trajectory.
             // Runs as a SEPARATE short request so it cannot touch the
@@ -1095,22 +957,14 @@ impl AgentRuntime {
                     .map(|c| c.summary.trim().is_empty())
                     .unwrap_or(false);
                 if needs_summary {
-                    // The bookkeeping request MUST advertise the exact tool set
-                    // of the last streamed step (base + on-demand-activated
-                    // deferred schemas). Tools render ahead of the messages in the
-                    // prompt, so any difference invalidates the whole KV prefix
-                    // (0 tokens reused).
-                    let push_tool_schemas = {
-                        let ds = lock_unpoison(&run_ctx.deferred_state);
-                        let mut tools = tool_schemas.clone();
-                        tools.extend(ds.2.iter().cloned());
-                        tools
-                    };
+                    // Same fixed tool set as the last streamed step: tools render
+                    // ahead of the messages, so any difference invalidates the KV
+                    // prefix (0 tokens reused).
                     let _ = self
                         .refresh_conversation_summary_locked(
                             cid,
                             Some(&messages),
-                            &push_tool_schemas,
+                            &tool_schemas,
                             &reasoning_lvl,
                             true,
                         )

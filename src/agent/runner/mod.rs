@@ -1,7 +1,7 @@
 //! Conversation turn lifecycle: queueing, start/cancel/subscribe, approvals and
 //! interactive questions gating, startup auto-resume, plus the shared per-turn
-//! context types (`TurnRunCtx`, `TurnArtifacts`, `DeferredTurnState`) used by
-//! the `tools_exec` and `turn_loop` submodules.
+//! context types (`TurnRunCtx`, `TurnArtifacts`) used by the `tools_exec` and
+//! `turn_loop` submodules.
 
 mod tools_exec;
 mod turn_loop;
@@ -19,8 +19,7 @@ use uuid::Uuid;
 
 use crate::mcp::McpToolSpec;
 use crate::tools::{
-    format_ask_user_answer_result, parse_ask_user_args, DeferredToolEntry, PlanStep,
-    PreShellFileState,
+    format_ask_user_answer_result, parse_ask_user_args, PlanStep, PreShellFileState,
 };
 use crate::util::{lock_unpoison, now_ts};
 
@@ -31,14 +30,6 @@ use super::AgentRuntime;
 const MAX_CONV_LOCKS: usize = 512;
 const MAX_LIVE_TRANSCRIPTS: usize = 128;
 pub(super) const MAX_TERM_LRU: usize = 256;
-
-/// v5.6.0 (port): per-turn mutable deferred-tool state shared across the turn
-/// loop (Mutex guard so `&mut` catalog updates are visible to every later
-/// step's request build):
-/// - `0`: remaining deferred catalog entries (activated tools are removed)
-/// - `1`: activated tool names (idempotence across repeated activations)
-/// - `2`: full JSON schemas loaded on demand, appended to each request
-pub(super) type DeferredTurnState = (Vec<DeferredToolEntry>, Vec<String>, Vec<Value>);
 
 /// Per-turn immutable-ish execution context shared by the step loop and every
 /// tool dispatch inside it.
@@ -54,14 +45,6 @@ pub(super) struct TurnRunCtx<'a> {
     pub(super) orchestrator_only: bool,
     /// Discovered MCP tool specs for this turn, keyed by exposed name.
     pub(super) mcp_map: HashMap<String, McpToolSpec>,
-    /// Full MCP tool specs — the schema source for on-demand activation.
-    pub(super) mcp_all: Vec<McpToolSpec>,
-    /// v5.6.0: mutable deferred-tool state shared across the whole turn.
-    /// std::sync (not tokio) mutex: every critical section is pure in-memory
-    /// access with no await while held, matching the web repo. A tokio
-    /// mutex here forced `blocking_lock()` in sync contexts, which panics
-    /// when called from inside an async runtime worker thread.
-    pub(super) deferred_state: Arc<std::sync::Mutex<DeferredTurnState>>,
     pub(super) prompt: &'a str,
     pub(super) assistant_msg_id: String,
     pub(super) subagent_run_id: &'a str,

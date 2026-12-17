@@ -9,6 +9,10 @@
 //! win repo's harness conventions (no TestEnv here — direct Database/
 //! AgentRuntime construction; static-asset contract asserts like
 //! test_frontend_assets.rs).
+//!
+//! v2.5.0 (port of agy-local-web v5.8.0): the v5.6.8 deferred-activation tests
+//! below were removed together with the lazy MCP tool-loading feature they
+//! covered — every enabled MCP schema is now advertised on every request.
 
 use agy_local_win::{
     agent::{
@@ -110,84 +114,14 @@ fn test_file_crud_guard_exempts_containers_and_quoted_redirection_v5_6_7() {
 }
 
 // ---------------------------------------------------------------------------
-// v5.6.8 (port): persisted deferred-tool activations (KV-prefix stability).
-// Root cause (FINDINGS.md 5.1): the engine renders the `tools` array AHEAD of
-// the messages and matches the rendered prompt as a common prefix. Mid-turn,
-// `mcp_search` activation appends full schemas to the advertised tools set;
-// before this fix that activation was dropped at the turn boundary, so the next
-// turn re-advertised the base (smaller) tools set — a tools-array change that
-// invalidated the whole KV prefix and forced a full re-prefill. The fix
-// persists the activated set per conversation and re-seeds it at turn start.
+// v5.8.0 (port of agy-local-web v5.8.0): lazy MCP tool loading removed.
+//
+// The v5.6.8 tests for persisted deferred-tool activations
+// (`deferred_tools:{cid}`) were removed with the lazy-loading feature they
+// covered. Every enabled MCP schema is now advertised on every request, so the
+// advertised tools array no longer churns mid-turn and the KV prefix stays
+// valid without any activation bookkeeping (see FINDINGS_R2.md).
 // ---------------------------------------------------------------------------
-
-#[test]
-fn test_deferred_tools_state_round_trip_and_restart_v5_6_8() {
-    let dir = TempDir::new().unwrap();
-    let (db, rt) = open_runtime(&dir, "deferred.db");
-    let cid = new_conversation(&db, "Deferred KV");
-
-    // No persisted state by default.
-    assert!(rt.get_deferred_tools_state(&cid).is_empty());
-
-    // Activation order is preserved verbatim (the tools array renders in array
-    // order, so byte-identity with the previous turn requires the same order).
-    let names = vec![
-        "web_search".to_string(),
-        "note_store".to_string(),
-        "emailer_send".to_string(),
-    ];
-    rt.set_deferred_tools_state(&cid, &names);
-    assert_eq!(rt.get_deferred_tools_state(&cid), names);
-
-    // Survives a process restart: a fresh AgentRuntime on the same DB reads the
-    // persisted set (the engine's KV prefix is also still warm, so the next turn
-    // must re-advertise exactly this tools array).
-    let cfg = Arc::new(Mutex::new(
-        AppConfig::load_or_create(Some(dir.path().to_path_buf())).expect("config"),
-    ));
-    let engine = Arc::new(EngineManager::new(cfg.clone()));
-    let restarted = AgentRuntime::new(db.clone(), cfg, engine);
-    assert_eq!(
-        restarted.get_deferred_tools_state(&cid),
-        names,
-        "deferred activations must survive a restart via SQLite"
-    );
-
-    // Overwrite keeps one canonical value (last write wins).
-    rt.set_deferred_tools_state(&cid, &["note_store".to_string()]);
-    assert_eq!(
-        rt.get_deferred_tools_state(&cid),
-        vec!["note_store".to_string()]
-    );
-
-    // Corrupt payload degrades to empty, never panics.
-    db.set_setting(&format!("deferred_tools:{cid}"), &json!({"not": "an array"}))
-        .unwrap();
-    assert!(rt.get_deferred_tools_state(&cid).is_empty());
-}
-
-#[test]
-fn test_invalidate_and_delete_clear_deferred_tools_v5_6_8() {
-    let dir = TempDir::new().unwrap();
-    let (db, rt) = open_runtime(&dir, "deferred_clean.db");
-    let cid = new_conversation(&db, "Deferred Cleanup");
-    rt.set_deferred_tools_state(&cid, &["web_search".to_string()]);
-    assert!(!rt.get_deferred_tools_state(&cid).is_empty());
-
-    // Reset / regenerate / compact invalidate the transcript AND the deferred
-    // activation set together (a reset conversation must re-seed from scratch).
-    rt.invalidate_live_transcript(&cid);
-    assert!(rt.get_deferred_tools_state(&cid).is_empty());
-    assert!(db.get_setting(&format!("deferred_tools:{cid}")).is_none());
-
-    // Conversation delete also removes the key (no orphaned rows).
-    rt.set_deferred_tools_state(&cid, &["web_search".to_string()]);
-    db.delete_conversation(&cid).unwrap();
-    assert!(
-        db.get_setting(&format!("deferred_tools:{cid}")).is_none(),
-        "delete_conversation must clear deferred_tools:{cid}"
-    );
-}
 
 // ---------------------------------------------------------------------------
 // v5.6.9 (port): fuzzy sentence-level anti-loop detection (near-identical

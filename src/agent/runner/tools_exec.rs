@@ -1,7 +1,7 @@
 //! Tool execution half of the agent turn loop: shell/background-command
 //! tracking, file-change diff snapshots and pre-write backups, subagent
-//! invocation, `share_file` dispatch, deferred MCP tool activation, and the
-//! per-step parallel tool dispatcher.
+//! invocation, `share_file` dispatch, and the per-step parallel tool
+//! dispatcher.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -16,14 +16,12 @@ use uuid::Uuid;
 use crate::backups;
 use crate::config::AppConfig;
 use crate::tools::{
-    activate_deferred_tools, apply_step_operations, auto_start_next_pending_step,
-    build_file_diff_entry, capture_pre_shell_state, collect_post_shell_changes,
-    compute_approval_diff_with_policy, execute_share_file, execute_sync_fs_tool_with_tid,
-    extract_file_path_from_args, file_modify_op_with_args, format_plan_status,
-    format_plan_sync_reminder, is_file_modify_tool, is_unknown_tool_result, needs_approval,
-    parse_step_operations, parse_unknown_tool_name, read_text_snapshot, search_deferred_tools,
-    step_to_json, truncate_chars, PlanStep, PreShellFileState, ToolExecResult, DeferredToolEntry,
-    DIFF_SNAPSHOT_MAX_BYTES, MCP_SEARCH_TOOL_NAME,
+    apply_step_operations, auto_start_next_pending_step, build_file_diff_entry,
+    capture_pre_shell_state, collect_post_shell_changes, compute_approval_diff_with_policy,
+    execute_share_file, execute_sync_fs_tool_with_tid, extract_file_path_from_args,
+    file_modify_op_with_args, format_plan_status, format_plan_sync_reminder, is_file_modify_tool,
+    needs_approval, parse_step_operations, read_text_snapshot, step_to_json, truncate_chars,
+    PlanStep, PreShellFileState, ToolExecResult, DIFF_SNAPSHOT_MAX_BYTES,
 };
 use crate::util::{lock_unpoison, now_ts};
 
@@ -33,70 +31,8 @@ use crate::agent::AgentRuntime;
 
 use super::{TurnArtifacts, TurnRunCtx};
 
-/// Max deferred tools whose schemas `mcp_search` activates per call
-/// (port of agy-local-web v5.6.0).
-const MCP_SEARCH_ACTIVATE_LIMIT: usize = 5;
 /// Per-conversation terminal LRU cap (shared with the step loop).
 pub(super) const MAX_TERM_LRU: usize = 256;
-
-/// v5.6.1 (port): render the self-describing recovery result for a deferred
-/// MCP tool called before its schema was advertised. Pure rendering half so it
-/// is unit-testable without a live turn: takes the catalog / activated names
-/// and the call args directly.
-fn deferred_dead_end_result(
-    fn_name: &str,
-    args_val: &Value,
-    catalog: &[DeferredToolEntry],
-    activated: &[String],
-) -> String {
-    let requested = args_val
-        .get("query")
-        .or_else(|| args_val.get("Query"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let hits = match &requested {
-        Some(q) => search_deferred_tools(catalog, q),
-        None => search_deferred_tools(catalog, ""),
-    };
-    let mut out = format!(
-        "Error: `{fn_name}` is not a callable tool — the runtime has no schema for it \
-         (lazy MCP tools are only callable once their schema has been advertised)."
-    );
-    if let Some(q) = &requested {
-        out.push_str(&format!(
-            "\nCatalog search for `{q}` returned {} match(es): {}",
-            hits.len(),
-            if hits.is_empty() {
-                "none".to_string()
-            } else {
-                hits.iter()
-                    .map(|h| h["name"].as_str().unwrap_or("").to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            }
-        ));
-    }
-    if !catalog.is_empty() {
-        let names: Vec<String> = catalog.iter().map(|d| d.exposed_name.clone()).collect();
-        out.push_str(&format!(
-            "\nRemaining deferred catalog ({}): {}",
-            names.len(),
-            names.join(", ")
-        ));
-    }
-    if !activated.is_empty() {
-        out.push_str(&format!(
-            "\nAlready activated this turn: {}",
-            activated.join(", ")
-        ));
-    }
-    out.push_str(
-        "\nRecover: call `mcp_search` with the capability keywords to load the schema, \nthen call the tool by its exact exposed name.",
-    );
-    out
-}
 
 fn is_tool_error_output(out: &str) -> bool {
     out.starts_with("Error:") || out.starts_with("Error ") || out.starts_with("Tool panicked:")
@@ -818,37 +754,6 @@ impl AgentRuntime {
             "tool_calls": step.tool_calls,
         }));
 
-        // v5.6.0 (port): on-demand schema activation — when this step called
-        // deferred MCP tools by name (discovered via `mcp_search`), load their
-        // full schemas now so the NEXT request advertises them. Before this,
-        // the call executed but the schema was never advertised — a dead-end
-        // for strict-schema clients and for the model on follow-up calls.
-        {
-            let mut requested: Vec<String> = Vec::new();
-            for tc in step.tool_calls.iter() {
-                let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
-                if ctx.mcp_map.contains_key(&name) && !requested.contains(&name) {
-                    requested.push(name);
-                }
-            }
-            if !requested.is_empty() {
-                let mut guard = lock_unpoison(&ctx.deferred_state);
-                let ds = &mut *guard;
-                if !ds.0.is_empty() {
-                    let loaded =
-                        activate_deferred_tools(&mut ds.0, &mut ds.1, &ctx.mcp_all, &requested);
-                    if !loaded.is_empty() {
-                        ds.2.extend(loaded);
-                        tracing::info!(
-                            cid = ctx.cid,
-                            tools = ?requested,
-                            "activated deferred MCP tool schema(s) on call"
-                        );
-                    }
-                }
-            }
-        }
-
         // Pre-launch parallel-safe `invoke_subagent` calls when auto-approved (yolo mode or ReadOnly: true),
         // skipping past non-mutating plan bookkeeping and read-only calls, and stopping before any
         // mutating, interactive, or approval-required call so ordering guarantees stay intact.
@@ -1169,7 +1074,6 @@ impl AgentRuntime {
                 || prelaunched_par.is_some()
                 || (ctx.orchestrator_only && !fn_name.eq_ignore_ascii_case("invoke_subagent"))
                 || sub_ro_auto
-                || fn_name.eq_ignore_ascii_case(MCP_SEARCH_TOOL_NAME)
             {
                 true
             } else if parse_err.is_some() {
@@ -1228,70 +1132,6 @@ impl AgentRuntime {
             } else if !approved {
                 tool_err = "Tool execution denied by user.".to_string();
                 "Denied by user.".to_string()
-            } else if fn_name.eq_ignore_ascii_case(MCP_SEARCH_TOOL_NAME) {
-                // v5.5.8/v5.6.0 (port): `mcp_search` returns matching deferred-tool
-                // catalog entries AND activates the top matches immediately — a
-                // match is only useful if the model can call it on the very next
-                // request, so its full schema is loaded now (advertised from the
-                // next step onward via the per-step tool-set re-derivation).
-                let query = args_val["query"].as_str().unwrap_or("");
-                let (matches, activated_now, already_active) = {
-                    let mut guard = lock_unpoison(&ctx.deferred_state);
-                    let ds = &mut *guard;
-                    let matches = search_deferred_tools(&ds.0, query);
-                    let names: Vec<String> = matches
-                        .iter()
-                        .take(MCP_SEARCH_ACTIVATE_LIMIT)
-                        .filter_map(|m| m["name"].as_str().map(str::to_string))
-                        .collect();
-                    let loaded =
-                        activate_deferred_tools(&mut ds.0, &mut ds.1, &ctx.mcp_all, &names);
-                    ds.2.extend(loaded);
-                    let q = query.trim().to_ascii_lowercase();
-                    let already: Vec<String> = ds
-                        .1
-                        .iter()
-                        .filter(|n| {
-                            !q.is_empty()
-                                && q.split_whitespace()
-                                    .any(|tok| n.to_ascii_lowercase().contains(tok))
-                        })
-                        .cloned()
-                        .collect();
-                    (matches.clone(), ds.2.clone(), already)
-                };
-                let mut out = if matches.is_empty() {
-                    if ctx.mcp_map.is_empty() {
-                        "No MCP tools are attached to this conversation."
-                    } else {
-                        "No deferred matches — all attached MCP tools are already fully advertised."
-                    }
-                    .to_string()
-                } else {
-                    format!(
-                        "Deferred MCP tool matches for `{query}`:\n{}",
-                        serde_json::to_string_pretty(&matches)
-                            .unwrap_or_else(|_| format!("{matches:?}"))
-                    )
-                };
-                if !activated_now.is_empty() {
-                    let names: Vec<String> = activated_now
-                        .iter()
-                        .filter_map(|v| v["function"]["name"].as_str().map(str::to_string))
-                        .collect();
-                    out.push_str(&format!(
-                        "\nActivated full schema(s) for: {}. Call {} by exact name in your next step.",
-                        names.join(", "),
-                        names.join(", ")
-                    ));
-                }
-                if !already_active.is_empty() {
-                    out.push_str(&format!(
-                        "\nAlready activated this turn: {}",
-                        already_active.join(", ")
-                    ));
-                }
-                out
             } else if let Some(mcp_spec) = ctx.mcp_map.get(&fn_name).cloned() {
                 // v5.5.8 (port): serial-path MCP dispatch (approval-gated or
                 // single-call steps that were not pre-launched).
@@ -1321,48 +1161,6 @@ impl AgentRuntime {
                 )
                 .await
             };
-
-            // v5.6.1 (port): deferred-call repair — an `Unknown tool 'x'` result
-            // for a name the lazy-loading catalog knows about means the call
-            // reached the runtime with no advertised schema. Replace the opaque
-            // error with the catalog state + recovery instructions, and
-            // activate the schema now so the NEXT request can carry it.
-            let mut tool_result = tool_result;
-            if is_unknown_tool_result(&tool_result) {
-                let unknown_name = parse_unknown_tool_name(&tool_result).unwrap_or_default();
-                let known_deferred = {
-                    let ds = lock_unpoison(&ctx.deferred_state);
-                    !unknown_name.is_empty()
-                        && ds.0.iter().any(|d| d.exposed_name == unknown_name)
-                };
-                if known_deferred {
-                    tracing::warn!(
-                        cid = ctx.cid,
-                        tool = %unknown_name,
-                        "deferred MCP tool called without an advertised schema — repairing"
-                    );
-                    let repaired = {
-                        let ds = lock_unpoison(&ctx.deferred_state);
-                        deferred_dead_end_result(&unknown_name, &args_val, &ds.0, &ds.1)
-                    };
-                    {
-                        let mut guard = lock_unpoison(&ctx.deferred_state);
-                        let ds = &mut *guard;
-                        let want = vec![unknown_name.clone()];
-                        let loaded =
-                            activate_deferred_tools(&mut ds.0, &mut ds.1, &ctx.mcp_all, &want);
-                        ds.2.extend(loaded);
-                    }
-                    tool_result = repaired;
-                    tool_err = format!(
-                        "Error: deferred MCP tool `{unknown_name}` was called before its schema was advertised; schema activated for the next request."
-                    );
-                } else if unknown_name.is_empty() {
-                    tool_result = format!(
-                        "{tool_result}\n\nIf this is an MCP tool, call `mcp_search` to list the deferred catalog and use its exact exposed name."
-                    );
-                }
-            }
 
             if is_file_modify_tool(&fn_name) && tool_err.is_empty() {
                 self.refresh_turn_file_changes(arts, &ctx.workspace);

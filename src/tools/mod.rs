@@ -67,10 +67,6 @@ pub use plan_steps::{
     PlanStep, StepOp, StepOpKind,
 };
 pub use policy::{file_modify_op, file_modify_op_with_args, is_file_modify_tool, is_read_only_tool, needs_approval};
-pub use schemas::{
-    activate_deferred_tools, builtin_tool_schemas, is_unknown_tool_result, openai_tool_definitions,
-    parse_unknown_tool_name, partition_mcp_tools, search_deferred_tools, DeferredToolEntry,
-    MCP_SEARCH_TOOL_NAME, UNKNOWN_TOOL_ERROR_PREFIX,
-};
+pub use schemas::{builtin_tool_schemas, openai_tool_definitions};
 pub use share_file::{execute_share_file, sanitize_shared_filename, MAX_SHARED_FILES_PER_TURN};
 pub use shell::{run_shell_command, ShellPool};

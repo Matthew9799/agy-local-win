@@ -300,11 +300,10 @@ impl Database {
                 params![target],
             );
             let _ = tx.execute(
-                "DELETE FROM settings WHERE key IN (?1, ?2, ?3)",
+                "DELETE FROM settings WHERE key IN (?1, ?2)",
                 params![
                     format!("compaction_anchor:{}", target),
-                    format!("live_transcript:{}", target),
-                    format!("deferred_tools:{}", target)
+                    format!("live_transcript:{}", target)
                 ],
             );
         }
