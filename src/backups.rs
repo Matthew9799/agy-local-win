@@ -65,72 +65,19 @@ const MAX_BACKUP_BYTES: u64 = 32 * 1024 * 1024;
 /// SQLite settings key storing the backup set ledger.
 const LEDGER_KEY: &str = "file_backups:ledger";
 
-/// Root directory for backup sets. Test builds honor the test-only override
-/// set by set_test_backup_root; production: AGY_DATA_DIR when set, else
-/// AGY_WEB_DB_PATH parent, else temp. Unpinned test builds (lib unit tests)
-/// keep the same env-driven resolution as production, minus runner pollution.
-pub fn backups_root() -> PathBuf {
-    if let Some(root) = backup_root_override() {
-        return root.join("file_backups");
-    }
-    #[cfg(test)]
-    {
-        // Unpinned test build: skip process-global env entirely so a polluted
-        // dev/CI shell cannot redirect test artifacts (hermetic by default).
-        std::env::temp_dir().join("agy_file_backups")
-    }
-    #[cfg(not(test))]
-    {
-        if let Ok(raw) = std::env::var("AGY_DATA_DIR") {
-            let t = raw.trim();
-            if !t.is_empty() {
-                return PathBuf::from(t).join("file_backups");
-            }
-        }
-        if let Ok(raw) = std::env::var("AGY_WEB_DB_PATH") {
-            let t = raw.trim();
-            if !t.is_empty() {
-                let p = Path::new(t);
-                if let Some(parent) = p.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-                    return parent.join("file_backups");
-                }
-            }
-        }
-        std::env::temp_dir().join("agy_file_backups")
-    }
-}
-
-/// Root directory scoped to a known Database instance. Test builds honor the
-/// test-only override and otherwise stay hermetic (db dir fallback);
-/// production: global env overrides win, falling back to the database's own
-/// directory.
+/// Root directory for backup sets, derived from the database's own directory.
+/// Test builds honor the test-only override set by set_test_backup_root.
+///
+/// v2.4.0: the AGY_DATA_DIR / AGY_WEB_DB_PATH env fallbacks were removed. They
+/// were agy-local-web heritage: on a Windows service install (CWD = system32,
+/// neither env set) the old non-DB variant resolved to temp_dir()/agy_file_backups
+/// while sweeps used the DB dir, so backup sets could be written to one place
+/// and swept from another. One DB-derived path eliminates that split.
 pub fn backups_root_for_db(db: &Database) -> PathBuf {
     if let Some(root) = backup_root_override() {
         return root.join("file_backups");
     }
-    #[cfg(test)]
-    {
-        db.db_dir().join("file_backups")
-    }
-    #[cfg(not(test))]
-    {
-        if let Ok(raw) = std::env::var("AGY_DATA_DIR") {
-            let t = raw.trim();
-            if !t.is_empty() {
-                return PathBuf::from(t).join("file_backups");
-            }
-        }
-        if let Ok(raw) = std::env::var("AGY_WEB_DB_PATH") {
-            let t = raw.trim();
-            if !t.is_empty() {
-                let p = Path::new(t);
-                if let Some(parent) = p.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-                    return parent.join("file_backups");
-                }
-            }
-        }
-        db.db_dir().join("file_backups")
-    }
+    db.db_dir().join("file_backups")
 }
 
 fn short_hash(input: &str, hex_len: usize) -> String {
@@ -141,13 +88,7 @@ fn short_hash(input: &str, hex_len: usize) -> String {
 }
 
 /// Set directory for one conversation turn (created lazily on first backup).
-pub fn turn_set_dir(cid: &str, turn_id: &str) -> PathBuf {
-    backups_root()
-        .join(safe_component(cid))
-        .join(safe_component(turn_id))
-}
-
-fn turn_set_dir_for_db(db: &Database, cid: &str, turn_id: &str) -> PathBuf {
+pub fn turn_set_dir(db: &Database, cid: &str, turn_id: &str) -> PathBuf {
     backups_root_for_db(db)
         .join(safe_component(cid))
         .join(safe_component(turn_id))
@@ -241,7 +182,7 @@ pub fn record_backup(
         (None, None) => return None,
     };
 
-    let set_dir = turn_set_dir_for_db(db, cid, turn_id);
+    let set_dir = turn_set_dir(db, cid, turn_id);
     if std::fs::create_dir_all(&set_dir).is_err() {
         return None;
     }
@@ -312,8 +253,8 @@ pub struct StaleSet {
 }
 
 /// Delete a backup set directory immediately.
-pub fn purge_set(cid: &str, turn_id: &str) -> bool {
-    let dir = turn_set_dir(cid, turn_id);
+pub fn purge_set(db: &Database, cid: &str, turn_id: &str) -> bool {
+    let dir = turn_set_dir(db, cid, turn_id);
     if dir.is_dir() {
         return std::fs::remove_dir_all(&dir).is_ok();
     }
@@ -548,7 +489,8 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("agy-bk-pin-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&tmp).unwrap();
         set_test_backup_root(tmp.clone());
-        let root = backups_root();
+        let db = Database::open(&tmp.join("pin.db")).expect("open db");
+        let root = backups_root_for_db(&db);
         assert!(
             root.starts_with(std::env::temp_dir()),
             "override root must live under temp: {}",

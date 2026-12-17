@@ -122,6 +122,9 @@ fn main() -> Result<()> {
             }
 
             let data_dir = cfg.data_dir.clone();
+            // Review P1-7: set WEBVIEW2_USER_DATA_FOLDER before ANY thread is
+            // spawned — std::env::set_var is unsound once other threads exist.
+            desktop::prepare_webview_data_dir(&data_dir);
             let (tx_url, rx_url) = std::sync::mpsc::channel::<String>();
             let (tx_shutdown, rx_shutdown) = tokio::sync::oneshot::channel::<()>();
 

@@ -415,9 +415,9 @@ async fn test_file_backups_ops_api_and_lifecycle_v2_2_2() {
     let t2 = tmp.path().join("notes2.txt");
     std::fs::write(&t2, "second file\n").unwrap();
     let _ = agy_local_win::backups::record_backup(&state.db, &cid2, "turn9", "edit", &t2, Some("second file\n"), None);
-    assert!(agy_local_win::backups::turn_set_dir(&cid2, "turn9").is_dir());
+    assert!(agy_local_win::backups::turn_set_dir(&state.db, &cid2, "turn9").is_dir());
     state.db.delete_conversation(&cid2).unwrap();
     let removed = agy_local_win::backups::purge_conversation(&state.db, &cid2);
     assert_eq!(removed, 1);
-    assert!(!agy_local_win::backups::turn_set_dir(&cid2, "turn9").exists());
+    assert!(!agy_local_win::backups::turn_set_dir(&state.db, &cid2, "turn9").exists());
 }

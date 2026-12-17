@@ -1,6 +1,21 @@
 use anyhow::Result;
 use std::path::Path;
 
+/// Point WebView2's user-data folder at the app data dir. MUST run before any
+/// thread is spawned: `std::env::set_var` is unsound while other threads may
+/// read the environment concurrently (and unsafe in edition 2024). Review
+/// P1-7: this used to happen inside run_native_window, after main.rs had
+/// already spawned the server thread.
+#[cfg(windows)]
+pub fn prepare_webview_data_dir(data_dir: &Path) {
+    let webview_data = data_dir.join("webview2");
+    let _ = std::fs::create_dir_all(&webview_data);
+    std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &webview_data);
+}
+
+#[cfg(not(windows))]
+pub fn prepare_webview_data_dir(_data_dir: &Path) {}
+
 #[cfg(windows)]
 fn apply_dark_obsidian_frame(hwnd: isize) {
     #[link(name = "dwmapi")]
@@ -45,10 +60,6 @@ pub fn run_native_window(url: &str, data_dir: &Path) -> Result<()> {
         window::{Icon, WindowBuilder},
     };
     use wry::WebViewBuilder;
-
-    let webview_data = data_dir.join("webview2");
-    let _ = std::fs::create_dir_all(&webview_data);
-    std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &webview_data);
 
     let icon_bytes = include_bytes!("../static/icon-64.rgba").to_vec();
     let app_icon = Icon::from_rgba(icon_bytes, 64, 64).ok();

@@ -1,8 +1,7 @@
 use anyhow::Result;
-use rusqlite::{params, Connection};
-use std::sync::MutexGuard;
+use rusqlite::params;
 
-use super::{now_ts, Database};
+use super::{now_ts, ConnGuard, Database};
 
 /// One durable memory row from the agent_notes MCP store (agent_notes_mcp.py).
 pub struct AgentNoteRow {
@@ -75,7 +74,7 @@ impl Database {
     /// tests (which compile the lib WITHOUT cfg(test)); callers must not use
     /// it to bypass domain invariants in production paths.
     #[doc(hidden)]
-    pub fn conn_ref(&self) -> MutexGuard<'_, Connection> {
+    pub fn conn_ref(&self) -> ConnGuard<'_> {
         self.conn()
     }
 }

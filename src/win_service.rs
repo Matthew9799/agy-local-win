@@ -111,6 +111,25 @@ pub fn run_windows_service_dispatcher() -> Result<()> {
     define_windows_service!(ffi_service_main, agy_service_main);
 
     fn agy_service_main(_arguments: Vec<OsString>) {
+        // Windows services start with CWD = C:\Windows\system32. Anchor the
+        // process at the executable's directory so any relative path a user
+        // puts in config.json (model_path, extra workspace roots, extra_args
+        // file paths) resolves predictably instead of against system32.
+        // Best-effort: a failure here only degrades relative-path handling.
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                use windows_sys::Win32::System::Environment::SetCurrentDirectoryW;
+                let wide: Vec<u16> = dir
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                unsafe {
+                    SetCurrentDirectoryW(wide.as_ptr());
+                }
+            }
+        }
+
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let shutdown_tx = std::sync::Mutex::new(Some(shutdown_tx));
         let event_handler = move |control_event| -> ServiceControlHandlerResult {
