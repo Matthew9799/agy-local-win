@@ -858,7 +858,14 @@ pub fn prepare_continuation_messages(
             "warm continuation: system prompt drifted; keeping stored prompt to preserve KV prefix"
         );
     }
-    out.push(json!({"role": "user", "content": new_prompt}));
+    // v5.8.1 (port of agy-local-web v5.8.1): a queued steer prompt is already
+    // present as the transcript's trailing user message (persisted by the
+    // steered turn before the queued prompt was promoted into a new LiveTurn).
+    // Re-appending it would duplicate the user turn and invalidate the KV
+    // prefix. Callers pass `""` in that case to keep the prefix intact.
+    if !new_prompt.trim().is_empty() {
+        out.push(json!({"role": "user", "content": new_prompt}));
+    }
     Some(out)
 }
 

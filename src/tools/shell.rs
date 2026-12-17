@@ -327,6 +327,63 @@ pub struct PersistentTerm {
 pub struct ShellPool {
     terms: Arc<Mutex<HashMap<String, PersistentTerm>>>,
     bg_tasks: Arc<Mutex<HashMap<String, Arc<Mutex<BgCmdState>>>>>,
+    /// v5.8.1 (port of agy-local-web v5.8.1): turn_id -> active background
+    /// command IDs. Used to terminate a conversation's long-running shell
+    /// commands when the user stops or steers the turn, without waiting for
+    /// the shell's own synchronous wait deadline.
+    turn_bg: Arc<Mutex<HashMap<String, std::collections::HashSet<String>>>>,
+}
+
+/// v5.8.1 (port): per-turn background-command registration guard.
+/// `run_command` records each generated `CommandId` synchronously before
+/// entering the wait loop, so `ShellPool::terminate_turn_bg` can kill the
+/// child process immediately on cancel/steer. The registry entry is removed
+/// when the tool call finishes. Owns a `ShellPool` clone (all fields are
+/// `Arc`, so this is a cheap handle) so the scope can be moved into a
+/// `spawn_blocking` closure.
+#[derive(Clone)]
+pub struct TurnShellScope {
+    shell_pool: ShellPool,
+    turn_id: String,
+    bg_ids: Vec<String>,
+}
+
+impl TurnShellScope {
+    pub fn new(shell_pool: &ShellPool, turn_id: &str) -> Self {
+        Self {
+            shell_pool: shell_pool.clone(),
+            turn_id: turn_id.to_string(),
+            bg_ids: Vec::new(),
+        }
+    }
+
+    fn register_bg(&mut self, id: &str) {
+        if self.bg_ids.iter().any(|x| x == id) {
+            return;
+        }
+        self.bg_ids.push(id.to_string());
+        if let Ok(mut guard) = self.shell_pool.turn_bg.lock() {
+            guard
+                .entry(self.turn_id.clone())
+                .or_default()
+                .insert(id.to_string());
+        }
+    }
+}
+
+impl Drop for TurnShellScope {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.shell_pool.turn_bg.lock() {
+            if let Some(set) = guard.get_mut(&self.turn_id) {
+                for id in &self.bg_ids {
+                    set.remove(id);
+                }
+                if set.is_empty() {
+                    guard.remove(&self.turn_id);
+                }
+            }
+        }
+    }
 }
 
 pub struct BgCmdState {
@@ -519,6 +576,30 @@ impl ShellPool {
         workspace: &str,
         default_persistent_id: Option<&str>,
     ) -> (String, Option<String>) {
+        self.run_command_inner(args, workspace, default_persistent_id, None)
+    }
+
+    /// v5.8.1 (port): variant that registers generated background command IDs
+    /// with the owning turn's `TurnShellScope`, so cancel/steer can terminate
+    /// the child process immediately instead of waiting out the synchronous
+    /// `WaitMsBeforeAsync` deadline.
+    pub fn run_command_with_turn_scope(
+        &self,
+        args: &Value,
+        workspace: &str,
+        default_persistent_id: Option<&str>,
+        turn_scope: Option<&mut TurnShellScope>,
+    ) -> (String, Option<String>) {
+        self.run_command_inner(args, workspace, default_persistent_id, turn_scope)
+    }
+
+    fn run_command_inner(
+        &self,
+        args: &Value,
+        workspace: &str,
+        default_persistent_id: Option<&str>,
+        turn_scope: Option<&mut TurnShellScope>,
+    ) -> (String, Option<String>) {
         let cmd = args
             .get("CommandLine")
             .or_else(|| args.get("command"))
@@ -597,6 +678,9 @@ impl ShellPool {
             finished_at: None,
         }));
         lock_unpoison(&self.bg_tasks).insert(bg_id.clone(), state.clone());
+        if let Some(scope) = turn_scope {
+            scope.register_bg(&bg_id);
+        }
 
         let out_handle = spawn_pipe_reader(stdout, {
             let st = state.clone();
@@ -868,20 +952,44 @@ impl ShellPool {
         Some((g.done, g.exit_code, truncate_chars(&g.output, 24_000)))
     }
 
-    pub fn terminate_bg(&self, id: &str) {
-        if let Some(state) = lock_unpoison(&self.bg_tasks).get(id).cloned() {
-            let pid_opt = {
-                let g = lock_unpoison(&state);
-                if !g.done {
-                    g.pid
-                } else {
-                    None
-                }
-            };
-            if let Some(pid) = pid_opt {
-                terminate_process_tree(pid);
+    pub fn terminate_bg(&self, id: &str) -> bool {
+        let Some(state) = lock_unpoison(&self.bg_tasks).get(id).cloned() else {
+            return false;
+        };
+        let pid_opt = {
+            let g = lock_unpoison(&state);
+            if !g.done {
+                g.pid
+            } else {
+                None
+            }
+        };
+        if let Some(pid) = pid_opt {
+            terminate_process_tree(pid);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// v5.8.1 (port): terminate every background command registered for `turn_id`
+    /// (stop button or queue-steer on a turn stuck in a long `WaitMsBeforeAsync`
+    /// synchronous wait). Returns the number of still-running commands killed.
+    pub fn terminate_turn_bg(&self, turn_id: &str) -> usize {
+        let ids: Vec<String> = match lock_unpoison(&self.turn_bg).get(turn_id) {
+            Some(set) => set.iter().cloned().collect(),
+            None => return 0,
+        };
+        let mut killed = 0usize;
+        for id in ids {
+            if self.terminate_bg(&id) {
+                killed += 1;
             }
         }
+        if let Ok(mut guard) = self.turn_bg.lock() {
+            guard.remove(turn_id);
+        }
+        killed
     }
 }
 

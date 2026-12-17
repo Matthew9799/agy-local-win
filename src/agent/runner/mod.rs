@@ -185,7 +185,15 @@ impl AgentRuntime {
             let map = self.active_turns.lock().await;
             match map.get(cid) {
                 Some(turn) if !turn.finished.load(Ordering::SeqCst) => {
+                    let turn_id = turn.turn_id.clone();
                     turn.cancel();
+                    // v5.8.1 (port): kill any background command this turn is
+                    // stuck waiting on (long WaitMsBeforeAsync) so the turn
+                    // actually stops instead of running to the shell deadline.
+                    let killed = self.shell_pool.terminate_turn_bg(&turn_id);
+                    if killed > 0 {
+                        tracing::info!(cid = cid, turn_id = %turn_id, killed, "cancel terminated turn background command(s)");
+                    }
                     true
                 }
                 _ => false,
@@ -446,6 +454,23 @@ impl AgentRuntime {
                 existing.emit("queue_update", json!({"queue": queue_view})).await;
                 if existing.running_tools.load(Ordering::SeqCst) == 0 {
                     existing.interrupted_for_queue.store(true, Ordering::SeqCst);
+                    existing.cancel_notify.notify_waiters();
+                } else {
+                    // v5.8.1 (port): the turn is blocked inside a run_command
+                    // synchronous wait (e.g. a long `WaitMsBeforeAsync` poll).
+                    // Terminate its background child processes immediately so
+                    // the blocked tool call returns and the queued prompt is
+                    // acted on, rather than waiting out the shell deadline.
+                    let turn_id = existing.turn_id.clone();
+                    let killed = self.shell_pool.terminate_turn_bg(&turn_id);
+                    if killed > 0 {
+                        tracing::info!(
+                            cid = cid,
+                            turn_id = %turn_id,
+                            killed,
+                            "queue-steer terminated turn background command(s)"
+                        );
+                    }
                     existing.cancel_notify.notify_waiters();
                 }
                 return Ok((existing.gen, true));

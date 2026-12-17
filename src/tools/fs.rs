@@ -589,6 +589,7 @@ fn execute_sync_fs_tool_inner(
     shell_pool: &ShellPool,
     default_persistent_tid: Option<&str>,
     skills_dir: Option<&Path>,
+    turn_scope: Option<&mut crate::tools::TurnShellScope>,
 ) -> (ToolExecResult, Option<String>) {
     let norm = name.to_ascii_lowercase();
     let plain = |output: String| ToolExecResult {
@@ -638,7 +639,12 @@ fn execute_sync_fs_tool_inner(
             if read_only {
                 (plain("Error: read-only mode disables run_command.".to_string()), None)
             } else {
-                let (out, tid) = shell_pool.run_command(args, workspace, default_persistent_tid);
+                let (out, tid) = shell_pool.run_command_with_turn_scope(
+                    args,
+                    workspace,
+                    default_persistent_tid,
+                    turn_scope,
+                );
                 (plain(out), tid)
             }
         }
@@ -697,6 +703,35 @@ pub fn execute_sync_fs_tool_with_tid(
         shell_pool,
         default_persistent_tid,
         skills_dir,
+        None,
+    )
+}
+
+/// v5.8.1 (port): variant that accepts a `TurnShellScope` so `run_command`
+/// background commands can be terminated immediately when the turn is
+/// cancelled or steered by a queued message.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_sync_fs_tool_with_tid_and_turn_scope(
+    name: &str,
+    args: &Value,
+    workspace: &str,
+    allow_outside_reads: bool,
+    read_only: bool,
+    shell_pool: &ShellPool,
+    default_persistent_tid: Option<&str>,
+    skills_dir: Option<&Path>,
+    turn_scope: Option<&mut crate::tools::TurnShellScope>,
+) -> (ToolExecResult, Option<String>) {
+    execute_sync_fs_tool_inner(
+        name,
+        args,
+        workspace,
+        allow_outside_reads,
+        read_only,
+        shell_pool,
+        default_persistent_tid,
+        skills_dir,
+        turn_scope,
     )
 }
 
@@ -725,6 +760,7 @@ pub async fn execute_tool_with_policy(
             &pool,
             None,
             sk_dir.as_deref(),
+            None,
         )
         .0
     })

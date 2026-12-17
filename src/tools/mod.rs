@@ -53,7 +53,8 @@ pub use diff::{
     PreShellFileState, DIFF_SNAPSHOT_MAX_BYTES,
 };
 pub use fs::{
-    execute_sync_fs_tool, execute_sync_fs_tool_with_tid, execute_tool, execute_tool_with_policy,
+    execute_sync_fs_tool, execute_sync_fs_tool_with_tid, execute_sync_fs_tool_with_tid_and_turn_scope,
+    execute_tool, execute_tool_with_policy,
 };
 pub use leaked_calls::{detect_leaked_tool_call, extract_leaked_tool_calls};
 pub use path::{
@@ -69,4 +70,4 @@ pub use plan_steps::{
 pub use policy::{file_modify_op, file_modify_op_with_args, is_file_modify_tool, is_read_only_tool, needs_approval};
 pub use schemas::{builtin_tool_schemas, openai_tool_definitions};
 pub use share_file::{execute_share_file, sanitize_shared_filename, MAX_SHARED_FILES_PER_TURN};
-pub use shell::{run_shell_command, ShellPool};
+pub use shell::{run_shell_command, ShellPool, TurnShellScope};

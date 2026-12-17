@@ -32,6 +32,7 @@ use crate::agent::sanitize::{
 };
 use crate::agent::transcript::{
     build_resume_history_from_db, estimate_messages_tokens, prepare_continuation_messages,
+    sanitize_live_transcript,
 };
 use crate::mcp::McpToolSpec;
 
@@ -384,8 +385,34 @@ impl AgentRuntime {
             subagent_run_id,
         };
 
-        let mut messages =
-            self.build_initial_turn_messages(&run_ctx, &system_prompt, &user_msg_id, compaction_limit);
+        // v5.8.1 (port of agy-local-web v5.8.1): steer-after-stop prefill fix.
+        // When a queued prompt is promoted into a new LiveTurn, the previous
+        // (steered) turn has already persisted a canonical transcript that ends
+        // with that queued user prompt. Reusing the warm transcript preserves
+        // the KV prefix; appending the prompt again would create a duplicate
+        // user message and invalidate the prefix.
+        let queued_prompt_is_trailing_user = self
+            .load_live_transcript(cid)
+            .map(|prior| {
+                let sanitized = sanitize_live_transcript(&prior);
+                sanitized
+                    .last()
+                    .map(|m| {
+                        m["role"].as_str() == Some("user")
+                            && m["content"].as_str().unwrap_or("").trim() == prompt.trim()
+                    })
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        let mut messages = if queued_prompt_is_trailing_user {
+            self.load_live_transcript(cid)
+                .and_then(|prior| prepare_continuation_messages(&prior, &system_prompt, ""))
+                .unwrap_or_else(|| {
+                    self.build_initial_turn_messages(&run_ctx, &system_prompt, &user_msg_id, compaction_limit)
+                })
+        } else {
+            self.build_initial_turn_messages(&run_ctx, &system_prompt, &user_msg_id, compaction_limit)
+        };
 
         let reasoning_lvl = conv.reasoning_level.trim().to_ascii_lowercase();
         let mut last_usage = json!({});

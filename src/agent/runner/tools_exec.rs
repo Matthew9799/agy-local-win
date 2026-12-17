@@ -18,10 +18,11 @@ use crate::config::AppConfig;
 use crate::tools::{
     apply_step_operations, auto_start_next_pending_step, build_file_diff_entry,
     capture_pre_shell_state, collect_post_shell_changes, compute_approval_diff_with_policy,
-    execute_share_file, execute_sync_fs_tool_with_tid, extract_file_path_from_args,
+    execute_share_file, execute_sync_fs_tool_with_tid_and_turn_scope,
+    extract_file_path_from_args,
     file_modify_op_with_args, format_plan_status, format_plan_sync_reminder, is_file_modify_tool,
     needs_approval, parse_step_operations, read_text_snapshot, step_to_json, truncate_chars,
-    PlanStep, PreShellFileState, ToolExecResult, DIFF_SNAPSHOT_MAX_BYTES,
+    PlanStep, PreShellFileState, ToolExecResult, TurnShellScope, DIFF_SNAPSHOT_MAX_BYTES,
 };
 use crate::util::{lock_unpoison, now_ts};
 
@@ -122,6 +123,11 @@ impl AgentRuntime {
             }
         }
         if cancelled_wait {
+            // v5.8.1 (port): the turn was cancelled or steered while blocked in
+            // the background-command wait — kill every bg command this turn
+            // registered (turn-scoped), not just the ones tracked here.
+            let turn_id = turn.turn_id.clone();
+            self.shell_pool.terminate_turn_bg(&turn_id);
             for id in active_bg_cmds.keys() {
                 self.shell_pool.terminate_bg(id);
             }
@@ -657,8 +663,18 @@ impl AgentRuntime {
         let allow_outside = ctx.allow_outside_reads;
         let read_only = ctx.read_only;
         let is_run_cmd = fn_name.eq_ignore_ascii_case("run_command");
+        // v5.8.1 (port): register this turn's run_command background IDs with the
+        // shell pool so cancel/steer can terminate them immediately instead of
+        // waiting out the synchronous WaitMsBeforeAsync deadline.
+        let turn_id = ctx.turn.turn_id.clone();
+        let turn_scope = if is_run_cmd {
+            Some(TurnShellScope::new(&pool, &turn_id))
+        } else {
+            None
+        };
         let (exec_res, used_tid, pre_shell): (ToolExecResult, Option<String>, Option<PreShellFileState>) =
             tokio::task::spawn_blocking(move || {
+                let mut turn_scope = turn_scope;
                 let pre_shell = if is_run_cmd && !read_only {
                     let cmd_str = args_clone["CommandLine"]
                         .as_str()
@@ -672,7 +688,7 @@ impl AgentRuntime {
                 } else {
                     None
                 };
-                let (exec_res, tid) = execute_sync_fs_tool_with_tid(
+                let (exec_res, tid) = execute_sync_fs_tool_with_tid_and_turn_scope(
                     &fn_clone,
                     &args_clone,
                     &ws_clone,
@@ -681,7 +697,9 @@ impl AgentRuntime {
                     &pool,
                     def_tid.as_deref(),
                     Some(&skills_dir),
+                    turn_scope.as_mut(),
                 );
+                drop(turn_scope);
                 (exec_res, tid, pre_shell)
             })
             .await
@@ -919,6 +937,13 @@ impl AgentRuntime {
                 let read_only = ctx.read_only;
                 let sk = skills_dir.clone();
                 let is_run_cmd = fn_name.eq_ignore_ascii_case("run_command");
+                // v5.8.1 (port): turn-scoped bg registration (see serial path).
+                let turn_id = ctx.turn.turn_id.clone();
+                let turn_scope = if is_run_cmd {
+                    Some(TurnShellScope::new(&pool, &turn_id))
+                } else {
+                    None
+                };
                 if is_mcp {
                     // v5.5.8 (port): MCP tool call — dispatch to the MCP client
                     // instead of the builtin FS/shell executor.
@@ -937,6 +962,7 @@ impl AgentRuntime {
                 }
                 let handle = tokio::spawn(async move {
                     let (exec_res, used_tid, pre_shell) = tokio::task::spawn_blocking(move || {
+                        let mut turn_scope = turn_scope;
                         let pre_shell = if is_run_cmd && !read_only {
                             let cmd_str = args_clone["CommandLine"]
                                 .as_str()
@@ -950,7 +976,7 @@ impl AgentRuntime {
                         } else {
                             None
                         };
-                        let (exec_res, tid) = execute_sync_fs_tool_with_tid(
+                        let (exec_res, tid) = execute_sync_fs_tool_with_tid_and_turn_scope(
                             &fn_clone,
                             &args_clone,
                             &ws_clone,
@@ -959,7 +985,9 @@ impl AgentRuntime {
                             &pool,
                             def_tid.as_deref(),
                             Some(&sk),
+                            turn_scope.as_mut(),
                         );
+                        drop(turn_scope);
                         (exec_res, tid, pre_shell)
                     })
                     .await
