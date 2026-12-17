@@ -50,8 +50,10 @@ fn apply_dark_obsidian_frame(hwnd: isize) {
 /// Launch the native standalone desktop window on Windows using Edge WebView2 (`tao` + `wry`).
 /// Applies Win32 DWM pitch-black obsidian caption/border theming, Antigravity window/taskbar
 /// icons, and blocks until closed, then triggers clean background cleanup of `llama-server`.
+/// `data_dir` is unused here since review P1-7 hoisted the WebView2 user-data-folder
+/// setup into `prepare_webview_data_dir` (must run before any thread spawns).
 #[cfg(windows)]
-pub fn run_native_window(url: &str, data_dir: &Path) -> Result<()> {
+pub fn run_native_window(url: &str, _data_dir: &Path) -> Result<()> {
     use tao::{
         dpi::LogicalSize,
         event::{Event, WindowEvent},

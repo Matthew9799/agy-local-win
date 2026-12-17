@@ -118,6 +118,7 @@ pub fn run_windows_service_dispatcher() -> Result<()> {
         // Best-effort: a failure here only degrades relative-path handling.
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
+                use std::os::windows::ffi::OsStrExt;
                 use windows_sys::Win32::System::Environment::SetCurrentDirectoryW;
                 let wide: Vec<u16> = dir
                     .as_os_str()
