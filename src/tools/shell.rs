@@ -35,11 +35,151 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// it (base64, `python -c`, alternate verbs). Security confinement is enforced
 /// elsewhere (path canonicalization, workspace roots); do not rely on this
 /// denylist to contain hostile input.
+/// v5.6.7 (port): split a command into masked form where every single-quoted,
+/// double-quoted, and heredoc body is replaced by spaces (byte-for-byte length
+/// preserved so indices stay valid). Masking keeps the scanner from treating `>`
+/// inside a string literal, a Python/awk one-liner, or a heredoc body as real
+/// redirection.
+fn mask_quoted_and_heredocs(cmd: &str) -> String {
+    let bytes = cmd.as_bytes();
+    let mut out = vec![b' '; bytes.len()];
+    // Byte ranges masked by heredoc bodies. The default (`_`) branch must not
+    // re-copy these positions from the original command text, or the masking is undone.
+    let mut masked_ranges: Vec<(usize, usize)> = Vec::new();
+    // Copy non-special regions verbatim; blank out quoted spans and heredoc bodies.
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Heredoc detection MUST run before quote masking — an opener like
+        // `<<'EOF'` or `<<"EOF"` contains quote characters, and masking them first
+        // would swallow the `<<` operator so the body never gets masked.
+        if bytes[i] == b'<' && i + 1 < bytes.len() && bytes[i + 1] == b'<' {
+            let mut j = i + 2;
+            // Allow an optional `-` (indent-suppressing heredoc) and whitespace.
+            if j < bytes.len() && bytes[j] == b'-' {
+                out[j] = b' ';
+                j += 1;
+            }
+            while j < bytes.len() && (bytes[j] as char).is_whitespace() {
+                out[j] = b' ';
+                j += 1;
+            }
+            // Consume the delimiter word, including any surrounding quotes.
+            let start = j;
+            while j < bytes.len()
+                && !matches!(
+                    bytes[j],
+                    b' ' | b'\t' | b'\n' | b'\r' | b'|' | b';' | b'&' | b'>' | b'<' | b'('
+                )
+            {
+                out[j] = b' ';
+                j += 1;
+            }
+            let raw_delim = &cmd[start..j.min(cmd.len())];
+            let delim: &str = raw_delim.trim_matches(|c| c == '\'' || c == '"' || c == '\\');
+            if !delim.is_empty() {
+                // Skip to the end of the line holding the `<<DELIM` opener.
+                let mut k = i;
+                while k < bytes.len() && bytes[k] != b'\n' {
+                    k += 1;
+                }
+                // Mask every following line until one equals the delimiter.
+                let body_start = if k < bytes.len() { k + 1 } else { bytes.len() };
+                let mut line_start = body_start;
+                let mut body_end = body_start;
+                while line_start < bytes.len() {
+                    let mut line_end = line_start;
+                    while line_end < bytes.len() && bytes[line_end] != b'\n' {
+                        line_end += 1;
+                    }
+                    let line = cmd[line_start..line_end].trim();
+                    if line == delim {
+                        break;
+                    }
+                    for b in &mut out[line_start..line_end] {
+                        *b = b' ';
+                    }
+                    body_end = line_end;
+                    line_start = line_end + 1;
+                }
+                if body_end > body_start {
+                    masked_ranges.push((body_start, body_end));
+                }
+            }
+            i = j;
+            continue;
+        }
+        match bytes[i] {
+            b'\'' | b'"' => {
+                let quote = bytes[i];
+                out[i] = b' ';
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        out[i] = b' ';
+                        out[i + 1] = b' ';
+                        i += 2;
+                        continue;
+                    }
+                    out[i] = b' ';
+                    if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'<' => {
+                // A lone `<` (input redirect / process substitution): mask it so it
+                // can never be mistaken for output redirection. Heredocs are already
+                // handled above, so this branch only sees single-`<` cases.
+                out[i] = b' ';
+                i += 1;
+            }
+            _ => {
+                // Skip positions already masked by a heredoc body — re-copying them
+                // from the original text would undo the masking.
+                if !masked_ranges.iter().any(|&(s, e)| i >= s && i < e) {
+                    out[i] = bytes[i];
+                }
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Container/image runtime binaries. Their `rm`/`rmi` operands name Docker objects
+/// (containers, images), never workspace files, so they can never defeat the UI's
+/// file-change tracking and must not be blocked by the file-CRUD policy.
+const CONTAINER_RUNTIME_BINS: &[&str] = &["docker", "podman", "nerdctl", "docker-compose"];
+
+/// True when the token at `idx` is a container-runtime invocation (allowing a leading
+/// env assignment or `sudo`). Used to exempt `docker rm`/`docker rmi` from the
+/// individual-file-removal rule.
+fn is_container_runtime_token(toks: &[&str], idx: usize) -> bool {
+    let base = toks[idx].rsplit('/').next().unwrap_or(toks[idx]);
+    CONTAINER_RUNTIME_BINS.contains(&base)
+}
+
 pub(crate) fn detect_shell_file_crud(cmd: &str) -> Option<&'static str> {
-    // Heredoc bodies are NOT stripped: even heredocs feeding cat/tar are flagged
-    // when the leading command is a CRUD verb.
-    let t = cmd;
-    let writes = ["sed -i", "sed -i ", "perl -i", "perl -pi", "echo >", "echo >>", "printf >", "tee ", "dd of=", "truncate -s"];
+    // v5.6.7 (port): scan the masked text (quotes/heredoc bodies blanked) so `>` inside a
+    // string literal or inline script is not mistaken for redirection.
+    let masked = mask_quoted_and_heredocs(cmd);
+    // v5.6.7 (port): substring rules run on the MASKED text too, so `sed -i` / `tee ` inside
+    // a quoted argument or heredoc body is not mistaken for a real write.
+    let t = masked.as_str();
+    let writes = [
+        "sed -i",
+        "sed -i ",
+        "perl -i",
+        "perl -pi",
+        "echo >",
+        "echo >>",
+        "printf >",
+        "tee ",
+        "dd of=",
+        "truncate -s",
+    ];
     for w in writes {
         if t.contains(w) {
             return Some("in-place file modification (sed -i / perl -i / echo> / tee / dd)");
@@ -47,10 +187,17 @@ pub(crate) fn detect_shell_file_crud(cmd: &str) -> Option<&'static str> {
     }
     // Redirection writes: `> file` or `>> file` to a real path. Allows /dev/null,
     // process substitution `>(...)`/`<(...)`, and heredocs `<<EOF`.
-    let bytes = t.as_bytes();
+    // v5.6.7 (port): a leading fd assignment (`1>`, `2>`) is skipped so `1>/dev/null` is
+    // recognised as the allowed /dev/null target rather than a write to file `1`.
+    let bytes = masked.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'>' && i + 1 < bytes.len() {
+            // Skip an fd prefix directly attached to `>` (e.g. `1>`, `2>>`).
+            let mut k = i;
+            while k > 0 && bytes[k - 1].is_ascii_digit() {
+                k -= 1;
+            }
             let mut j = i + 1;
             if bytes[j] == b'>' {
                 j += 1;
@@ -60,38 +207,59 @@ pub(crate) fn detect_shell_file_crud(cmd: &str) -> Option<&'static str> {
             }
             let target: String = bytes[j.min(bytes.len())..]
                 .iter()
-                .take_while(|c| !matches!(c, b' ' | b'\t' | b'&' | b'|' | b';' | b'\n' | b'<' | b'>'))
+                .take_while(|c| {
+                    !matches!(c, b' ' | b'\t' | b'&' | b'|' | b';' | b'\n' | b'<' | b'>')
+                })
                 .map(|c| *c as char)
                 .collect();
             if !target.is_empty()
-                && !target.starts_with("&")
+                && !target.starts_with('&')
                 && !target.starts_with("/dev/")
                 && !target.starts_with('(')
             {
                 return Some("shell output redirection to a file (> / >>)");
             }
-            i = j;
+            i = j.max(i + 1);
         } else {
             i += 1;
         }
     }
-    // `rm` is allowed for directory-level cleanup (rm -rf on trees/build dirs);
-    // it is only blocked when clearly targeting an individual file (path has an
-    // extension and no trailing slash). cp/mv of files must use the dedicated tools.
-    let cp_toks: Vec<&str> = t.split_whitespace().collect();
+    // rm / mv / cp against files (allow rm -rf on non-file targets is still flagged;
+    // directory removal via run_command is the documented escape hatch ONLY for
+    // recursive trees, but rm of individual files must use delete_file).
+    // v5.6.7 (port): tokenise the MASKED text so `cp` appearing inside a quoted string or
+    // heredoc body is not treated as a file copy.
+    let cp_toks: Vec<&str> = masked.split_whitespace().collect();
     let mut i = 0usize;
     while i < cp_toks.len() {
         let base = cp_toks[i].rsplit('/').next().unwrap_or(cp_toks[i]);
+        if is_container_runtime_token(&cp_toks, i) {
+            i += 1;
+            continue;
+        }
         if base == "cp" {
             return Some("file copy (cp) — use `read_file` + `create_file`");
         }
         i += 1;
     }
-    let toks: Vec<&str> = t.split_whitespace().collect();
-    let is_tree_rm = t.contains("rm -r") || t.contains("rm -rf") || t.contains("rm --recursive") || t.contains("rm -fr");
+    let toks: Vec<&str> = masked.split_whitespace().collect();
     let mut i = 0usize;
     while i < toks.len() {
         let base = toks[i].rsplit('/').next().unwrap_or(toks[i]);
+        // v5.6.7 (port): container runtimes manage Docker objects, not workspace files.
+        if is_container_runtime_token(&toks, i) {
+            i += 1;
+            continue;
+        }
+        // v5.6.7 (port): `rm -r/-rf/--recursive/-fr` targets a tree, which the file tools
+        // cannot do; it stays allowed. Checked per-invocation (not by substring) so
+        // an unrelated command containing the text "rm -rf" does not suppress it.
+        let is_tree_rm = toks[i + 1..].iter().take(4).any(|a| {
+            matches!(
+                *a,
+                "-r" | "-rf" | "-fr" | "-R" | "-rF" | "--recursive" | "--recursive=ask"
+            )
+        });
         if base == "rm" && !is_tree_rm {
             // Block when ANY non-flag argument looks like an individual file.
             for arg in &toks[i + 1..] {

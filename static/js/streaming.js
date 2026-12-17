@@ -216,17 +216,29 @@
     }, 250);
   }
 
+  let _loopBannerTimer = null;
   function showLoopBanner(detail) {
     const banner = $("loop-banner");
     const txt = $("loop-banner-text");
     if (!banner) return;
     if (txt) txt.textContent = detail || "Thinking output is repeating itself — recovery queued";
     banner.classList.remove("hidden");
+    // v5.7.0 (port): auto-hide after the configured window so the banner doesn't
+    // linger forever. The delay lives on Agy.state so tests can shorten it
+    // deterministically.
+    const delayMs = Number(state.loopBannerAutoHideMs) > 0 ? Number(state.loopBannerAutoHideMs) : 8000;
+    clearTimeout(_loopBannerTimer);
+    _loopBannerTimer = setTimeout(() => {
+      _loopBannerTimer = null;
+      banner.classList.add("hidden");
+    }, delayMs);
   }
 
   function hideLoopBanner() {
     const banner = $("loop-banner");
     if (banner) banner.classList.add("hidden");
+    clearTimeout(_loopBannerTimer);
+    _loopBannerTimer = null;
   }
 
   function setStreamingUi(active, bannerText = "") {
@@ -925,7 +937,18 @@
                   if (lastMsg) lastMsg.usage = {};
                   refreshLiveContext(true);
                 }
-                if (oldK && newK) showToast(lbl, 4500);
+                if (oldK && newK) {
+                  showToast(lbl, 4500);
+                  // v5.7.0 (port): persist the compaction summary so it can be
+                  // re-shown as a toast on page refresh / conversation reload.
+                  try {
+                    sessionStorage.setItem("agy_compaction_summary", JSON.stringify({
+                      cid: state.activeConvId,
+                      label: lbl,
+                      ts: Date.now(),
+                    }));
+                  } catch {}
+                }
               }
             }
           } else if (evName === "steps" && Array.isArray(payload.steps)) {

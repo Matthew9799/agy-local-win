@@ -341,10 +341,10 @@
   padding: 5px 10px;
 }
 
-.pulse-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: pulse 1.2s infinite; }
+.pulse-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: pulse 1.2s infinite; flex-shrink: 0; }
 .pulse-dot.amber { background: var(--amber); }
 .pulse-dot.red { background: var(--red); }
-.pulse-dot.subtle { width: 7px; height: 7px; background: #94a3b8; box-shadow: none; animation: pulseSubtle 2.4s ease-in-out infinite; }
+.pulse-dot.subtle { width: 7px; height: 7px; background: #94a3b8; box-shadow: none; animation: pulseSubtle 2.4s ease-in-out infinite; flex-shrink: 0; }
 
 .loop-banner {
   max-width: 860px;

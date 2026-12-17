@@ -582,6 +582,20 @@
     if (data.running) {
       Agy.reconnectLiveTurn?.(cid);
     }
+    // v5.7.0 (port): re-show the compaction summary toast if one was persisted
+    // for this conversation.
+    try {
+      const raw = sessionStorage.getItem("agy_compaction_summary");
+      if (raw) {
+        const summary = JSON.parse(raw);
+        // Only show if it's for this conversation and less than 5 minutes old
+        if (summary.cid === cid && Date.now() - summary.ts < 300000) {
+          showToast(summary.label, 4500);
+        } else {
+          sessionStorage.removeItem("agy_compaction_summary");
+        }
+      }
+    } catch {}
   }
 
   async function syncActiveConvSettings() {

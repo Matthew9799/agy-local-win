@@ -46,9 +46,41 @@ impl AgentRuntime {
     }
 
     /// Invalidate cached and persisted canonical transcript (`/compact`, reset, regenerate, delete).
+    /// v5.6.8 (port): also clears the persisted deferred-tool activation set so a
+    /// reset conversation re-seeds from scratch instead of replaying stale
+    /// activations onto a fresh KV prefix.
     pub fn invalidate_live_transcript(&self, cid: &str) {
         lock_unpoison(&self.live_transcripts).remove(cid);
         let _ = self.db.delete_setting(&format!("live_transcript:{cid}"));
+        let _ = self.db.delete_setting(&format!("deferred_tools:{cid}"));
+    }
+
+    /// v5.6.8 (port): persist the names of deferred MCP tools activated during a
+    /// turn so the NEXT turn re-advertises the SAME tools array (KV-prefix
+    /// stability — tools render ahead of messages). Names are stored in
+    /// ACTIVATION ORDER: the engine's tools array renders in array order, so
+    /// byte-identity with the previous turn's final array requires preserving
+    /// the order the tools were activated in (which may differ from sorted or
+    /// catalog order).
+    pub fn set_deferred_tools_state(&self, cid: &str, names: &[String]) {
+        let _ = self
+            .db
+            .set_setting(&format!("deferred_tools:{cid}"), &json!(names));
+    }
+
+    /// v5.6.8 (port): load the persisted deferred-tool activation names for `cid`.
+    /// Returns an empty vec when no row exists or the payload is corrupt.
+    pub fn get_deferred_tools_state(&self, cid: &str) -> Vec<String> {
+        let Some(val) = self.db.get_setting(&format!("deferred_tools:{cid}")) else {
+            return Vec::new();
+        };
+        val.as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub async fn perform_compaction(&self, cid: &str, upstream: &ResolvedUpstream) {

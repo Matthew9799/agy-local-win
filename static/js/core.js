@@ -104,6 +104,7 @@
     paletteIdx: 0,
     slashMatches: [],
     slashIdx: 0,
+    loopBannerAutoHideMs: 8000,
   };
 
   const SLASH_COMMANDS = [

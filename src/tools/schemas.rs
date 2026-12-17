@@ -346,8 +346,18 @@ pub struct DeferredToolEntry {
 /// Split MCP tool schemas into (eager, deferred). Tools whose exposed name
 /// appears in `deferred_ok` are advertised only through the compact catalog and
 /// loaded on demand by `mcp_search`. Empty `deferred_ok` defers nothing
-/// (default-off; safe for KV-prefix stability because the split is decided once
-/// per conversation turn before any request is built).
+/// (default-off).
+///
+/// v5.6.8 (port) CORRECTION: the split is decided once per turn before any
+/// request is built, but it is NOT persisted with the transcript's message
+/// array — the transcript stores only OpenAI *messages*. The advertised tools
+/// array is re-derived per turn from live MCP discovery plus a per-turn
+/// `deferred_state`, so KV-prefix stability across turns depends on the caller
+/// re-seeding the activated set (see `AgentRuntime::set_deferred_tools_state` /
+/// the `deferred_tools:{cid}` settings key in `src/agent/transcript.rs`), not
+/// on this function. An earlier comment here claimed the split was persisted
+/// with the transcript's tool set; that was never true and is the root cause
+/// of the post-turn full re-prefill documented in FINDINGS.md 5.1.
 pub fn partition_mcp_tools(
     mcp_tools: &[crate::mcp::McpToolSpec],
     deferred_ok: &[String],

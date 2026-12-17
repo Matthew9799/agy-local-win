@@ -106,32 +106,47 @@ impl AgentRuntime {
         turn.emit("thought", json!({"delta": rc})).await;
         let mut det = turn.loop_detector.lock().await;
         det.feed(rc);
-        if !*reported {
+        // v5.6.9 (port): gate the (O(window) periodic + O(k^2) fuzzy-sentence)
+        // scan on a character budget: rescanning on every tiny SSE delta
+        // dominated the hot path on long turns.
+        if !*reported && det.scan_due() {
             if let Some(info) = det.scan() {
                 *reported = true;
-                turn.loop_notice_pending.store(true, Ordering::SeqCst);
                 drop(det);
-                tracing::warn!(
-                    cid = cid,
-                    cycle = info.cycle,
-                    repeats = info.repeats,
-                    confidence = info.confidence,
-                    "thinking loop detected — emitting loop_detected + arming restart notice"
-                );
-                turn.emit(
-                    "loop_detected",
-                    json!({
-                        "active": true,
-                        "cycle": info.cycle,
-                        "repeats": info.repeats,
-                        "confidence": info.confidence,
-                        "sample": info.sample,
-                        "detail": "Thinking output is repeating itself — recovery notice queued for the next step.",
-                    }),
-                )
-                .await;
+                self.report_loop_detected(cid, turn, &info).await;
             }
         }
+    }
+
+    /// v5.6.9 (port): mark a detected loop — arm the hidden restart notice for
+    /// the next step and emit the `loop_detected` SSE event (shared by the
+    /// incremental and stream-end scans).
+    async fn report_loop_detected(
+        &self,
+        cid: &str,
+        turn: &Arc<LiveTurn>,
+        info: &super::loop_detector::LoopScanInfo,
+    ) {
+        turn.loop_notice_pending.store(true, Ordering::SeqCst);
+        tracing::warn!(
+            cid = cid,
+            cycle = info.cycle,
+            repeats = info.repeats,
+            confidence = info.confidence,
+            "thinking loop detected — emitting loop_detected + arming restart notice"
+        );
+        turn.emit(
+            "loop_detected",
+            json!({
+                "active": true,
+                "cycle": info.cycle,
+                "repeats": info.repeats,
+                "confidence": info.confidence,
+                "sample": info.sample,
+                "detail": "Thinking output is repeating itself — recovery notice queued for the next step.",
+            }),
+        )
+        .await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -431,6 +446,20 @@ impl AgentRuntime {
         }
 
         Self::flush_meta_tail(turn, &mut meta_parser, &mut text, acc_text).await;
+
+        // v5.6.9 (port): stream boundary — one last scan including the final
+        // (now-complete) fragment, so a loop that only reaches its repeat count
+        // on the last sentence is still caught before the step ends.
+        {
+            let mut det = turn.loop_detector.lock().await;
+            if !loop_reported {
+                let info = det.scan_final();
+                drop(det);
+                if let Some(info) = info {
+                    self.report_loop_detected(cid, turn, &info).await;
+                }
+            }
+        }
 
         let mut indices: Vec<usize> = tool_acc.keys().copied().collect();
         indices.sort_unstable();

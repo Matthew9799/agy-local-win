@@ -382,15 +382,57 @@ impl AgentRuntime {
         } else {
             Vec::new()
         };
+        // v5.6.8 (port): re-seed persisted activations (top-level turns only —
+        // subagent turns start fresh and have no warm KV prefix to protect).
+        // Seeding only happens while lazy deferral is active; names that are no
+        // longer discoverable are dropped silently, and the next persist writes
+        // back only what this turn can still resolve (converges on the live set).
+        let mut deferred_seeded: Vec<String> = Vec::new();
+        let mut deferred_schemas: Vec<Value> = Vec::new();
+        if subagent_run_id.is_empty() && !deferred_catalog.is_empty() {
+            for name in self.get_deferred_tools_state(cid) {
+                if name.is_empty() || name == MCP_SEARCH_TOOL_NAME {
+                    continue;
+                }
+                if let Some(pos) = deferred_catalog
+                    .iter()
+                    .position(|d| d.exposed_name.eq_ignore_ascii_case(&name))
+                {
+                    deferred_catalog.remove(pos);
+                }
+                if let Some(spec) = mcp_tools.iter().find(|t| t.exposed_name == name) {
+                    deferred_schemas.push(spec.openai_schema.clone());
+                    deferred_seeded.push(name);
+                }
+            }
+            if !deferred_seeded.is_empty() {
+                tracing::info!(
+                    cid = cid,
+                    n = deferred_seeded.len(),
+                    "re-seeded persisted deferred MCP activations (KV-prefix stability)"
+                );
+            }
+        }
         let deferred_state: Arc<std::sync::Mutex<super::DeferredTurnState>> = Arc::new(
-            std::sync::Mutex::new((std::mem::take(&mut deferred_catalog), Vec::new(), Vec::new())),
+            std::sync::Mutex::new((
+                std::mem::take(&mut deferred_catalog),
+                deferred_seeded,
+                deferred_schemas,
+            )),
         );
         let tool_schemas = if !lock_unpoison(&deferred_state).0.is_empty() {
             // Build schemas with the eager MCP tools only, then append the
             // `mcp_search` gateway tool whose result carries the deferred catalog.
+            // v5.6.8 (port): the eager set ALSO excludes the re-seeded names —
+            // they are appended (in activation order) from the deferred state on
+            // every step, so including them here would duplicate them in the
+            // tools array and break the byte-identity the KV prefix needs.
             let catalog_snapshot: Vec<String> = {
                 let guard = lock_unpoison(&deferred_state);
-                guard.0.iter().map(|d| d.exposed_name.clone()).collect()
+                let mut names: Vec<String> =
+                    guard.0.iter().map(|d| d.exposed_name.clone()).collect();
+                names.extend(guard.1.iter().cloned());
+                names
             };
             let eager_mcp: Vec<McpToolSpec> = mcp_tools
                 .iter()
@@ -995,6 +1037,19 @@ impl AgentRuntime {
                 }
             }
             self.save_live_transcript_hygiene(cid, &messages);
+
+            // v5.6.8 (port): persist the FINAL advertised deferred-tool activation
+            // set (seeded + newly activated this turn, in activation order) so the
+            // next turn re-seeds the SAME tools array the engine just cached.
+            // Without this the tools array would shrink back to the base set at
+            // the boundary, invalidating the whole KV prefix (0 tokens reused).
+            let final_deferred_names: Vec<String> = {
+                let ds = lock_unpoison(&run_ctx.deferred_state);
+                ds.1.clone()
+            };
+            if !final_deferred_names.is_empty() {
+                self.set_deferred_tools_state(cid, &final_deferred_names);
+            }
 
             // v5.5.8 (port): post-turn reflection — best-effort one-shot LLM call
             // curating a durable lesson from the turn's actual tool trajectory.
