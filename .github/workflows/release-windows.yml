@@ -39,6 +39,15 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run Rust clippy lints (Linux)
         run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Dependency vulnerability audit
+        # cargo-audit gate against the live RustSec advisory DB. Fails on any
+        # vulnerability, yanked crate, or unsound advisory; the single
+        # unmaintained warning (chrono, RUSTSEC-2026-0543, no upstream fix)
+        # is explicitly ignored — remove the --ignore once chrono ships a fix
+        # or the cron math is rewritten.
+        run: |
+          cargo install cargo-audit --locked --quiet
+          cargo audit --ignore RUSTSEC-2026-0543 --deny warnings
       - name: Check modular JS syntax
         run: |
           for f in static/app.js static/sw.js static/js/*.js; do

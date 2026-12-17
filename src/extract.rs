@@ -115,9 +115,12 @@ fn extract_zip_xml_text(path: &Path, prefixes: &[&str], max_chars: usize) -> Str
     let mut names: Vec<String> = Vec::new();
     for i in 0..limit {
         if let Ok(entry) = archive.by_index(i) {
-            let n = entry.name().to_string();
-            if prefixes.iter().any(|p| n.starts_with(p)) && n.ends_with(".xml") {
-                names.push(n);
+            // zip 9: name() returns Result<Cow<str>, ZipError>
+            if let Ok(n) = entry.name() {
+                let n = n.to_string();
+                if prefixes.iter().any(|p| n.starts_with(p)) && n.ends_with(".xml") {
+                    names.push(n);
+                }
             }
         }
     }
@@ -177,9 +180,12 @@ fn extract_xlsx_text(path: &Path, max_chars: usize) -> String {
     let mut sheets = Vec::new();
     for i in 0..limit {
         if let Ok(entry) = archive.by_index(i) {
-            let n = entry.name().to_string();
-            if n.starts_with("xl/worksheets/sheet") && n.ends_with(".xml") {
-                sheets.push(n);
+            // zip 9: name() returns Result<Cow<str>, ZipError>
+            if let Ok(n) = entry.name() {
+                let n = n.to_string();
+                if n.starts_with("xl/worksheets/sheet") && n.ends_with(".xml") {
+                    sheets.push(n);
+                }
             }
         }
     }
