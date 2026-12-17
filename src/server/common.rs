@@ -48,7 +48,6 @@ pub(super) struct AuthSession {
     pub(super) token_hash: String,
 }
 
-#[axum::async_trait]
 impl FromRequestParts<AppState> for AuthSession {
     type Rejection = ApiErr;
 

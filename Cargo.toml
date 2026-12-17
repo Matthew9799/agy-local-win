@@ -19,7 +19,7 @@ anyhow = "1.0"
 argon2 = { version = "0.5", features = ["std"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 async-stream = "0.3"
-axum = { version = "0.7", features = ["macros", "multipart", "ws"] }
+axum = { version = "0.8", features = ["macros", "multipart", "ws"] }
 base64 = "0.22"
 bytes = "1.7"
 chrono = { version = "0.4", features = ["serde"] }

@@ -18,15 +18,15 @@ pub(super) fn routes() -> Router<AppState> {
             "/api/personas",
             get(api_personas_list).post(api_personas_create),
         )
-        .route("/api/personas/:pid", delete(api_personas_delete))
+        .route("/api/personas/{pid}", delete(api_personas_delete))
         .route(
             "/api/templates",
             get(api_templates_list).post(api_templates_create),
         )
-        .route("/api/templates/:tid", delete(api_templates_delete))
+        .route("/api/templates/{tid}", delete(api_templates_delete))
         .route("/api/skills", get(api_skills_list).post(api_skills_upsert))
         .route(
-            "/api/skills/:name",
+            "/api/skills/{name}",
             patch(api_skills_patch).delete(api_skills_delete),
         )
 }

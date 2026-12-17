@@ -32,10 +32,10 @@ pub(super) fn routes() -> Router<AppState> {
             get(api_schedules_list).post(api_schedules_create),
         )
         .route(
-            "/api/schedules/:sid",
+            "/api/schedules/{sid}",
             patch(api_schedules_patch).delete(api_schedules_delete),
         )
-        .route("/api/schedules/:sid/run", post(api_schedules_run_now))
+        .route("/api/schedules/{sid}/run", post(api_schedules_run_now))
 }
 
 fn match_cron_field(expr: &str, val: u32, min: u32, max: u32) -> Result<bool> {

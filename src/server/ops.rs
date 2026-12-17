@@ -39,7 +39,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/logs/stream", get(api_logs_stream))
         .route("/api/docker/containers", get(api_docker_containers))
         .route(
-            "/api/docker/containers/:name/restart",
+            "/api/docker/containers/{name}/restart",
             post(api_docker_restart),
         )
         .route("/api/ops/summary", get(api_ops_summary))

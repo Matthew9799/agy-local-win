@@ -26,15 +26,15 @@ pub(super) fn routes() -> Router<AppState> {
             "/api/artifacts",
             get(api_artifacts_list).post(api_artifacts_create),
         )
-        .route("/api/artifacts/:aid", delete(api_artifacts_delete))
+        .route("/api/artifacts/{aid}", delete(api_artifacts_delete))
         .route(
             "/api/uploads",
             post(api_upload_file).layer(DefaultBodyLimit::max(MAX_TOTAL_UPLOAD_BYTES)),
         )
-        .route("/api/uploads/:fname", get(api_serve_upload))
-        .route("/api/uploads/:fname/preview", get(api_preview_upload))
-        .route("/api/shared/:fname", get(api_serve_shared))
-        .route("/api/shared/:fname/preview", get(api_preview_shared))
+        .route("/api/uploads/{fname}", get(api_serve_upload))
+        .route("/api/uploads/{fname}/preview", get(api_preview_upload))
+        .route("/api/shared/{fname}", get(api_serve_shared))
+        .route("/api/shared/{fname}/preview", get(api_preview_shared))
 }
 
 #[derive(Deserialize)]

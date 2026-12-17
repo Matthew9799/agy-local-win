@@ -22,8 +22,8 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/apple-touch-icon-precomposed.png", get(serve_apple_icon))
         .route("/sw.js", get(serve_sw))
         .route("/manifest.json", get(serve_manifest))
-        .route("/static/*path", get(serve_static_asset))
-        .route("/models/*path", get(serve_model_icon))
+        .route("/static/{*path}", get(serve_static_asset))
+        .route("/models/{*path}", get(serve_model_icon))
         .route("/api/health", get(api_health))
         .route("/api/build", get(api_build))
 }

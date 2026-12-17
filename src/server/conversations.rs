@@ -26,60 +26,60 @@ pub(super) fn routes() -> Router<AppState> {
             get(api_conversations_list).post(api_conversations_create),
         )
         .route(
-            "/api/conversations/:cid",
+            "/api/conversations/{cid}",
             get(api_conversation_get)
                 .patch(api_conversation_patch)
                 .delete(api_conversation_delete),
         )
-        .route("/api/conversations/:cid/chat", post(api_chat_stream))
-        .route("/api/conversations/:cid/stream", get(api_reconnect_stream))
+        .route("/api/conversations/{cid}/chat", post(api_chat_stream))
+        .route("/api/conversations/{cid}/stream", get(api_reconnect_stream))
         .route(
-            "/api/conversations/:cid/context",
+            "/api/conversations/{cid}/context",
             get(api_conversation_context),
         )
         .route(
-            "/api/conversations/:cid/context-snippet",
+            "/api/conversations/{cid}/context-snippet",
             get(api_conversation_context_snippet),
         )
-        .route("/api/conversations/:cid/cancel", post(api_chat_cancel))
-        .route("/api/conversations/:cid/stop", post(api_chat_cancel))
-        .route("/api/conversations/:cid/compact", post(api_chat_compact))
-        .route("/api/conversations/:cid/reset", post(api_chat_reset))
+        .route("/api/conversations/{cid}/cancel", post(api_chat_cancel))
+        .route("/api/conversations/{cid}/stop", post(api_chat_cancel))
+        .route("/api/conversations/{cid}/compact", post(api_chat_compact))
+        .route("/api/conversations/{cid}/reset", post(api_chat_reset))
         .route(
-            "/api/conversations/:cid/queue",
+            "/api/conversations/{cid}/queue",
             delete(api_chat_clear_queue),
         )
-        .route("/api/conversations/:cid/fork", post(api_conversation_fork))
+        .route("/api/conversations/{cid}/fork", post(api_conversation_fork))
         .route(
-            "/api/conversations/:cid/regenerate",
+            "/api/conversations/{cid}/regenerate",
             post(api_conversation_regenerate),
         )
         .route(
-            "/api/conversations/:cid/export",
+            "/api/conversations/{cid}/export",
             get(api_conversation_export),
         )
         .route(
-            "/api/conversations/:cid/summary",
+            "/api/conversations/{cid}/summary",
             post(api_conversation_summary),
         )
         .route(
-            "/api/conversations/:cid/resume-note",
+            "/api/conversations/{cid}/resume-note",
             get(api_resume_note_get)
                 .put(api_resume_note_put)
                 .delete(api_resume_note_delete),
         )
         .route(
-            "/api/conversations/:cid/approvals",
+            "/api/conversations/{cid}/approvals",
             get(api_approvals_list),
         )
         .route(
-            "/api/conversations/:cid/questions",
+            "/api/conversations/{cid}/questions",
             get(api_questions_list),
         )
-        .route("/api/approvals/:aid", post(api_approvals_resolve))
-        .route("/api/questions/:qid", post(api_questions_resolve))
+        .route("/api/approvals/{aid}", post(api_approvals_resolve))
+        .route("/api/questions/{qid}", post(api_questions_resolve))
         .route(
-            "/api/messages/:mid/tool/:tid",
+            "/api/messages/{mid}/tool/{tid}",
             get(api_full_tool_output),
         )
 }

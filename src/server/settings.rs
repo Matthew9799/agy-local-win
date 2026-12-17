@@ -53,14 +53,14 @@ pub(super) fn routes() -> Router<AppState> {
             "/api/settings/profiles",
             get(api_profiles_list).post(api_profiles_save),
         )
-        .route("/api/settings/profiles/:pid", delete(api_profiles_delete))
+        .route("/api/settings/profiles/{pid}", delete(api_profiles_delete))
         .route(
-            "/api/settings/profiles/:pid/activate",
+            "/api/settings/profiles/{pid}/activate",
             post(api_profiles_activate),
         )
         .route("/api/mcp/servers", get(api_mcp_list).post(api_mcp_upsert))
         .route(
-            "/api/mcp/servers/:sid",
+            "/api/mcp/servers/{sid}",
             patch(api_mcp_patch).delete(api_mcp_delete),
         )
         .route("/api/mcp/import-json", post(api_mcp_import))

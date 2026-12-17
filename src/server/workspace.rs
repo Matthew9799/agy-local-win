@@ -514,7 +514,7 @@ async fn handle_terminal_ws(mut socket: WebSocket, cwd: PathBuf) {
             maybe_chunk = rx_out.recv() => {
                 match maybe_chunk {
                     Some(text) => {
-                        if socket.send(WsMessage::Text(text)).await.is_err() {
+                        if socket.send(WsMessage::Text(text.into())).await.is_err() {
                             break;
                         }
                     }

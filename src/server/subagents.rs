@@ -19,29 +19,29 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/subagents", get(api_subagents_list))
         .route("/api/subagents/active", get(api_subagents_active))
         .route(
-            "/api/conversations/:cid/subagents",
+            "/api/conversations/{cid}/subagents",
             post(api_subagent_launch),
         )
         .route(
-            "/api/conversations/:cid/subagents/batch",
+            "/api/conversations/{cid}/subagents/batch",
             post(api_subagent_batch),
         )
         .route("/api/subagents/batches", get(api_subagent_batches))
-        .route("/api/subagents/batches/:bid", get(api_subagent_batch_get))
+        .route("/api/subagents/batches/{bid}", get(api_subagent_batch_get))
         .route(
-            "/api/subagents/batches/:bid/cancel",
+            "/api/subagents/batches/{bid}/cancel",
             post(api_subagent_batch_cancel),
         )
         .route(
-            "/api/subagents/batches/:bid/retry-failed",
+            "/api/subagents/batches/{bid}/retry-failed",
             post(api_subagent_batch_retry_failed),
         )
-        .route("/api/subagents/:rid", get(api_subagent_get))
-        .route("/api/subagents/:rid/steer", post(api_subagent_steer))
-        .route("/api/subagents/:rid/retry", post(api_subagent_retry))
-        .route("/api/subagents/:rid/cancel", post(api_subagent_cancel))
+        .route("/api/subagents/{rid}", get(api_subagent_get))
+        .route("/api/subagents/{rid}/steer", post(api_subagent_steer))
+        .route("/api/subagents/{rid}/retry", post(api_subagent_retry))
+        .route("/api/subagents/{rid}/cancel", post(api_subagent_cancel))
         .route(
-            "/api/subagents/:rid/synthesize",
+            "/api/subagents/{rid}/synthesize",
             post(api_subagent_synthesize),
         )
 }

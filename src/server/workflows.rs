@@ -11,26 +11,26 @@ use super::AppState;
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/conversations/:cid/workflows", post(api_workflow_start))
+        .route("/api/conversations/{cid}/workflows", post(api_workflow_start))
         .route("/api/workflows", get(api_workflows_list))
         .route(
-            "/api/workflows/:wid",
+            "/api/workflows/{wid}",
             get(api_workflow_get).delete(api_workflow_delete),
         )
-        .route("/api/workflows/:wid/cancel", post(api_ok_true))
-        .route("/api/workflows/:wid/steps/:sno/steer", post(api_ok_true))
-        .route("/api/workflows/:wid/steps/:sno/retry", post(api_ok_true))
+        .route("/api/workflows/{wid}/cancel", post(api_ok_true))
+        .route("/api/workflows/{wid}/steps/{sno}/steer", post(api_ok_true))
+        .route("/api/workflows/{wid}/steps/{sno}/retry", post(api_ok_true))
         .route(
             "/api/workflow-templates",
             get(api_wf_templates_list).post(api_wf_templates_create),
         )
         .route(
-            "/api/workflow-templates/:tid",
+            "/api/workflow-templates/{tid}",
             get(api_wf_template_get)
                 .patch(api_ok_true)
                 .delete(api_wf_template_delete),
         )
-        .route("/api/workflow-templates/:tid/launch", post(api_wf_template_launch))
+        .route("/api/workflow-templates/{tid}/launch", post(api_wf_template_launch))
 }
 
 async fn api_workflow_start(

@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 
-use axum::extract::{ConnectInfo, Path as AxumPath, State};
+use axum::extract::{ConnectInfo, Extension, Path as AxumPath, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -31,9 +31,9 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/auth/passkey/register/options", post(api_not_configured))
         .route("/api/auth/passkey/register/verify", post(api_not_configured))
         .route("/api/security/passkeys", get(api_list_passkeys))
-        .route("/api/security/passkeys/:id", delete(api_ok_true))
+        .route("/api/security/passkeys/{id}", delete(api_ok_true))
         .route("/api/security/sessions", get(api_security_sessions))
-        .route("/api/security/sessions/:id", delete(api_security_revoke_session))
+        .route("/api/security/sessions/{id}", delete(api_security_revoke_session))
         .route("/api/security/sessions/revoke-others", post(api_security_revoke_others))
         .route("/api/security/password", post(api_security_change_password))
         .route("/api/security/totp/setup", post(api_not_configured))
@@ -58,7 +58,7 @@ fn force_secure_cookies() -> bool {
 
 fn peer_ip_str(connect_info: Option<ConnectInfo<SocketAddr>>, headers: &HeaderMap) -> String {
     let raw_peer = connect_info
-        .map(|ConnectInfo(addr)| addr.ip().to_string())
+        .map(|ci| ci.0.ip().to_string())
         .unwrap_or_else(|| "127.0.0.1".to_string());
     get_client_ip(headers, &raw_peer)
 }
@@ -94,11 +94,11 @@ struct LoginReq {
 
 async fn api_auth_login(
     State(st): State<AppState>,
-    connect_info: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<LoginReq>,
 ) -> Result<Response, ApiErr> {
-    let ip = peer_ip_str(connect_info, &headers);
+    let ip = peer_ip_str(connect_info.map(|ext| ext.0), &headers);
     if let Err(wait) = check_login_rate_limit(&ip) {
         return Err(api_err(
             StatusCode::TOO_MANY_REQUESTS,
@@ -249,11 +249,11 @@ struct ChangePassReq {
 async fn api_security_change_password(
     auth: AuthSession,
     State(st): State<AppState>,
-    connect_info: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<ChangePassReq>,
 ) -> Result<Json<serde_json::Value>, ApiErr> {
-    let ip = peer_ip_str(connect_info, &headers);
+    let ip = peer_ip_str(connect_info.map(|ext| ext.0), &headers);
     if let Err(wait) = check_login_rate_limit(&ip) {
         return Err(api_err(
             StatusCode::TOO_MANY_REQUESTS,
