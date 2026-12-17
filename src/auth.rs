@@ -140,20 +140,24 @@ pub fn record_login_failure(ip: &str) {
     let mut map = lock_unpoison(lock);
     let now = Instant::now();
     if map.len() >= MAX_RATE_LIMIT_IPS && !map.contains_key(ip) {
+        // Single O(n) eviction pass (was O(n log n): a min_by_key scan per
+        // removed entry). Drop every expired queue first; if still at capacity,
+        // evict the globally oldest entries in one more scan.
         map.retain(|_, q| {
             q.back()
                 .map(|t| now.duration_since(*t).as_secs_f64() <= LOGIN_WINDOW_SECONDS)
                 .unwrap_or(false)
         });
-        while map.len() >= MAX_RATE_LIMIT_IPS {
-            if let Some(oldest_k) = map
-                .iter()
-                .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
-                .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest_k);
-            } else {
-                break;
+        if map.len() >= MAX_RATE_LIMIT_IPS {
+            let mut oldest: Option<(String, Instant)> = None;
+            for (k, q) in map.iter() {
+                let t = q.back().copied().unwrap_or(now);
+                if oldest.as_ref().is_none_or(|(_, ot)| t < *ot) {
+                    oldest = Some((k.clone(), t));
+                }
+            }
+            if let Some((k, _)) = oldest {
+                map.remove(&k);
             }
         }
     }

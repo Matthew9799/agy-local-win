@@ -225,13 +225,37 @@ fn main() -> Result<()> {
                         let prog = mgr.start_download(cfg.models_dir(), r, f, None).await?;
                         let id = prog.id.clone();
                         println!("Started download task: {}", id);
+                        // v2.4.0 (review P2-13): bounded polling. The loop used to
+                        // spin forever if the downloader never reported done/error
+                        // (e.g. server hang mid-stream). Overall deadline + stall
+                        // detection make the CLI exit with a clear error instead.
+                        const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+                        const OVERALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+                        const STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+                        let start = std::time::Instant::now();
+                        let mut last_pct: f64 = -1.0;
+                        let mut last_progress = std::time::Instant::now();
                         loop {
-                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            tokio::time::sleep(POLL_INTERVAL).await;
+                            if start.elapsed() > OVERALL_DEADLINE {
+                                anyhow::bail!("Download exceeded the 6h overall deadline; task {id} left running server-side");
+                            }
                             if let Some(p) = mgr.list().await.into_iter().find(|d| d.id == id) {
                                 println!("[{}] {:.1}% -> {}", p.status, p.percent, p.dest_path);
-                                if p.status == "done" || p.status == "error" {
+                                if p.status == "done" {
                                     break;
                                 }
+                                if p.status == "error" {
+                                    anyhow::bail!("Download task {id} reported an error");
+                                }
+                                if p.percent > last_pct {
+                                    last_pct = p.percent;
+                                    last_progress = std::time::Instant::now();
+                                } else if last_progress.elapsed() > STALL_LIMIT && p.percent > 0.0 {
+                                    anyhow::bail!("Download stalled at {:.1}% for over 10 minutes; task {id} left running server-side", p.percent);
+                                }
+                            } else if last_progress.elapsed() > STALL_LIMIT {
+                                anyhow::bail!("Download task {id} disappeared from the downloader list for over 10 minutes");
                             }
                         }
                     }

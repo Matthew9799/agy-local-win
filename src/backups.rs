@@ -191,12 +191,21 @@ pub fn record_backup(
     let orig_path = set_dir.join(format!("{name}.orig"));
 
     // Copy original bytes once per file per turn so multiple edits preserve the pre-turn state.
+    // A failed orig write means this file is NOT recoverable via the ledger — the
+    // entry below records has_orig=false, so surface the failure loudly in logs.
     if matches!(op, "delete" | "edit" | "overwrite" | "append") && !orig_path.exists() {
         if let Some(text) = pre_text {
-            let _ = std::fs::write(&orig_path, text.as_bytes());
+            if let Err(e) = std::fs::write(&orig_path, text.as_bytes()) {
+                tracing::warn!("backup: failed to write orig snapshot for {}: {e}", target.display());
+            }
         } else if target.is_file() {
-            if let Ok(bytes) = std::fs::read(target) {
-                let _ = std::fs::write(&orig_path, bytes);
+            match std::fs::read(target) {
+                Ok(bytes) => {
+                    if let Err(e) = std::fs::write(&orig_path, bytes) {
+                        tracing::warn!("backup: failed to write orig snapshot for {}: {e}", target.display());
+                    }
+                }
+                Err(e) => tracing::warn!("backup: failed to read {} for orig snapshot: {e}", target.display()),
             }
         }
     }
@@ -240,7 +249,9 @@ pub fn record_backup(
         let drain = ledger.len() - MAX_SETS_PER_CONV.saturating_mul(4);
         ledger.drain(..drain);
     }
-    let _ = db.set_setting(LEDGER_KEY, &Value::Array(ledger));
+    if let Err(e) = db.set_setting(LEDGER_KEY, &Value::Array(ledger)) {
+        tracing::warn!("backup: failed to persist backup ledger: {e}");
+    }
 
     Some(set_dir)
 }
@@ -317,7 +328,9 @@ pub fn collect_stale_sets(db: &Database) -> Vec<StaleSet> {
     }
 
     if !stale.is_empty() || dropped_ghosts || kept.len() != orig_len {
-        let _ = db.set_setting(LEDGER_KEY, &Value::Array(kept));
+        if let Err(e) = db.set_setting(LEDGER_KEY, &Value::Array(kept)) {
+            tracing::warn!("backup: failed to persist pruned backup ledger: {e}");
+        }
     }
     stale.sort_by(|a, b| {
         a.created_at

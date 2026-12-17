@@ -115,7 +115,7 @@ impl AgentRuntime {
                 .await
                 .unwrap_or_else(|| truncate_chars(&digest, 6_000))
         };
-        let _ = self.db.set_setting(
+        if let Err(e) = self.db.set_setting(
             &format!("compaction_anchor:{cid}"),
             &json!({
                 "after_msg_id": last_id,
@@ -123,7 +123,11 @@ impl AgentRuntime {
                 "preserved_user_messages": preserved_users,
                 "ts": now_ts(),
             }),
-        );
+        ) {
+            // A failed anchor write means the next resume re-compacts from an
+            // older point — degraded but not corrupt; surface it, don't crash.
+            tracing::warn!("compaction: failed to persist anchor for {cid}: {e}");
+        }
         self.invalidate_live_transcript(cid);
     }
 

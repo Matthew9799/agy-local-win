@@ -288,7 +288,9 @@ pub(super) async fn trigger_schedule_run(st: AppState, s: Value) -> String {
             .unwrap_or_default();
         let status = if res.is_ok() { "completed" } else { "failed" };
         let err_s = res.err().map(|e| e.to_string()).unwrap_or_default();
-        let _ = st_c.db.finish_schedule_run(&rid, status, &summary, &err_s);
+        if let Err(e) = st_c.db.finish_schedule_run(&rid, status, &summary, &err_s) {
+            tracing::warn!("schedule run {rid} ({sid_c}): failed to record run result: {e}");
+        }
         lock_unpoison(&SCHED_INFLIGHT).remove(&sid_c);
     });
     cid
@@ -305,10 +307,10 @@ pub(super) async fn check_due_schedules(st: AppState) {
         if next > 0.0 && next <= now {
             let expr = s["cron_expr"].as_str().unwrap_or("0 * * * *");
             let next_after = compute_next_cron_run(expr).unwrap_or(now + 3600.0);
-            let _ = st
-                .db
-                .update_schedule(&sid, &json!({ "last_run_at": now, "next_run_at": next_after }));
-            let _ = trigger_schedule_run(st.clone(), s).await;
+            if let Err(e) = st.db.update_schedule(&sid, &json!({ "last_run_at": now, "next_run_at": next_after })) {
+                tracing::warn!("schedule {sid}: failed to update next_run_at: {e}");
+            }
+            trigger_schedule_run(st.clone(), s).await;
         }
     }
 }

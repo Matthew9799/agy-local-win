@@ -70,20 +70,22 @@ async fn api_subagent_settings_put(
     Json(b): Json<Value>,
 ) -> Json<Value> {
     if let Some(en) = b.get("enabled").and_then(|v| v.as_bool()) {
-        let _ = st.db.set_setting("subagents_enabled", &json!(en));
+        if let Err(e) = st.db.set_setting("subagents_enabled", &json!(en)) {
+            tracing::warn!("subagent settings: failed to persist subagents_enabled: {e}");
+        }
     }
     if let Some(native_en) = b
         .get("native_subagents_enabled")
         .and_then(|v| v.as_bool())
     {
-        let _ = st
-            .db
-            .set_setting("native_subagents_enabled", &json!(native_en));
+        if let Err(e) = st.db.set_setting("native_subagents_enabled", &json!(native_en)) {
+            tracing::warn!("subagent settings: failed to persist native_subagents_enabled: {e}");
+        }
     }
     if let Some(orch) = b.get("orchestrator_only").and_then(|v| v.as_bool()) {
-        let _ = st
-            .db
-            .set_setting("subagents_orchestrator_only", &json!(orch));
+        if let Err(e) = st.db.set_setting("subagents_orchestrator_only", &json!(orch)) {
+            tracing::warn!("subagent settings: failed to persist subagents_orchestrator_only: {e}");
+        }
     }
     if let Some(mp) = b
         .get("max_parallel")
@@ -91,9 +93,13 @@ async fn api_subagent_settings_put(
         .and_then(|v| v.as_u64())
     {
         let clamped = mp.clamp(1, 16);
-        let _ = st.db.set_setting("subagents_max_parallel", &json!(clamped));
+        if let Err(e) = st.db.set_setting("subagents_max_parallel", &json!(clamped)) {
+            tracing::warn!("subagent settings: failed to persist subagents_max_parallel: {e}");
+        }
     }
-    let _ = st.db.set_setting("subagent_settings", &b);
+    if let Err(e) = st.db.set_setting("subagent_settings", &b) {
+        tracing::warn!("subagent settings: failed to persist raw settings blob: {e}");
+    }
     api_subagent_settings_get(auth, State(st)).await
 }
 

@@ -487,7 +487,9 @@ async fn api_optimize_apply(
 
     {
         let mut cfg = st.cfg.lock().await;
-        let _ = cfg.reload_from_disk();
+        if let Err(e) = cfg.reload_from_disk() {
+            tracing::warn!("engine apply-recommendation: config reload from disk failed: {e}");
+        }
         let mut rec = report.recommended.clone();
         if rec.model_path.trim().is_empty() && !cfg.engine.model_path.trim().is_empty() {
             rec.model_path = cfg.engine.model_path.clone();
@@ -499,11 +501,15 @@ async fn api_optimize_apply(
             rec.rocm_deps_dir = cfg.rocm_deps_dir().to_string_lossy().to_string();
         }
         cfg.engine = rec;
-        let _ = cfg.save();
+        if let Err(e) = cfg.save() {
+            tracing::error!("engine apply-recommendation: failed to persist config: {e}");
+        }
     }
 
     if st.engine.status().await.running {
-        let _ = st.engine.restart().await;
+        if let Err(e) = st.engine.restart().await {
+            tracing::warn!("engine apply-recommendation: restart after config change failed: {e}");
+        }
     }
     Ok(Json(json!({ "ok": true, "report": report, "recommended": report.recommended })))
 }
@@ -533,7 +539,9 @@ async fn api_engine_status(_auth: AuthSession, State(st): State<AppState>) -> Js
 
 async fn api_engine_config(_auth: AuthSession, State(st): State<AppState>) -> Json<Value> {
     let mut cfg = st.cfg.lock().await;
-    let _ = cfg.reload_from_disk();
+    if let Err(e) = cfg.reload_from_disk() {
+        tracing::warn!("engine config read: reload from disk failed: {e}");
+    }
     Json(json!({
         "engine": cfg.engine,
         "config_path": cfg.config_path(),
@@ -548,7 +556,9 @@ async fn api_engine_config_update(
     let was_running = st.engine.status().await.running;
     let updated_engine = {
         let mut cfg = st.cfg.lock().await;
-        let _ = cfg.reload_from_disk();
+        if let Err(e) = cfg.reload_from_disk() {
+            tracing::warn!("engine config update: reload from disk failed: {e}");
+        }
         let eng_val = body.get("engine").unwrap_or(&body);
         if let Ok(mut parsed) = serde_json::from_value::<EngineConfig>(eng_val.clone()) {
             if parsed.rocm_deps_dir.trim().is_empty() {
@@ -558,10 +568,9 @@ async fn api_engine_config_update(
         }
         cfg.save()
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let _ = st.db.set_setting(
-            "idle_unload_minutes",
-            &json!(cfg.engine.idle_unload_minutes),
-        );
+        if let Err(e) = st.db.set_setting("idle_unload_minutes", &json!(cfg.engine.idle_unload_minutes)) {
+            tracing::warn!("engine config update: failed to persist idle_unload_minutes: {e}");
+        }
         cfg.engine.clone()
     };
     let mut restarted = false;
@@ -607,7 +616,9 @@ async fn api_engine_start(_auth: AuthSession, State(st): State<AppState>) -> Res
 }
 
 async fn api_engine_stop(_auth: AuthSession, State(st): State<AppState>) -> Json<Value> {
-    let _ = st.engine.stop().await;
+    if let Err(e) = st.engine.stop().await {
+        tracing::warn!("engine stop failed: {e}");
+    }
     Json(json!({ "ok": true, "status": st.engine.status().await }))
 }
 
@@ -744,7 +755,9 @@ async fn api_models_select(
 ) -> Result<Json<Value>, ApiErr> {
     {
         let mut cfg = st.cfg.lock().await;
-        let _ = cfg.reload_from_disk();
+        if let Err(e) = cfg.reload_from_disk() {
+            tracing::warn!("model select: reload from disk failed: {e}");
+        }
         cfg.engine.model_path = req.path.clone();
         cfg.save()
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;

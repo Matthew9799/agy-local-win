@@ -178,7 +178,9 @@ async fn api_auth_login(
 
 async fn api_auth_logout(State(st): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(thash) = session_hash_from_headers(&headers) {
-        let _ = st.db.revoke_session(&thash);
+        if let Err(e) = st.db.revoke_session(&thash) {
+            tracing::warn!("logout: failed to revoke session {thash}: {e}");
+        }
         st.db.invalidate_session_cache(Some(&thash));
     }
     let clear = format!(
@@ -235,7 +237,9 @@ async fn api_security_revoke_others(
     auth: AuthSession,
     State(st): State<AppState>,
 ) -> Json<serde_json::Value> {
-    let _ = st.db.revoke_other_sessions(&auth.token_hash);
+    if let Err(e) = st.db.revoke_other_sessions(&auth.token_hash) {
+        tracing::warn!("revoke-others: failed to revoke sibling sessions: {e}");
+    }
     st.db.invalidate_session_cache(None);
     Json(json!({ "ok": true }))
 }
@@ -287,8 +291,12 @@ async fn api_security_change_password(
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let _ = st.db.set_setting("auth_password_hash", &json!(new_phc));
-    let _ = st.db.revoke_other_sessions(&auth.token_hash);
+    if let Err(e) = st.db.set_setting("auth_password_hash", &json!(new_phc)) {
+        tracing::error!("password change: failed to persist new password hash: {e}");
+    }
+    if let Err(e) = st.db.revoke_other_sessions(&auth.token_hash) {
+        tracing::warn!("password change: failed to revoke other sessions: {e}");
+    }
     st.db.invalidate_session_cache(None);
     Ok(Json(json!({ "ok": true })))
 }

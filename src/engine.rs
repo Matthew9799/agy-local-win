@@ -561,7 +561,12 @@ impl EngineManager {
             .bytes_stream();
 
         let mut file = tokio::fs::File::create(&zip_path).await?;
-        while let Some(chunk) = stream.next().await {
+        // Stall guard: a wedged connection can stall bytes_stream() forever while
+        // keeping the request task alive. Bound any no-progress gap so a stalled
+        // download fails fast (and the .part staging file can be cleaned up) instead
+        // of hanging the install indefinitely.
+        const DL_STALL_TIMEOUT: Duration = Duration::from_secs(120);
+        while let Some(chunk) = tokio::time::timeout(DL_STALL_TIMEOUT, stream.next()).await.ok().flatten() {
             let data = chunk?;
             tokio::io::AsyncWriteExt::write_all(&mut file, &data).await?;
         }
@@ -617,7 +622,12 @@ impl EngineManager {
         if !info.extra_assets.is_empty() {
             std::fs::create_dir_all(&rocm_deps_dir)?;
             for (idx, dep_url) in info.extra_assets.iter().enumerate() {
-                let _ = Self::download_and_extract_zip(&client, dep_url, &downloads_dir, &rocm_deps_dir, &format!("deps-{}.zip", idx)).await;
+                if let Err(e) = Self::download_and_extract_zip(&client, dep_url, &downloads_dir, &rocm_deps_dir, &format!("deps-{}.zip", idx)).await {
+                    // Companion dep archives are best-effort (the main bundle is what
+                    // install_latest must succeed on), but a silent failure here
+                    // leaves the engine un-runnable with no signal — log it.
+                    tracing::warn!("install_latest: companion dependency archive {idx} ({dep_url}) failed: {e}");
+                }
             }
         }
 
@@ -651,7 +661,9 @@ impl EngineManager {
             cfg.engine.binary_path = found.to_string_lossy().to_string();
             cfg.engine.backend = backend.to_string();
             cfg.engine.rocm_deps_dir = rocm_deps_dir.to_string_lossy().to_string();
-            let _ = cfg.save();
+            if let Err(e) = cfg.save() {
+                tracing::warn!("install_latest: engine installed but config.json save failed: {e}");
+            }
         }
         Ok(found)
     }
@@ -722,7 +734,9 @@ impl EngineManager {
             Ok(child) => {
                 if let Some(pid) = child.id() {
                     let pid_path = cfg.data_dir.join("llama-server.pid");
-                    let _ = std::fs::write(&pid_path, pid.to_string());
+                    if let Err(e) = std::fs::write(&pid_path, pid.to_string()) {
+                        tracing::warn!("engine start: failed to write pid file: {e}");
+                    }
                 }
                 #[cfg(windows)]
                 {
@@ -774,7 +788,9 @@ impl EngineManager {
     pub async fn restart(&self) -> Result<()> {
         {
             let mut cfg = self.cfg.lock().await;
-            let _ = cfg.reload_from_disk();
+            if let Err(e) = cfg.reload_from_disk() {
+                tracing::warn!("engine restart: config reload from disk failed: {e}");
+            }
         }
         self.stop().await?;
         self.start().await?;

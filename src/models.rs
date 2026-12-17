@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
@@ -114,6 +115,7 @@ pub fn list_local_models(models_dir: &Path) -> Vec<LocalModel> {
 pub async fn search_hf_gguf(query: &str) -> Result<Vec<serde_json::Value>> {
     let client = reqwest::Client::builder()
         .user_agent("agy-local-win/1.0")
+        .timeout(Duration::from_secs(20))
         .build()?;
     let url = format!(
         "https://huggingface.co/api/models?search={}&filter=gguf&sort=downloads&direction=-1&limit=15",
@@ -137,6 +139,7 @@ pub async fn search_hf_gguf(query: &str) -> Result<Vec<serde_json::Value>> {
 pub async fn list_hf_repo_files(repo_id: &str) -> Result<Vec<serde_json::Value>> {
     let client = reqwest::Client::builder()
         .user_agent("agy-local-win/1.0")
+        .timeout(Duration::from_secs(20))
         .build()?;
     let url = format!("https://huggingface.co/api/models/{}/tree/main", repo_id);
     let list: Vec<serde_json::Value> = client.get(url).send().await?.error_for_status()?.json().await?;
@@ -218,8 +221,13 @@ impl ModelDownloader {
             let url = format!("https://huggingface.co/{}/resolve/main/{}", repo_id, filename);
             let res: Result<()> = async {
                 let existing_len = tokio::fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0);
+                // Connect timeout bounds TCP/TLS setup; the multi-GB body must NOT use
+                // reqwest's whole-request timeout, so the stall guard below bounds
+                // no-progress gaps instead. The .part file supports Range resume, so a
+                // failed download can be retried without restarting from zero.
                 let client = reqwest::Client::builder()
                     .user_agent("agy-local-win/1.0")
+                    .connect_timeout(Duration::from_secs(30))
                     .build()?;
                 let mut req = client.get(&url);
                 if let Some(tok) = hf_token.filter(|t| !t.trim().is_empty()) {
@@ -240,7 +248,10 @@ impl ModelDownloader {
                 };
                 let mut downloaded = if resumed { existing_len } else { 0 };
                 let mut stream = resp.bytes_stream();
-                while let Some(chunk) = stream.next().await {
+                // Stall guard: fail a wedged connection after 5 minutes without a
+                // single chunk instead of hanging the background task forever.
+                const DL_STALL_TIMEOUT: Duration = Duration::from_secs(300);
+                while let Some(chunk) = tokio::time::timeout(DL_STALL_TIMEOUT, stream.next()).await.ok().flatten() {
                     let bytes = chunk?;
                     file.write_all(&bytes).await?;
                     downloaded += bytes.len() as u64;
@@ -267,6 +278,7 @@ impl ModelDownloader {
             .await;
 
             if let Err(e) = res {
+                tracing::warn!("model download {id_bg} ({repo_id}/{filename}) failed: {e}");
                 if let Some(entry) = active_map.lock().await.get_mut(&id_bg) {
                     entry.status = "error".to_string();
                     entry.error = Some(e.to_string());

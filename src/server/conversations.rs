@@ -224,12 +224,22 @@ async fn api_conversation_delete(
     State(st): State<AppState>,
     AxumPath(cid): AxumPath<String>,
 ) -> Json<Value> {
-    let _ = st.agent.cancel_turn(&cid).await;
+    st.agent.cancel_turn(&cid).await;
     st.agent.invalidate_live_transcript(&cid);
-    let _ = st.db.delete_conversation(&cid);
+    if let Err(e) = st.db.delete_conversation(&cid) {
+        tracing::warn!("conversation delete: delete_conversation({cid}) failed: {e}");
+    }
     let db = st.db.clone();
     let cid_c = cid.clone();
-    let _ = tokio::task::spawn_blocking(move || backups::purge_conversation(&db, &cid_c)).await;
+    let purge = tokio::task::spawn_blocking(move || backups::purge_conversation(&db, &cid_c)).await;
+    match purge {
+        Ok(n) => {
+            if n > 0 {
+                tracing::info!("conversation delete: purged {n} backup set(s) for {cid}");
+            }
+        }
+        Err(e) => tracing::warn!("conversation delete: backup purge task join failed for {cid}: {e}"),
+    }
     Json(json!({ "ok": true }))
 }
 

@@ -336,17 +336,23 @@ async fn api_settings_patch(
     if let Some(obj) = body.as_object() {
         validate_mutable_settings_keys(obj).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
         for (k, v) in obj {
-            let _ = st.db.set_setting(k, v);
+            if let Err(e) = st.db.set_setting(k, v) {
+                tracing::warn!("settings patch: failed to persist setting '{k}': {e}");
+            }
         }
         if let Some(mins) = obj.get("idle_unload_minutes").and_then(|v| v.as_u64()) {
             let mut cfg = st.cfg.lock().await;
             cfg.engine.idle_unload_minutes = mins as u32;
-            let _ = cfg.save();
+            if let Err(e) = cfg.save() {
+                tracing::warn!("settings patch: failed to persist idle_unload_minutes to config.json: {e}");
+            }
         }
         if let Some(ar) = obj.get("auto_resume_enabled").and_then(|v| v.as_bool()) {
             let mut cfg = st.cfg.lock().await;
             cfg.auto_resume = ar;
-            let _ = cfg.save();
+            if let Err(e) = cfg.save() {
+                tracing::warn!("settings patch: failed to persist auto_resume to config.json: {e}");
+            }
         }
     }
     Ok(api_settings_get(auth, State(st)).await)
@@ -368,11 +374,15 @@ async fn api_auto_resume_patch(
     Json(body): Json<Value>,
 ) -> Json<Value> {
     let enabled = body["enabled"].as_bool().unwrap_or(true);
-    let _ = st.db.set_setting("auto_resume_enabled", &json!(enabled));
+    if let Err(e) = st.db.set_setting("auto_resume_enabled", &json!(enabled)) {
+        tracing::warn!("auto_resume patch: failed to persist auto_resume_enabled: {e}");
+    }
     {
         let mut cfg = st.cfg.lock().await;
         cfg.auto_resume = enabled;
-        let _ = cfg.save();
+        if let Err(e) = cfg.save() {
+            tracing::warn!("auto_resume patch: failed to persist auto_resume to config.json: {e}");
+        }
     }
     Json(json!({ "ok": true, "enabled": enabled }))
 }
@@ -471,9 +481,13 @@ async fn api_connection_put(
     obj.insert("label".to_string(), json!(provider_label_for_type(&ptype)));
 
     let val = Value::Object(obj);
-    let _ = st.db.set_setting("llm_connection", &val);
+    if let Err(e) = st.db.set_setting("llm_connection", &val) {
+        tracing::warn!("connection save: failed to persist llm_connection: {e}");
+    }
     if ptype == "gemini" && !resolved_key.is_empty() {
-        let _ = st.db.set_setting("gemini_api_key", &json!(resolved_key));
+        if let Err(e) = st.db.set_setting("gemini_api_key", &json!(resolved_key)) {
+            tracing::warn!("connection save: failed to persist gemini_api_key: {e}");
+        }
     }
 
     let probe_url = if new_base.is_empty() {
@@ -665,7 +679,9 @@ async fn api_profiles_save(
     } else {
         profiles.push(body.clone());
     }
-    let _ = st.db.set_setting("llm_profiles", &json!(profiles));
+    if let Err(e) = st.db.set_setting("llm_profiles", &json!(profiles)) {
+        tracing::warn!("profile upsert: failed to persist llm_profiles: {e}");
+    }
     let safe_profile = redact_profile(body);
     let safe_profiles: Vec<Value> = profiles.into_iter().map(redact_profile).collect();
     Json(json!({
@@ -690,7 +706,9 @@ async fn api_profiles_delete(
     if profiles.len() == before {
         return Err(api_err(StatusCode::NOT_FOUND, "Profile not found"));
     }
-    let _ = st.db.set_setting("llm_profiles", &json!(profiles));
+    if let Err(e) = st.db.set_setting("llm_profiles", &json!(profiles)) {
+        tracing::warn!("profile delete: failed to persist llm_profiles: {e}");
+    }
     let safe_profiles: Vec<Value> = profiles.into_iter().map(redact_profile).collect();
     Ok(Json(json!({ "ok": true, "profiles": safe_profiles })))
 }
@@ -709,7 +727,9 @@ async fn api_profiles_activate(
         return Err(api_err(StatusCode::NOT_FOUND, "Profile not found"));
     };
     let conn = prof.get("connection").cloned().unwrap_or(prof);
-    let _ = st.db.set_setting("llm_connection", &conn);
+    if let Err(e) = st.db.set_setting("llm_connection", &conn) {
+        tracing::warn!("profile activate: failed to persist llm_connection: {e}");
+    }
     Ok(Json(json!({
         "ok": true,
         "connection": redact_connection_secrets(conn),
@@ -779,7 +799,9 @@ async fn api_mcp_patch(
     if let Some(obj) = body.as_object() {
         if obj.len() == 1 && obj.contains_key("enabled") {
             let enabled = obj["enabled"].as_bool().unwrap_or(true);
-            let _ = st.db.toggle_mcp_server(&sid, enabled);
+            if let Err(e) = st.db.toggle_mcp_server(&sid, enabled) {
+                tracing::warn!("mcp patch: failed to toggle MCP server {sid}: {e}");
+            }
         } else {
             let prev_snap = prev.clone();
             if let Some(dst) = prev.as_object_mut() {
@@ -790,7 +812,9 @@ async fn api_mcp_patch(
                 }
             }
             restore_masked_mcp_env(&mut prev, Some(&prev_snap));
-            let _ = st.db.upsert_mcp_server(&prev);
+            if let Err(e) = st.db.upsert_mcp_server(&prev) {
+                tracing::warn!("mcp patch: failed to upsert MCP server {sid}: {e}");
+            }
         }
     }
 
@@ -915,7 +939,9 @@ async fn api_mcp_scan_dirs_put(
                 .collect()
         })
         .unwrap_or_default();
-    let _ = st.db.set_setting("mcp_scan_dirs", &json!(dirs));
+    if let Err(e) = st.db.set_setting("mcp_scan_dirs", &json!(dirs)) {
+        tracing::warn!("mcp scan dirs: failed to persist mcp_scan_dirs: {e}");
+    }
     Json(json!({ "ok": true, "scan_dirs": dirs }))
 }
 
