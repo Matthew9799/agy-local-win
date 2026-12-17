@@ -6,9 +6,8 @@
 //!
 //! Mirrors agy-local-web tests/test_tools_agent_summaries.rs (v5.6.7/5.6.8/5.6.9
 //! sections) and tests/frontend/app_coverage3.test.mjs (v5.7.0), adapted to the
-//! win repo's harness conventions (no TestEnv here — direct Database/
-//! AgentRuntime construction; static-asset contract asserts like
-//! test_frontend_assets.rs).
+//! win repo's harness conventions (no TestEnv here — direct construction;
+//! static-asset contract asserts like test_frontend_assets.rs).
 //!
 //! v2.5.0 (port of agy-local-web v5.8.0): the v5.6.8 deferred-activation tests
 //! below were removed together with the lazy MCP tool-loading feature they
@@ -16,39 +15,18 @@
 
 use agy_local_win::{
     agent::{
-        AgentRuntime, LOOP_SCAN_INTERVAL_CHARS, LOOP_SENTENCE_REPEATS, LOOP_SENTENCE_SIMILARITY,
+        LOOP_SCAN_INTERVAL_CHARS, LOOP_SENTENCE_REPEATS, LOOP_SENTENCE_SIMILARITY,
         ThinkingLoopDetector,
     },
-    config::AppConfig,
-    db::Database,
-    engine::EngineManager,
     tools::{execute_sync_fs_tool_with_tid, ShellPool},
 };
 use serde_json::json;
-use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
-use tokio::sync::Mutex;
 
 fn exec(pool: &ShellPool, name: &str, args: serde_json::Value, ws: &str) -> String {
     let (res, _) = execute_sync_fs_tool_with_tid(name, &args, ws, false, false, pool, None, None);
     res.output
-}
-
-fn open_runtime(dir: &TempDir, name: &str) -> (Arc<Database>, Arc<AgentRuntime>) {
-    let cfg = Arc::new(Mutex::new(
-        AppConfig::load_or_create(Some(dir.path().to_path_buf())).expect("config"),
-    ));
-    let db = Arc::new(Database::open(&dir.path().join(name)).expect("open db"));
-    let engine = Arc::new(EngineManager::new(cfg.clone()));
-    let rt = AgentRuntime::new(db.clone(), cfg, engine);
-    (db, rt)
-}
-
-fn new_conversation(db: &Database, title: &str) -> String {
-    db.create_conversation(title, "/tmp", "direct", "auto", "default", "medium", false, true, false)
-        .expect("create conversation")
-        .id
 }
 
 // ---------------------------------------------------------------------------
