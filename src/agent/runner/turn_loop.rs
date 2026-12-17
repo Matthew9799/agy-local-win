@@ -420,7 +420,15 @@ impl AgentRuntime {
                 deferred_schemas,
             )),
         );
-        let tool_schemas = if !lock_unpoison(&deferred_state).0.is_empty() {
+        // v5.6.8 (port): deferral stays "active" for the turn whenever anything
+        // is still deferred OR anything was re-seeded — gating on the catalog
+        // alone would drop `mcp_search` and re-advertise the seeded tools twice
+        // (eager + appended `ds.2`) when seeding empties the catalog.
+        let deferral_active = {
+            let ds = lock_unpoison(&deferred_state);
+            !ds.0.is_empty() || !ds.1.is_empty()
+        };
+        let tool_schemas = if deferral_active {
             // Build schemas with the eager MCP tools only, then append the
             // `mcp_search` gateway tool whose result carries the deferred catalog.
             // v5.6.8 (port): the eager set ALSO excludes the re-seeded names —
