@@ -28,6 +28,7 @@ const MUTABLE_SETTINGS_KEYS: &[&str] = &[
     "native_subagents_enabled",
     "subagents_orchestrator_only",
     "subagents_max_parallel",
+    "mandatory_notes_enabled",
     "default_workspace",
     "mcp_scan_dirs",
     "compaction_token_threshold",
@@ -298,6 +299,7 @@ async fn api_config(_auth: AuthSession, State(st): State<AppState>) -> Json<Valu
         "templates": st.db.list_templates(),
         "mcp_servers": mcp_servers,
         "idle_unload_minutes": idle_unload,
+        "mandatory_notes_enabled": st.agent.mandatory_notes_enabled(),
         "gemini_configured": !gemini_set,
         "host_exec": true,
         "native_desktop": cfg!(windows) && cfg.desktop_window,
@@ -325,6 +327,7 @@ async fn api_settings_get(_auth: AuthSession, State(st): State<AppState>) -> Jso
         "native_subagents_enabled": st.agent.native_subagents_enabled(),
         "subagents_orchestrator_only": st.agent.orchestrator_only_enabled(),
         "subagents_max_parallel": st.agent.subagents_max_parallel(),
+        "mandatory_notes_enabled": st.agent.mandatory_notes_enabled(),
     }))
 }
 

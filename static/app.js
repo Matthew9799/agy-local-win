@@ -328,6 +328,21 @@
       showToast(mins ? `Auto-unload set to ${mins} min` : "Auto-unload disabled");
     });
 
+    // v2.6.0: mandatory-notes injection toggle (low-spec llama.cpp devices can
+    // disable it to shrink the shared static system prefix for faster caching).
+    const mandatoryNotesToggle = $("toggle-mandatory-notes");
+    if (mandatoryNotesToggle) {
+      mandatoryNotesToggle.addEventListener("change", async () => {
+        const on = mandatoryNotesToggle.checked;
+        try {
+          await api("/api/settings", { method: "PATCH", body: JSON.stringify({ mandatory_notes_enabled: on }) });
+          showToast(on
+            ? "Mandatory notes injection ON — standing rules load into every prompt (larger cached prefix)"
+            : "Mandatory notes injection OFF — smaller static prefix for low-spec devices; re-enable to restore rule injection");
+        } catch (e) { showToast(e.message, 4500); }
+      });
+    }
+
     $("conv-search").addEventListener("input", () => {
       clearTimeout(state.searchTimer);
       state.searchTimer = setTimeout(() => loadConversations($("conv-search").value), 220);

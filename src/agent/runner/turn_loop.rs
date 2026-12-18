@@ -213,6 +213,19 @@ impl AgentRuntime {
         }
         self.engine.touch_activity();
 
+        // v2.6.0: golden-prefill gate — before the first request of a boot,
+        // make sure the static system prefix is warm in slot 0 (restore the
+        // baked file or bake it on first run) so the very first turn starts
+        // with a near-100% prefix cache hit instead of a full prefill.
+        // Best-effort + non-blocking; skipped entirely once warm this run.
+        if upstream.is_local_managed && !crate::llama_slots::golden_ready_this_run() {
+            let cfg_snap = self.cfg.lock().await.clone();
+            if cfg_snap.engine.slot_caching && cfg_snap.engine.golden_prefill {
+                crate::llama_slots::ensure_golden_prefill(&self.db, &self.http_client, &cfg_snap)
+                    .await;
+            }
+        }
+
         if force_compact && subagent_run_id.is_empty() {
             turn.emit(
                 "compaction",

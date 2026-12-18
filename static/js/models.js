@@ -285,6 +285,10 @@
     if (cfgData.idle_unload_minutes != null && $("idle-unload-select")) {
       $("idle-unload-select").value = String(cfgData.idle_unload_minutes);
     }
+    // v2.6.0: reflect the mandatory-notes injection toggle from /api/config.
+    if (cfgData.mandatory_notes_enabled != null && $("toggle-mandatory-notes")) {
+      $("toggle-mandatory-notes").checked = Boolean(cfgData.mandatory_notes_enabled);
+    }
     state.geminiConfigured = Boolean(cfgData.gemini_configured);
     populateWorkspaces();
     populatePersonas();

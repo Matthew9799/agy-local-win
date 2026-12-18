@@ -33,6 +33,8 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/engine/stop", post(api_engine_stop))
         .route("/api/engine/restart", post(api_engine_restart))
         .route("/api/engine/devices", get(api_engine_devices))
+        .route("/api/llama-slots/status", get(api_llama_slots_status))
+        .route("/api/llama-slots/bake", post(api_llama_slots_bake))
         .route("/api/strata/wake", post(api_strata_wake))
         .route("/api/strata/load", post(api_engine_start))
         .route("/api/strata/unload", post(api_engine_stop))
@@ -432,6 +434,11 @@ pub(super) async fn build_status_payload(st: &AppState) -> Value {
         "reasoning_levels": caps.reasoning_levels,
         "default_reasoning_level": caps.default_reasoning_level,
         "idle_unload_minutes": idle_unload,
+        "llama_slots": {
+            "slot_caching": cfg.engine.slot_caching,
+            "golden_prefill": cfg.engine.golden_prefill,
+            "cache_ram_mib": cfg.engine.cache_ram_mib,
+        },
         "engine": eng,
         "version": env!("CARGO_PKG_VERSION"),
     })
@@ -640,6 +647,34 @@ async fn api_engine_devices(
         Ok(devices) => Ok(Json(json!({ "ok": true, "devices": devices }))),
         Err(e) => Ok(Json(json!({ "ok": false, "devices": [], "error": e.to_string() }))),
     }
+}
+
+/// v2.6.0: llama.cpp slot-caching status (settings, slot-cache dir state,
+/// golden-file presence, server /slots capability probe).
+async fn api_llama_slots_status(
+    _auth: AuthSession,
+    State(st): State<AppState>,
+) -> Json<Value> {
+    let cfg = st.cfg.lock().await.clone();
+    let client = reqwest::Client::new();
+    let mut val = crate::llama_slots::slot_cache_status(&st.db, &client, &cfg).await;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("slot_caching".to_string(), json!(cfg.engine.slot_caching));
+        obj.insert("golden_prefill".to_string(), json!(cfg.engine.golden_prefill));
+        obj.insert("cache_ram_mib".to_string(), json!(cfg.engine.cache_ram_mib));
+    }
+    Json(val)
+}
+
+/// v2.6.0: force a golden-prefill bake now (Settings button / first-run warm).
+async fn api_llama_slots_bake(
+    _auth: AuthSession,
+    State(st): State<AppState>,
+) -> Json<Value> {
+    let cfg = st.cfg.lock().await.clone();
+    let client = reqwest::Client::new();
+    let res = crate::llama_slots::bake_golden_slot(&st.db, &client, &cfg).await;
+    Json(res)
 }
 async fn api_strata_wake(_auth: AuthSession, State(st): State<AppState>) -> Json<Value> {
     let mac = st

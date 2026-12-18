@@ -304,6 +304,22 @@ impl EngineManager {
     /// variables the server must be launched with (GPU device pinning via
     /// GGML_VK_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES).
     pub fn build_server_args_with_env(ec: &EngineConfig, host: &str, port: u16) -> (Vec<String>, Vec<(String, String)>) {
+        Self::build_server_args_with_env_full(ec, host, port, None, None)
+    }
+
+    /// Full argument builder. `slot_save_path` enables the slot-persistence
+    /// surface (`--slot-save-path`, required for `/slots/{id}?action=save|restore`
+    /// golden prefill + conversation snapshots); `cram_mib` sets the host-RAM
+    /// prompt cache (`--cram`, upstream PR #16391) that keeps evicted slot KV
+    /// in RAM so switching chats hot-swaps instead of re-prefilling. Both are
+    /// optional so existing callers keep their exact argv.
+    pub fn build_server_args_with_env_full(
+        ec: &EngineConfig,
+        host: &str,
+        port: u16,
+        slot_save_path: Option<&Path>,
+        cram_mib: Option<i64>,
+    ) -> (Vec<String>, Vec<(String, String)>) {
         let mut envs: Vec<(String, String)> = Vec::new();
         let mut args = vec![
             "--model".to_string(),
@@ -370,6 +386,22 @@ impl EngineManager {
             let trimmed = extra.trim();
             if !trimmed.is_empty() {
                 args.push(trimmed.to_string());
+            }
+        }
+        // v2.6.0: slot persistence + host-RAM prompt cache, appended AFTER
+        // extra_args (llama-server takes the last occurrence of a flag, so an
+        // explicit user value in extra_args wins — the intended escape hatch).
+        if let Some(p) = slot_save_path {
+            if !p.as_os_str().is_empty() {
+                args.push("--slot-save-path".to_string());
+                args.push(p.to_string_lossy().to_string());
+            }
+        }
+        if let Some(mib) = cram_mib {
+            // 0 disables the RAM cache; i64::MIN is the sentinel for "omit".
+            if mib != i64::MIN {
+                args.push("--cram".to_string());
+                args.push(mib.to_string());
             }
         }
         (args, envs)
@@ -686,7 +718,23 @@ impl EngineManager {
             anyhow::bail!("No valid GGUF model selected. Download or configure a model first.");
         }
 
-        let (args, envs) = Self::build_server_args_with_env(&cfg.engine, &cfg.llama_host, cfg.llama_port);
+        let (args, envs) = {
+            // v2.6.0: enable the slot-persistence surface + host-RAM prompt
+            // cache on the managed server so the golden prefill (bake/restore
+            // of the static system prompt) and per-conversation KV snapshots
+            // work. Both are best-effort: an older llama-server that rejects
+            // --cram is handled by the restart-without-cram fallback below.
+            let slot_dir = crate::llama_slots::slot_cache_dir(&cfg);
+            let _ = std::fs::create_dir_all(&slot_dir);
+            let cram = crate::llama_slots::cram_mib(&cfg.engine);
+            Self::build_server_args_with_env_full(
+                &cfg.engine,
+                &cfg.llama_host,
+                cfg.llama_port,
+                Some(slot_dir.as_path()),
+                Some(cram),
+            )
+        };
         let log_path = cfg.logs_dir().join("llama-server.log");
         let log_file = std::fs::OpenOptions::new()
             .create(true)

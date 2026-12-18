@@ -51,6 +51,17 @@ impl AgentRuntime {
             .unwrap_or(false)
     }
 
+    /// v2.6.0: toggle for injecting the `<mandatory_notes>` block into every
+    /// system prompt (default ON). Low-spec llama.cpp devices disable it to
+    /// shrink the shared static prefix so the golden prefill bakes/restores
+    /// faster (see build_system_prompt + llama_slots.rs).
+    pub fn mandatory_notes_enabled(&self) -> bool {
+        self.db
+            .get_setting(super::prompt::MANDATORY_NOTES_SETTING_KEY)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+    }
+
     pub fn subagents_max_parallel(&self) -> usize {
         self.db
             .get_setting("subagents_max_parallel")

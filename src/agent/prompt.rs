@@ -11,6 +11,12 @@ use super::AgentRuntime;
 
 pub const COMPACT_MARKER: &str = "[AGY_COMPACT]";
 
+/// v2.6.0: setting key for the mandatory-notes injection toggle (default ON).
+/// Low-spec llama.cpp devices can turn it OFF to shrink the shared static
+/// system prefix (faster golden-prefill bake + restore on every boot); see
+/// `AgentRuntime::build_system_prompt`.
+pub const MANDATORY_NOTES_SETTING_KEY: &str = "mandatory_notes_enabled";
+
 /// Bookkeeping prompt appended in-context to refresh the sidebar summary while
 /// reusing the conversation's warm KV prefix.
 pub(super) const PUSH_SUMMARY_BOOKKEEPING_ASK: &str = "[BOOKKEEPING] Internal housekeeping request — do NOT answer this as a chat turn, do NOT call any tools, do NOT address the user, and do NOT repeat any prior work.\n\
@@ -107,9 +113,19 @@ impl AgentRuntime {
         // is stable while the tagged set is unchanged, so the KV prefix survives
         // warm continuations (a mid-conversation edit only takes effect on the
         // next cold start — same drift contract as the reflection block above).
-        let mandatory_block = build_mandatory_notes_block(&self.db);
-        if !mandatory_block.is_empty() {
-            sections.push(mandatory_block);
+        //
+        // v2.6.0: toggleable (`mandatory_notes_enabled`, default ON). Low-spec
+        // llama.cpp devices can disable it: every injected note adds tokens to
+        // the shared static prefix, and with slot caching (golden prefill) that
+        // prefix is baked once and restored on every boot — a smaller baked
+        // prefix means a faster first prefill and a faster restore. When
+        // disabled the block is skipped entirely (same cold-start drift
+        // contract as above).
+        if self.mandatory_notes_enabled() {
+            let mandatory_block = build_mandatory_notes_block(&self.db);
+            if !mandatory_block.is_empty() {
+                sections.push(mandatory_block);
+            }
         }
 
         if !skills_prompt.is_empty() {

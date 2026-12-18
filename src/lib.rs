@@ -7,6 +7,7 @@ pub mod desktop;
 pub mod engine;
 pub mod extract;
 pub mod hardware;
+pub mod llama_slots;
 pub mod mcp;
 pub mod models;
 pub mod optimizer;

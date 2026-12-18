@@ -229,6 +229,12 @@ async fn api_conversation_delete(
     if let Err(e) = st.db.delete_conversation(&cid) {
         tracing::warn!("conversation delete: delete_conversation({cid}) failed: {e}");
     }
+    // v2.6.0: drop any persisted llama-server slot snapshot for this
+    // conversation so stale KV state never lingers on disk.
+    {
+        let cfg = st.cfg.lock().await.clone();
+        crate::llama_slots::clear_conversation_slots(&st.db, &cfg, &cid).await;
+    }
     let db = st.db.clone();
     let cid_c = cid.clone();
     let purge = tokio::task::spawn_blocking(move || backups::purge_conversation(&db, &cid_c)).await;

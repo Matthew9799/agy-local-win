@@ -251,6 +251,17 @@
         $("eng-device-input").value = res.device || "";
       }
       renderGpuList(res);
+      // v2.6.0: slot-caching / golden-prefill / cram controls mirror the
+      // engine config fields surfaced on /api/engine/status.
+      if ($("eng-cram-mib")) {
+        $("eng-cram-mib").value = String(res.cache_ram_mib ?? 4096);
+      }
+      if ($("eng-golden-prefill")) {
+        $("eng-golden-prefill").checked = Boolean(res.golden_prefill ?? true);
+      }
+      if ($("eng-slot-caching")) {
+        $("eng-slot-caching").checked = Boolean(res.slot_caching ?? true);
+      }
       renderDesktopModels(modelsRes, presetsRes, res.model_path || "");
     } catch {
       blk.classList.add("hidden");
@@ -346,6 +357,10 @@
         eng.idle_unload_minutes =
           parseInt($("eng-idle-unload")?.value || "30", 10) || 0;
         eng.lazy_load = Boolean($("eng-lazy-load")?.checked);
+        // v2.6.0: persist the slot-caching toggles + cram budget into config.json.
+        eng.slot_caching = Boolean($("eng-slot-caching")?.checked);
+        eng.golden_prefill = Boolean($("eng-golden-prefill")?.checked);
+        eng.cache_ram_mib = parseInt($("eng-cram-mib")?.value || "4096", 10) || 0;
         const r = await api("/api/engine/config", {
           method: "PUT",
           body: JSON.stringify({ engine: eng }),

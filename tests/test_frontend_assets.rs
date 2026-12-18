@@ -52,11 +52,11 @@ fn test_notify_turn_done_dedupes_when_push_subscribed_v2_2_9() {
 }
 
 #[test]
-fn test_static_assets_cache_bumped_v86_modular() {
+fn test_static_assets_cache_bumped_v87_modular() {
     let html = std::fs::read_to_string("static/index.html").unwrap();
     let sw = std::fs::read_to_string("static/sw.js").unwrap();
 
-    assert!(sw.contains("const CACHE = \"agy-local-v86\""), "sw.js CACHE must be v86");
+    assert!(sw.contains("const CACHE = \"agy-local-v87\""), "sw.js CACHE must be v87");
     for css in [
         "tokens",
         "primitives",
@@ -69,7 +69,7 @@ fn test_static_assets_cache_bumped_v86_modular() {
         "modals",
         "responsive",
     ] {
-        let needle = format!("/static/css/{css}.css?v=86");
+        let needle = format!("/static/css/{css}.css?v=87");
         assert!(html.contains(&needle), "index.html must reference {needle}");
         assert!(sw.contains(&needle), "sw.js SHELL must pin {needle}");
     }
@@ -91,12 +91,12 @@ fn test_static_assets_cache_bumped_v86_modular() {
         "settings",
         "desktop-engine",
     ] {
-        let needle = format!("/static/js/{js_mod}.js?v=86");
+        let needle = format!("/static/js/{js_mod}.js?v=87");
         assert!(html.contains(&needle), "index.html must reference {needle}");
         assert!(sw.contains(&needle), "sw.js SHELL must pin {needle}");
     }
-    assert!(html.contains("src=\"/static/app.js?v=86\""), "index.html must reference app.js?v=86");
-    assert!(sw.contains("\"/static/app.js?v=86\""), "sw.js SHELL must pin app.js?v=86");
+    assert!(html.contains("src=\"/static/app.js?v=87\""), "index.html must reference app.js?v=87");
+    assert!(sw.contains("\"/static/app.js?v=87\""), "sw.js SHELL must pin app.js?v=87");
     assert!(html.contains("id=\"desktop-engine-block\""), "Win desktop engine block must be preserved");
     assert!(html.contains("id=\"conn-probed-models\""), "Win probed model pills container must be preserved");
     assert!(html.contains("id=\"btn-open-model-manager\""), "Win model manager button must be preserved");

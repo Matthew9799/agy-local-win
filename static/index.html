@@ -12,16 +12,16 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=23" />
   <title>Antigravity Local</title>
   <link rel="stylesheet" href="/static/vendor/highlight-dark.min.css" />
-  <link rel="stylesheet" href="/static/css/tokens.css?v=86" />
-  <link rel="stylesheet" href="/static/css/primitives.css?v=86" />
-  <link rel="stylesheet" href="/static/css/layout.css?v=86" />
-  <link rel="stylesheet" href="/static/css/chat.css?v=86" />
-  <link rel="stylesheet" href="/static/css/markdown.css?v=86" />
-  <link rel="stylesheet" href="/static/css/activity.css?v=86" />
-  <link rel="stylesheet" href="/static/css/composer.css?v=86" />
-  <link rel="stylesheet" href="/static/css/drawer.css?v=86" />
-  <link rel="stylesheet" href="/static/css/modals.css?v=86" />
-  <link rel="stylesheet" href="/static/css/responsive.css?v=86" />
+  <link rel="stylesheet" href="/static/css/tokens.css?v=87" />
+  <link rel="stylesheet" href="/static/css/primitives.css?v=87" />
+  <link rel="stylesheet" href="/static/css/layout.css?v=87" />
+  <link rel="stylesheet" href="/static/css/chat.css?v=87" />
+  <link rel="stylesheet" href="/static/css/markdown.css?v=87" />
+  <link rel="stylesheet" href="/static/css/activity.css?v=87" />
+  <link rel="stylesheet" href="/static/css/composer.css?v=87" />
+  <link rel="stylesheet" href="/static/css/drawer.css?v=87" />
+  <link rel="stylesheet" href="/static/css/modals.css?v=87" />
+  <link rel="stylesheet" href="/static/css/responsive.css?v=87" />
 </head>
 <body>
   <!-- Login Screen -->
@@ -144,6 +144,10 @@
               <input id="toggle-lightweight" type="checkbox" checked />
               <span>Lightweight</span>
             </label>
+            <label class="toggle-item" title="Inject standing mandatory notes (tagged agent notes) into every system prompt. Turn OFF on low-spec llama.cpp devices: the block adds tokens to the shared static prefix; without it the prefix stays smaller and prefix-caches faster, so chats start quicker (edits to mandatory notes then only apply when re-enabled).">
+              <input id="toggle-mandatory-notes" type="checkbox" checked />
+              <span>Mandatory notes</span>
+            </label>
             <label class="toggle-item" title="Auto-approve read & command tools (off by default — tools then require human approval)">
               <input id="toggle-allow-all" type="checkbox" />
               <span>Auto-approve</span>
@@ -155,6 +159,10 @@
             <label class="toggle-item" title="Always require inline Allow/Deny review before saving or modifying files (even when Auto-approve is ON)">
               <input id="toggle-review-edits" type="checkbox" checked />
               <span>Review file edits</span>
+            </label>
+            <label class="toggle-item" title="llama.cpp prompt-cache persistence: bakes the static system prompt into a saved slot (golden prefill) and snapshots idle conversations to disk so the engine restores KV state in seconds instead of re-prefilling. Requires the built-in engine (launched with --slot-save-path). Disable on very low-spec devices to skip all slot save/restore traffic.">
+              <input id="toggle-llama-slots" type="checkbox" checked />
+              <span>Slot caching</span>
             </label>
           </div>
           <div id="mcp-section" class="mcp-section">
@@ -675,6 +683,22 @@
               <div class="field-group">
                 <label class="field-label" for="eng-idle-unload">Idle Unload (minutes, 0 = never)</label>
                 <input id="eng-idle-unload" type="number" class="input-text mono" value="30" min="0" max="1440" />
+              </div>
+            </div>
+            <div class="two-col" style="align-items:end;margin-top:8px;">
+              <div class="field-group">
+                <label class="field-label" for="eng-cram-mib" title="Host-RAM prompt cache budget passed to llama-server as --cram (MiB). Evicted conversation KV is kept in RAM so switching chats hot-swaps instead of re-prefilling. 0 disables; leave at default unless RAM-constrained.">RAM Prompt Cache (MiB, --cram)</label>
+                <input id="eng-cram-mib" type="number" class="input-text mono" value="4096" min="0" max="65536" step="256" />
+              </div>
+              <div class="field-group" style="display:flex;flex-direction:column;gap:6px;">
+                <label class="toggle-item" title="Golden prefill: bake the static system prompt into a saved slot once, then restore it on every boot so the first turn starts with a warm KV prefix (instant startup). Requires the engine running with --slot-save-path.">
+                  <input id="eng-golden-prefill" type="checkbox" checked />
+                  <span>Golden prefill (instant startup)</span>
+                </label>
+                <label class="toggle-item" title="Slot caching: persist conversation KV state to disk snapshots so switching back to a chat restores it in seconds instead of re-prefilling. Disable on very low-spec devices to skip all slot save/restore traffic.">
+                  <input id="eng-slot-caching" type="checkbox" checked />
+                  <span>Conversation slot snapshots</span>
+                </label>
               </div>
             </div>
             <div class="two-col" style="align-items:end;margin-top:8px;">
@@ -1250,22 +1274,22 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/js/core.js?v=86" defer></script>
-  <script src="/static/js/markdown.js?v=86" defer></script>
-  <script src="/static/js/auth.js?v=86" defer></script>
-  <script src="/static/js/context-pill.js?v=86" defer></script>
-  <script src="/static/js/models.js?v=86" defer></script>
-  <script src="/static/js/conversations.js?v=86" defer></script>
-  <script src="/static/js/attachments.js?v=86" defer></script>
-  <script src="/static/js/tools-ui.js?v=86" defer></script>
-  <script src="/static/js/messages.js?v=86" defer></script>
-  <script src="/static/js/streaming.js?v=86" defer></script>
-  <script src="/static/js/composer.js?v=86" defer></script>
-  <script src="/static/js/drawers.js?v=86" defer></script>
-  <script src="/static/js/subagents.js?v=86" defer></script>
-  <script src="/static/js/workflows.js?v=86" defer></script>
-  <script src="/static/js/settings.js?v=86" defer></script>
-  <script src="/static/js/desktop-engine.js?v=86" defer></script>
-  <script src="/static/app.js?v=86" defer></script>
+  <script src="/static/js/core.js?v=87" defer></script>
+  <script src="/static/js/markdown.js?v=87" defer></script>
+  <script src="/static/js/auth.js?v=87" defer></script>
+  <script src="/static/js/context-pill.js?v=87" defer></script>
+  <script src="/static/js/models.js?v=87" defer></script>
+  <script src="/static/js/conversations.js?v=87" defer></script>
+  <script src="/static/js/attachments.js?v=87" defer></script>
+  <script src="/static/js/tools-ui.js?v=87" defer></script>
+  <script src="/static/js/messages.js?v=87" defer></script>
+  <script src="/static/js/streaming.js?v=87" defer></script>
+  <script src="/static/js/composer.js?v=87" defer></script>
+  <script src="/static/js/drawers.js?v=87" defer></script>
+  <script src="/static/js/subagents.js?v=87" defer></script>
+  <script src="/static/js/workflows.js?v=87" defer></script>
+  <script src="/static/js/settings.js?v=87" defer></script>
+  <script src="/static/js/desktop-engine.js?v=87" defer></script>
+  <script src="/static/app.js?v=87" defer></script>
 </body>
 </html>

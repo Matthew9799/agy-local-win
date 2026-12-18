@@ -51,6 +51,9 @@ fn default_cache_reuse() -> u32 {
 fn default_idle_unload_minutes() -> u32 {
     30
 }
+fn default_cache_ram_mib() -> i64 {
+    4096
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -143,6 +146,17 @@ pub struct EngineConfig {
     /// Idle unload timeout in minutes after last activity (default 30, 0 = never)
     #[serde(default = "default_idle_unload_minutes")]
     pub idle_unload_minutes: u32,
+    /// v2.6.0: llama.cpp slot-caching / golden-prefill feature toggles and the
+    /// host-RAM prompt-cache budget (`--cram`, MiB). These drive the managed
+    /// llama-server launch args and the golden-prefill bake/restore loop (see
+    /// crate::llama_slots). Defaults preserve the instant-startup experience;
+    /// low-spec boxes can disable them to skip all slot save/restore traffic.
+    #[serde(default = "default_true")]
+    pub slot_caching: bool,
+    #[serde(default = "default_true")]
+    pub golden_prefill: bool,
+    #[serde(default = "default_cache_ram_mib")]
+    pub cache_ram_mib: i64,
     /// Optional extra CLI flags appended verbatim to llama-server
     #[serde(default)]
     pub extra_args: Vec<String>,
@@ -175,6 +189,9 @@ impl Default for EngineConfig {
             auto_start: false,
             lazy_load: true,
             idle_unload_minutes: default_idle_unload_minutes(),
+            slot_caching: true,
+            golden_prefill: true,
+            cache_ram_mib: default_cache_ram_mib(),
             extra_args: Vec::new(),
             env: BTreeMap::new(),
         }

@@ -221,6 +221,39 @@ async fn run_with_listener(
         });
     }
 
+    // 120s llama.cpp idle slot-snapshot sweep (v2.6.0): persists hot
+    // conversation KV state to --slot-save-path files so chats survive engine
+    // eviction/restart; no-op unless slot caching is enabled and the managed
+    // server runs with --slot-save-path.
+    {
+        let st_slot = state.clone();
+        let mut rx_slot = stop_rx.clone();
+        tokio::spawn(async move {
+            let client = reqwest::Client::new();
+            let mut interval = tokio::time::interval(Duration::from_secs(120));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = rx_slot.changed() => {
+                        if *rx_slot.borrow() { break; }
+                    }
+                    _ = interval.tick() => {
+                        let cfg = st_slot.cfg.lock().await.clone();
+                        if !cfg.engine.slot_caching {
+                            continue;
+                        }
+                        crate::llama_slots::sweep_idle_conversation_slots(
+                            &st_slot.db,
+                            &client,
+                            &cfg,
+                        )
+                        .await;
+                    }
+                }
+            }
+        });
+    }
+
     // 5-minute session & upload pruning + hourly shared_dir TTL sweep
     {
         let st_maint = state.clone();
