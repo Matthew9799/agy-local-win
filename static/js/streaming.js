@@ -73,6 +73,80 @@
     $("stream-banner-text").textContent = cleanHint ? `${phaseText} — ${cleanHint.slice(0, 80)}` : phaseText;
   }
 
+  // v2.7.0: golden-prefill banner controller. The backend emits `golden_prefill`
+  // SSE events while a blocking bake/restore runs (app startup, MCP-list or
+  // prompt-hash change re-bake, manual regen). While active, Send stays disabled
+  // (state.goldenPrefillBusy) so the user's first message never races a cold slot.
+  const GOLDEN_PHASE_LABELS = {
+    waiting_engine: "Waiting for llama-server…",
+    restoring: "Restoring cached system prompt…",
+    baking: "Baking golden system prompt…",
+    failed: "Golden prefill failed",
+    idle: "",
+  };
+
+  function setGoldenBanner(phase, pct, detail) {
+    const banner = $("golden-banner");
+    if (!banner) return;
+    if (!phase || phase === "idle") {
+      banner.classList.add("hidden");
+      return;
+    }
+    const txt = $("golden-banner-text");
+    const fill = $("golden-banner-fill");
+    const pctEl = $("golden-banner-pct");
+    if (txt) txt.textContent = detail || GOLDEN_PHASE_LABELS[phase] || "Preparing cached system prompt…";
+    if (fill) fill.style.width = `${Math.max(4, Math.min(98, Number(pct || 5)))}%`;
+    if (pctEl) pctEl.textContent = pct != null ? `${Math.round(Number(pct))}%` : "";
+    banner.classList.remove("hidden");
+  }
+
+  function handleGoldenPrefillEvent(payload) {
+    const done = Boolean(payload && payload.done);
+    if (done) {
+      const ok = payload.ok !== false;
+      state.goldenPrefillBusy = false;
+      setGoldenBanner(null);
+      const res = payload.result || {};
+      if (!ok) {
+        const err = res.error || res.reason || "golden prefill failed";
+        showToast(`Golden prefill: ${err} — first message will prefill normally`, 5000);
+      }
+      Agy.refreshGoldenPrefillPanel?.();
+      return;
+    }
+    const prog = (payload && payload.progress) || {};
+    state.goldenPrefillBusy = true;
+    setGoldenBanner(prog.phase || "baking", prog.pct, prog.detail || prog.error || "");
+  }
+
+  // Public: run the blocking pre-flight (POST /api/llama-slots/ensure) and keep
+  // the banner + Send-gate in sync until it settles. Returns the result JSON.
+  async function runGoldenPrefillEnsure(opts = {}) {
+    if (state.goldenPrefillBusy && !opts.force) return { ok: true, in_flight: true };
+    state.goldenPrefillBusy = true;
+    setGoldenBanner("waiting_engine", 4, opts.label || "Preparing cached system prompt…");
+    try {
+      const res = await api("/api/llama-slots/ensure", { method: "POST" });
+      const ok = res && res.ok !== false && !res.error;
+      state.goldenPrefillBusy = false;
+      setGoldenBanner(null);
+      if (!ok) {
+        const err = (res && (res.error || res.reason)) || "golden prefill unavailable";
+        if (!opts.silent) showToast(`Golden prefill: ${err}`, 5000);
+      } else if (!res.skipped && !opts.silent) {
+        showToast(res.restored ? "Golden prefill restored — chats start instantly" : "Golden prefill baked — chats start instantly", 3500);
+      }
+      Agy.refreshGoldenPrefillPanel?.();
+      return res || {};
+    } catch (e) {
+      state.goldenPrefillBusy = false;
+      setGoldenBanner(null);
+      if (!opts.silent) showToast(`Golden prefill check failed: ${e.message}`, 4500);
+      return { ok: false, error: e.message };
+    }
+  }
+
   let _lastThoughtPeekUpdate = 0;
   function updateLiveThoughtPeek(thoughts) {
     const btn = $("btn-toggle-live-thought");
@@ -985,6 +1059,8 @@
               saveBootCache();
               renderConversations();
             }
+          } else if (evName === "golden_prefill") {
+            handleGoldenPrefillEvent(payload);
           } else if (evName === "status") {
             if (isActiveConv()) {
               $("stream-banner-text").textContent = payload.detail || payload.stage || "Working…";
@@ -1419,6 +1495,9 @@
     stopStartupProgress,
     setStartupProgress,
     setLiveActivity,
+    setGoldenBanner,
+    handleGoldenPrefillEvent,
+    runGoldenPrefillEnsure,
     updateLiveThoughtPeek,
     clearApprovalDock,
     stopApprovalHeartbeat,

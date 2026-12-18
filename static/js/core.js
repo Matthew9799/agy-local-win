@@ -85,6 +85,12 @@
     queue: [],
     turnGen: 0,
     streaming: false,
+    // v2.7.0: true while a blocking golden-prefill bake/restore runs — the
+    // composer Send button stays disabled so the first message never races a
+    // cold KV slot (see streaming.js runGoldenPrefillEnsure).
+    goldenPrefillBusy: false,
+    // v2.7.0: latest /api/llama-slots/status fragment (null until first fetch).
+    llamaSlots: null,
     abortController: null,
     filesPath: "/workspace",
     previewPath: "",

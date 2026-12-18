@@ -218,11 +218,52 @@ impl AgentRuntime {
         // baked file or bake it on first run) so the very first turn starts
         // with a near-100% prefix cache hit instead of a full prefill.
         // Best-effort + non-blocking; skipped entirely once warm this run.
+        //
+        // v2.7.0: when `llama_golden_blocking` is ON (default) the gate is
+        // BLOCKING — the turn waits for the bake/restore (emitting
+        // `golden_prefill` SSE progress events the UI renders as a banner) so
+        // the first message never races a cold KV slot. The UI additionally
+        // pre-flights via /api/llama-slots/ensure before enabling Send; this
+        // path is the server-side guarantee and covers re-bakes after a stale
+        // prefix hash (MCP list / persona / notes changes).
         if upstream.is_local_managed && !crate::llama_slots::golden_ready_this_run() {
             let cfg_snap = self.cfg.lock().await.clone();
             if cfg_snap.engine.slot_caching && cfg_snap.engine.golden_prefill {
-                crate::llama_slots::ensure_golden_prefill(&self.db, &self.http_client, &cfg_snap)
-                    .await;
+                if crate::llama_slots::golden_blocking_enabled_ec(&cfg_snap.engine) {
+                    let mut waited =
+                        std::pin::pin!(crate::llama_slots::ensure_golden_prefill_blocking(
+                            &self.db,
+                            &self.http_client,
+                            &cfg_snap
+                        ));
+                    loop {
+                        tokio::select! {
+                            res = &mut waited => {
+                                let ok = res["ok"].as_bool().unwrap_or(false);
+                                if !ok && res["in_flight"].as_bool().unwrap_or(false) {
+                                    continue;
+                                }
+                                turn.emit(
+                                    "golden_prefill",
+                                    json!({"done": true, "ok": ok, "result": res}),
+                                )
+                                .await;
+                                break;
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(400)) => {
+                                let prog = crate::llama_slots::golden_progress(&self.db);
+                                turn.emit(
+                                    "golden_prefill",
+                                    json!({"done": false, "progress": prog}),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                } else {
+                    crate::llama_slots::ensure_golden_prefill(&self.db, &self.http_client, &cfg_snap)
+                        .await;
+                }
             }
         }
 

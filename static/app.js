@@ -540,6 +540,8 @@
 
     $("btn-security").addEventListener("click", () => { closeSidebar(); openSecurityModal("conn"); Agy.loadDesktopEnginePanel?.(); });
     $("btn-open-mcp-settings")?.addEventListener("click", () => { closeSidebar(); openSecurityModal("mcp"); Agy.loadDesktopEnginePanel?.(); });
+    // v2.7.0: manual golden-prefill re-bake (sidebar panel under MCP Servers).
+    $("btn-golden-regen")?.addEventListener("click", () => Agy.rebakeGoldenPrefill?.());
     function openMcpSettingsShortcut() {
       closeSidebar();
       openSecurityModal("mcp");
@@ -768,6 +770,7 @@
         $("mcp-new-http-fields")?.classList.add("hidden");
         $("mcp-add-panel").classList.add("hidden");
         showToast(`Saved MCP server "${body.name}"`);
+        Agy.refreshGoldenPrefillPanel?.();
       } catch (e) { showToast(e.message, 4500); }
     });
     $("btn-mcp-import-json")?.addEventListener("click", async () => {
@@ -781,6 +784,7 @@
         $("mcp-import-json").value = "";
         $("mcp-add-panel").classList.add("hidden");
         showToast(`Imported ${res.imported_count} MCP server(s)`);
+        Agy.refreshGoldenPrefillPanel?.();
       } catch (e) { showToast(e.message, 4500); }
     });
     $("btn-mcp-add-dir")?.addEventListener("click", async () => {
@@ -1071,6 +1075,28 @@
     refreshStatus();
     startAppPolls();
     refreshPushSubscriptionState();
+    // v2.7.0: golden-prefill startup gate. When the built-in engine has slot
+    // caching + golden prefill + blocking ON, kick the bake/restore pre-flight
+    // immediately (banner + progress bar show while it runs) and keep the
+    // sidebar panel + poller in sync so a stale prefix hash (MCP list / persona
+    // / notes edit) surfaces as "Stale — re-bake" instead of silently
+    // re-prefilling.
+    Agy.refreshGoldenPrefillPanel?.();
+    api("/api/llama-slots/status")
+      .then((ls) => {
+        state.llamaSlots = ls;
+        Agy.refreshGoldenPrefillPanel?.();
+        if (ls?.enabled && ls.golden_prefill && ls.golden_blocking && !ls.golden_ready_this_run) {
+          Agy.runGoldenPrefillEnsure?.({ silent: true });
+        }
+      })
+      .catch(() => {});
+    setInterval(() => {
+      if (state.streaming) return;
+      api("/api/llama-slots/status")
+        .then((ls) => { state.llamaSlots = ls; Agy.refreshGoldenPrefillPanel?.(); })
+        .catch(() => {});
+    }, 20000);
   }
 
   async function init() {

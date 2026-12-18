@@ -274,6 +274,18 @@
   async function sendPrompt(rawPrompt) {
     let prompt = rawPrompt.trim();
     if (!prompt && !state.attachments.length && !state.contextConversations.length) return;
+
+    // v2.7.0: golden-prefill gate. When the built-in engine has slot caching +
+    // golden prefill ON and the blocking toggle is ON, hold the first message
+    // until the golden slot is baked/restored (banner + progress bar) so the
+    // turn never races a cold KV slot. Non-blocking toggles skip this.
+    const ls = state.llamaSlots || {};
+    if (ls.enabled && ls.golden_prefill && ls.golden_blocking && !ls.golden_ready_this_run && !state.goldenPrefillBusy) {
+      const res = await Agy.runGoldenPrefillEnsure?.({ label: "Preparing cached system prompt…" });
+      // Even on failure we proceed: the backend degrades to a normal prefill.
+      void res;
+    }
+
     let forceCompact = false;
     if (prompt) {
       const slashRes = await handleSlashCommand(prompt);

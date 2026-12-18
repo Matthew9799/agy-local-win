@@ -62,6 +62,7 @@
           state.mcpCatalog = res.servers || state.mcpCatalog;
           renderMcpList();
           showToast(`${s.name || s.id} ${ev.target.checked ? "enabled" : "disabled"}`);
+          Agy.refreshGoldenPrefillPanel?.();
         } catch (e) {
           ev.target.checked = !ev.target.checked;
           showToast(e.message, 4000);
@@ -74,6 +75,7 @@
         renderMcpList();
         renderMcpTable();
         showToast("MCP server removed");
+        Agy.refreshGoldenPrefillPanel?.();
       });
       tbody.appendChild(tr);
     }

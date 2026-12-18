@@ -190,6 +190,17 @@ input[type="checkbox"]:checked:disabled {
   color: #a7f3d0;
   border: 1px solid rgba(52, 211, 153, 0.35);
 }
+/* v2.7.0: golden-prefill panel state badges */
+.badge-amber {
+  background: rgba(251, 191, 36, 0.16);
+  color: #fde68a;
+  border: 1px solid rgba(251, 191, 36, 0.35);
+}
+.badge-red {
+  background: rgba(248, 113, 113, 0.16);
+  color: #fecaca;
+  border: 1px solid rgba(248, 113, 113, 0.4);
+}
 .status-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
 .status-dot.online { background: var(--green); box-shadow: 0 0 10px rgba(52, 211, 153, 0.6); }
 .status-dot.standby { background: var(--amber); box-shadow: 0 0 10px rgba(251, 191, 36, 0.5); }

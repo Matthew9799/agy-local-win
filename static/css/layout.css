@@ -94,6 +94,20 @@
 .mcp-list { display: flex; flex-wrap: wrap; gap: 6px 10px; }
 .mcp-sidebar-btn { display: flex; align-items: center; justify-content: space-between; padding: 6px 10px; }
 
+/* v2.7.0: golden-prefill panel under the MCP Servers button */
+.golden-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(148, 163, 184, 0.05);
+}
+.golden-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.golden-panel-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 600; }
+.golden-panel .golden-panel-note { line-height: 1.35; }
+
 /* Collapsible workspace/options fold inside sidebar */
 .sidebar-config-fold { border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
 .sidebar-fold-summary {

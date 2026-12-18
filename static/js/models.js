@@ -433,6 +433,90 @@
     }
   }
 
+  // v2.7.0: golden-prefill sidebar panel (under MCP Servers). Visible only
+  // when the built-in engine has slot caching ON. Surfaces bake/restore state,
+  // warns when the static-prefix hash drifted (MCP list / persona / notes
+  // changes) and offers a manual re-bake with live progress.
+  async function refreshGoldenPrefillPanel() {
+    const panel = $("golden-prefill-panel");
+    if (!panel) return;
+    let ls = state.llamaSlots;
+    if (!ls) {
+      try {
+        ls = await api("/api/llama-slots/status");
+        state.llamaSlots = ls;
+      } catch {
+        panel.classList.add("hidden");
+        return;
+      }
+    }
+    if (!ls || !ls.enabled) {
+      panel.classList.add("hidden");
+      return;
+    }
+    panel.classList.remove("hidden");
+    const stateEl = $("golden-prefill-state");
+    const noteEl = $("golden-prefill-note");
+    const progWrap = $("golden-prefill-progress");
+    const progFill = $("golden-prefill-progress-fill");
+    const regenBtn = $("btn-golden-regen");
+    const inFlight = Boolean(ls.golden_phase && ls.golden_phase !== "idle" && ls.golden_phase !== "failed");
+    let badge = "Ready";
+    let badgeCls = "badge badge-green";
+    let note = "Static system prompt is baked — new chats restore it in seconds instead of re-prefilling.";
+    if (!ls.golden_file_present) {
+      badge = "Not baked";
+      badgeCls = "badge";
+      note = "No golden slot file yet — it will be baked on the first message (or press Re-bake now).";
+    } else if (ls.golden_stale) {
+      badge = "Stale";
+      badgeCls = "badge badge-amber";
+      note = "The MCP server list, persona, or mandatory-notes changed since the last bake — the next message re-bakes automatically, or press Re-bake now.";
+    } else if (ls.golden_phase === "failed") {
+      badge = "Failed";
+      badgeCls = "badge badge-red";
+      note = (ls.golden_progress && ls.golden_progress.error) || "Last bake/restore failed — the first message will prefill normally.";
+    } else if (ls.golden_ready_this_run) {
+      badge = "Warm";
+      badgeCls = "badge badge-green";
+      note = "Golden slot is warm in slot 0 this run — first messages start with a near-100% prefix cache hit.";
+    }
+    if (inFlight) {
+      const prog = ls.golden_progress || {};
+      badge = prog.phase === "restoring" ? "Restoring…" : prog.phase === "baking" ? "Baking…" : "Waiting…";
+      badgeCls = "badge badge-amber";
+      note = prog.detail || prog.error || note;
+      if (progFill) progFill.style.width = `${Math.max(4, Math.min(98, Number(prog.pct || 5)))}%`;
+      progWrap?.classList.remove("hidden");
+    } else {
+      progWrap?.classList.add("hidden");
+    }
+    if (stateEl) { stateEl.textContent = badge; stateEl.className = badgeCls; }
+    if (noteEl) noteEl.textContent = note;
+    if (regenBtn) regenBtn.disabled = inFlight || state.goldenPrefillBusy;
+  }
+
+  async function rebakeGoldenPrefill() {
+    const btn = $("btn-golden-regen");
+    if (btn) { btn.disabled = true; btn.textContent = "Re-baking…"; }
+    try {
+      // Force a fresh bake regardless of the warm-this-run marker: the manual
+      // button exists precisely for "the prompt changed, redo it now".
+      const res = await api("/api/llama-slots/bake", { method: "POST" });
+      if (res && res.ok) {
+        showToast(`Golden prefill re-baked (${res.n_saved ?? "?"} tokens)`, 3500);
+      } else {
+        showToast(`Golden re-bake: ${res?.error || res?.reason || "unavailable"}`, 5000);
+      }
+    } catch (e) {
+      showToast(`Golden re-bake failed: ${e.message}`, 4500);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "Re-bake Prefill Now"; }
+      try { state.llamaSlots = await api("/api/llama-slots/status"); } catch {}
+      refreshGoldenPrefillPanel();
+    }
+  }
+
   Object.assign(Agy, {
     MODEL_BRAND_RULES,
     resolveModelBrand,
@@ -453,5 +537,7 @@
     loadConfig,
     showModelSheetView,
     renderModelSheetList,
+    refreshGoldenPrefillPanel,
+    rebakeGoldenPrefill,
   });
 })();

@@ -155,6 +155,12 @@ pub struct EngineConfig {
     pub slot_caching: bool,
     #[serde(default = "default_true")]
     pub golden_prefill: bool,
+    /// v2.7.0: block chat submission until the golden prefill is baked/restored
+    /// (default ON). With it OFF the first message pays the full static prefix
+    /// prefill again; with it ON the UI shows a progress banner while the
+    /// bake/restore runs once per boot (or after a stale-hash re-bake).
+    #[serde(default = "default_true")]
+    pub golden_blocking: bool,
     #[serde(default = "default_cache_ram_mib")]
     pub cache_ram_mib: i64,
     /// Optional extra CLI flags appended verbatim to llama-server
@@ -191,6 +197,7 @@ impl Default for EngineConfig {
             idle_unload_minutes: default_idle_unload_minutes(),
             slot_caching: true,
             golden_prefill: true,
+            golden_blocking: true,
             cache_ram_mib: default_cache_ram_mib(),
             extra_args: Vec::new(),
             env: BTreeMap::new(),

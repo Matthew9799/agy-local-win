@@ -259,6 +259,9 @@
       if ($("eng-golden-prefill")) {
         $("eng-golden-prefill").checked = Boolean(res.golden_prefill ?? true);
       }
+      if ($("eng-golden-blocking")) {
+        $("eng-golden-blocking").checked = Boolean(res.golden_blocking ?? true);
+      }
       if ($("eng-slot-caching")) {
         $("eng-slot-caching").checked = Boolean(res.slot_caching ?? true);
       }
@@ -360,6 +363,8 @@
         // v2.6.0: persist the slot-caching toggles + cram budget into config.json.
         eng.slot_caching = Boolean($("eng-slot-caching")?.checked);
         eng.golden_prefill = Boolean($("eng-golden-prefill")?.checked);
+        // v2.7.0: block-send-until-prefill-ready toggle.
+        eng.golden_blocking = Boolean($("eng-golden-blocking")?.checked);
         eng.cache_ram_mib = parseInt($("eng-cram-mib")?.value || "4096", 10) || 0;
         const r = await api("/api/engine/config", {
           method: "PUT",

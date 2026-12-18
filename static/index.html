@@ -170,6 +170,20 @@
               <span><svg class="agy-ic agy-ic-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg> MCP Servers</span>
               <span id="mcp-enabled-badge" class="badge">0 enabled</span>
             </button>
+            <!-- v2.7.0: golden prefill panel — shown when the built-in engine has slot caching ON.
+                 Mirrors the MCP list state: warns when the MCP server set (or the static system
+                 prompt hash) changed since the last bake, with a manual re-bake button. -->
+            <div id="golden-prefill-panel" class="golden-panel hidden">
+              <div class="golden-panel-head">
+                <span class="golden-panel-title">Golden Prefill</span>
+                <span id="golden-prefill-state" class="badge">—</span>
+              </div>
+              <div id="golden-prefill-note" class="muted tiny"></div>
+              <div id="golden-prefill-progress" class="stream-progress-track hidden">
+                <div id="golden-prefill-progress-fill" class="stream-progress-fill" style="width: 0%"></div>
+              </div>
+              <button id="btn-golden-regen" type="button" class="btn btn-ghost btn-xs btn-full" title="Re-bake the static system prompt into the llama.cpp saved slot now (blocking, with progress). Use after changing the MCP server list, persona, or mandatory-notes toggle so the next message prefix-matches the new prompt.">Re-bake Prefill Now</button>
+            </div>
           </div>
         </div>
         </div>
@@ -286,6 +300,23 @@
             </div>
             <div class="stream-progress-track compaction-progress-track">
               <div id="compaction-progress-fill" class="stream-progress-fill compaction-progress-fill" style="width: 8%"></div>
+            </div>
+          </div>
+
+          <!-- v2.7.0: golden-prefill banner — shown while a blocking bake/restore
+               runs (app startup, MCP/prompt-hash change re-bake, or manual regen).
+               Send stays disabled until it completes; the turn also emits
+               `golden_prefill` SSE events so late joiners see the same state. -->
+          <div id="golden-banner" class="compaction-banner hidden">
+            <div class="stream-banner-top">
+              <div class="stream-banner-left">
+                <span class="pulse-dot amber"></span>
+                <span id="golden-banner-text" class="truncate">Preparing cached system prompt…</span>
+              </div>
+              <span id="golden-banner-pct" class="stream-eta"></span>
+            </div>
+            <div class="stream-progress-track compaction-progress-track">
+              <div id="golden-banner-fill" class="stream-progress-fill compaction-progress-fill" style="width: 5%"></div>
             </div>
           </div>
 
@@ -694,6 +725,10 @@
                 <label class="toggle-item" title="Golden prefill: bake the static system prompt into a saved slot once, then restore it on every boot so the first turn starts with a warm KV prefix (instant startup). Requires the engine running with --slot-save-path.">
                   <input id="eng-golden-prefill" type="checkbox" checked />
                   <span>Golden prefill (instant startup)</span>
+                </label>
+                <label class="toggle-item" title="Block chat submission until the golden prefill is baked/restored, showing a progress bar. Keep ON so the first message never races a cold KV slot; turn OFF on very low-spec devices to skip the startup wait (the first message then pays the full prefix prefill).">
+                  <input id="eng-golden-blocking" type="checkbox" checked />
+                  <span>Block send until prefill ready</span>
                 </label>
                 <label class="toggle-item" title="Slot caching: persist conversation KV state to disk snapshots so switching back to a chat restores it in seconds instead of re-prefilling. Disable on very low-spec devices to skip all slot save/restore traffic.">
                   <input id="eng-slot-caching" type="checkbox" checked />

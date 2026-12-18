@@ -35,6 +35,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/engine/devices", get(api_engine_devices))
         .route("/api/llama-slots/status", get(api_llama_slots_status))
         .route("/api/llama-slots/bake", post(api_llama_slots_bake))
+        .route("/api/llama-slots/ensure", post(api_llama_slots_ensure))
         .route("/api/strata/wake", post(api_strata_wake))
         .route("/api/strata/load", post(api_engine_start))
         .route("/api/strata/unload", post(api_engine_stop))
@@ -437,6 +438,7 @@ pub(super) async fn build_status_payload(st: &AppState) -> Value {
         "llama_slots": {
             "slot_caching": cfg.engine.slot_caching,
             "golden_prefill": cfg.engine.golden_prefill,
+            "golden_blocking": cfg.engine.golden_blocking,
             "cache_ram_mib": cfg.engine.cache_ram_mib,
         },
         "engine": eng,
@@ -674,6 +676,23 @@ async fn api_llama_slots_bake(
     let cfg = st.cfg.lock().await.clone();
     let client = reqwest::Client::new();
     let res = crate::llama_slots::bake_golden_slot(&st.db, &client, &cfg).await;
+    Json(res)
+}
+
+/// v2.7.0: blocking pre-flight for the UI. Called when the user focuses the
+/// composer / before enabling Send: runs the golden bake/restore (with live
+/// progress in the settings blob) and returns its result so the chat can show
+/// a progress banner instead of racing the first message against a cold slot.
+/// Idempotent — a no-op once the slot is warm this run, and re-bakes
+/// automatically when the static-prefix hash changed (MCP list edits, persona
+/// changes, mandatory-notes toggle flips).
+async fn api_llama_slots_ensure(
+    _auth: AuthSession,
+    State(st): State<AppState>,
+) -> Json<Value> {
+    let cfg = st.cfg.lock().await.clone();
+    let client = reqwest::Client::new();
+    let res = crate::llama_slots::ensure_golden_prefill_blocking(&st.db, &client, &cfg).await;
     Json(res)
 }
 async fn api_strata_wake(_auth: AuthSession, State(st): State<AppState>) -> Json<Value> {
