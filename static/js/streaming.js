@@ -122,15 +122,19 @@
 
   // Public: run the blocking pre-flight (POST /api/llama-slots/ensure) and keep
   // the banner + Send-gate in sync until it settles. Returns the result JSON.
+  // When `silent` is true (boot-time warm-up), the banner is NOT shown and
+  // goldenPrefillBusy is NOT set — the engine may not even be up yet, and the
+  // user hasn't sent a message. The banner only appears for user-initiated sends.
   async function runGoldenPrefillEnsure(opts = {}) {
+    const showBanner = !opts.silent;
     if (state.goldenPrefillBusy && !opts.force) return { ok: true, in_flight: true };
-    state.goldenPrefillBusy = true;
-    setGoldenBanner("waiting_engine", 4, opts.label || "Preparing cached system prompt…");
+    if (showBanner) state.goldenPrefillBusy = true;
+    if (showBanner) setGoldenBanner("waiting_engine", 4, opts.label || "Preparing cached system prompt…");
     try {
       const res = await api("/api/llama-slots/ensure", { method: "POST" });
       const ok = res && res.ok !== false && !res.error;
-      state.goldenPrefillBusy = false;
-      setGoldenBanner(null);
+      if (showBanner) state.goldenPrefillBusy = false;
+      if (showBanner) setGoldenBanner(null);
       if (!ok) {
         const err = (res && (res.error || res.reason)) || "golden prefill unavailable";
         if (!opts.silent) showToast(`Golden prefill: ${err}`, 5000);
@@ -140,8 +144,8 @@
       Agy.refreshGoldenPrefillPanel?.();
       return res || {};
     } catch (e) {
-      state.goldenPrefillBusy = false;
-      setGoldenBanner(null);
+      if (showBanner) state.goldenPrefillBusy = false;
+      if (showBanner) setGoldenBanner(null);
       if (!opts.silent) showToast(`Golden prefill check failed: ${e.message}`, 4500);
       return { ok: false, error: e.message };
     }

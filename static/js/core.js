@@ -91,6 +91,10 @@
     goldenPrefillBusy: false,
     // v2.7.0: latest /api/llama-slots/status fragment (null until first fetch).
     llamaSlots: null,
+    // v2.7.3: true when the managed engine is loaded/healthy — gates the
+    // boot-time golden-prefill pre-flight so it doesn't fire while the engine
+    // is still lazy-loading (which would show a premature banner).
+    engineHealthy: false,
     abortController: null,
     filesPath: "/workspace",
     previewPath: "",

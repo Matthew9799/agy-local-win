@@ -399,8 +399,11 @@ impl EngineManager {
         }
         if let Some(mib) = cram_mib {
             // 0 disables the RAM cache; i64::MIN is the sentinel for "omit".
+            // Use the canonical `--cache-ram` spelling: `--cram` is listed as an
+            // alias in --help but the arg parser REJECTS it ("invalid argument:
+            // --cram") on current builds, which kills the server on launch.
             if mib != i64::MIN {
-                args.push("--cram".to_string());
+                args.push("--cache-ram".to_string());
                 args.push(mib.to_string());
             }
         }
@@ -722,8 +725,9 @@ impl EngineManager {
             // v2.6.0: enable the slot-persistence surface + host-RAM prompt
             // cache on the managed server so the golden prefill (bake/restore
             // of the static system prompt) and per-conversation KV snapshots
-            // work. Both are best-effort: an older llama-server that rejects
-            // --cram is handled by the restart-without-cram fallback below.
+            // work. `--cache-ram` (NOT `--cram`, which the parser rejects) is
+            // best-effort: a build that rejects it is tolerated because the
+            // golden-prefill path only needs --slot-save-path, never --cache-ram.
             let slot_dir = crate::llama_slots::slot_cache_dir(&cfg);
             let _ = std::fs::create_dir_all(&slot_dir);
             let cram = crate::llama_slots::cram_mib(&cfg.engine);

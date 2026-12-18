@@ -1,5 +1,5 @@
 //! v2.6.0: llama.cpp slot-caching / golden-prefill contracts — the
-//! `--slot-save-path` + `--cram` launch args, the EngineConfig toggles
+//! `--slot-save-path` + `--cache-ram` launch args, the EngineConfig toggles
 //! round-tripping through config.json, the golden-prefill bake path degrading
 //! gracefully without a server, and the mandatory-notes toggle gate.
 
@@ -26,9 +26,12 @@ fn test_build_server_args_emits_slot_and_cram_flags() {
         EngineManager::build_server_args_with_env_full(&ec, "127.0.0.1", 8081, Some(slot_dir), Some(2048));
     let idx = args.iter().position(|a| a == "--slot-save-path").expect("--slot-save-path");
     assert_eq!(args[idx + 1], "C:\\agy\\slot_cache");
-    let cram = args.iter().position(|a| a == "--cram").expect("--cram");
+    let cram = args.iter().position(|a| a == "--cache-ram").expect("--cache-ram");
     assert_eq!(args[cram + 1], "2048");
-    // --cram must come after extra_args so a user override wins.
+    // The rejected `--cram` alias must NEVER be emitted (the arg parser kills
+    // the server with "invalid argument: --cram").
+    assert!(!args.iter().any(|a| a == "--cram"), "must emit --cache-ram, not --cram");
+    // --cache-ram must come after extra_args so a user override wins.
     assert!(cram > args.iter().position(|a| a == "--jinja").unwrap_or(0));
 }
 
@@ -43,6 +46,7 @@ fn test_build_server_args_omits_flags_when_none() {
     let (args, _envs) =
         EngineManager::build_server_args_with_env_full(&ec, "127.0.0.1", 8081, None, None);
     assert!(!args.iter().any(|a| a == "--slot-save-path"));
+    assert!(!args.iter().any(|a| a == "--cache-ram"));
     assert!(!args.iter().any(|a| a == "--cram"));
 }
 

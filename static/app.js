@@ -1081,12 +1081,21 @@
     // sidebar panel + poller in sync so a stale prefix hash (MCP list / persona
     // / notes edit) surfaces as "Stale — re-bake" instead of silently
     // re-prefilling.
+    //
+    // v2.7.3: only kick the boot-time pre-flight when the engine is actually
+    // healthy (loaded). With lazy_load:true the engine is NOT running at boot,
+    // so the ensure endpoint would poll /slots for 90s and fail — showing a
+    // premature "Waiting for llama-server…" banner before the user even sends.
+    // The sendPrompt gate handles the lazy-load case: it calls ensure_loaded()
+    // first, then the blocking golden gate runs with the engine confirmed up.
     Agy.refreshGoldenPrefillPanel?.();
     api("/api/llama-slots/status")
       .then((ls) => {
         state.llamaSlots = ls;
         Agy.refreshGoldenPrefillPanel?.();
-        if (ls?.enabled && ls.golden_prefill && ls.golden_blocking && !ls.golden_ready_this_run) {
+        // Only pre-flight at boot if the engine is already running (not lazy).
+        const engineHealthy = state.engineHealthy || false;
+        if (ls?.enabled && ls.golden_prefill && ls.golden_blocking && !ls.golden_ready_this_run && engineHealthy) {
           Agy.runGoldenPrefillEnsure?.({ silent: true });
         }
       })

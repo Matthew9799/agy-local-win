@@ -68,6 +68,11 @@
         state.reasoningLevels = [];
       }
       state.defaultReasoningLevel = st.default_reasoning_level ? String(st.default_reasoning_level).toLowerCase() : "";
+      // v2.7.3: track engine health for the golden-prefill boot gate — only
+      // kick the boot-time pre-flight when the engine is actually loaded (not
+      // lazy-loading). With lazy_load:true the engine is NOT running at boot,
+      // so the ensure endpoint would poll /slots for 90s and fail.
+      state.engineHealthy = Boolean(st.healthy || st.loaded || st.desktop_reachable);
       const ptype = st.provider_type || "strata";
       const plabel = st.provider_label || st.engine || "LLM";
       applyProviderChrome(ptype, plabel);
