@@ -342,11 +342,15 @@ async fn probe_slot_save_action(client: &reqwest::Client, root: &str) -> Option<
         .send()
         .await
         .ok()?;
-    let status = resp.status();
-    // 501 = documented "server does not support slots action" (no --slot-save-path).
+    let status = resp.status().as_u16();
+    // Unsupported when:
+    // - 501: documented "server does not support slots action" (no --slot-save-path);
+    // - 404/405: the POST /slots/{id} route does not exist at all (e.g. a test
+    //   mock that only implements GET /slots, or an older server without the
+    //   slot-action surface) — waiting/retrying will not change this.
     // Any other status (400 invalid-file for the probe name, or 200) means the
     // action exists => slot saving is supported.
-    Some(status.as_u16() != 501)
+    Some(status != 501 && status != 404 && status != 405)
 }
 
 /// Find the slot that actually holds warmed KV state. llama-server assigns a
