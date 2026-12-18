@@ -246,27 +246,58 @@ pub fn cram_mib(ec: &EngineConfig) -> i64 {
 /// --slot-save-path"`), while a supported server returns 200 (or a 4xx for a
 /// bad filename, which still proves the action exists). So we probe with a
 /// throwaway save and treat 501 as "unsupported".
-pub async fn probe_slot_support(
+/// Tri-state result of probing the server's slot surface, so the blocking
+/// startup gate can tell "server still loading" (keep waiting) apart from
+/// "server answered but has no /slots route" (fail fast — it never will have
+/// one, e.g. a mock endpoint or a slot-less llama build).
+#[derive(Debug)]
+enum SlotProbe {
+    /// `/slots` answered with a non-empty slot list: `(n_slots, save_supported)`.
+    Ready(usize, bool),
+    /// The server responded to `/slots` but the route is missing/empty/non-JSON
+    /// (404/405 or an empty array). Waiting longer will not change this.
+    NoRoute,
+    /// Connection error / timeout / non-success HTTP: the server may still be
+    /// loading, so the caller may keep polling.
+    Unreachable,
+}
+
+/// Probe the server's slot-management surface (tri-state; see [`SlotProbe`]).
+async fn probe_slot_support(
     client: &reqwest::Client,
     base_url: &str,
-) -> Option<(usize, bool)> {
+) -> SlotProbe {
     let root = root_url(base_url);
     if root.is_empty() {
-        return None;
+        return SlotProbe::Unreachable;
     }
-    let resp = client
+    let resp = match client
         .get(format!("{root}/slots"))
         .timeout(Duration::from_secs(2))
         .send()
         .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
+    {
+        Ok(r) => r,
+        Err(_) => return SlotProbe::Unreachable,
+    };
+    let status = resp.status();
+    if !status.is_success() {
+        // 404/405 = the server is up but has no /slots route (mock endpoints,
+        // slot-less builds): fail fast instead of polling for 90s.
+        if status.as_u16() == 404 || status.as_u16() == 405 {
+            return SlotProbe::NoRoute;
+        }
+        return SlotProbe::Unreachable;
     }
-    let arr: Value = resp.json().await.ok()?;
-    let items = arr.as_array()?;
+    let arr: Value = match resp.json().await {
+        Ok(v) => v,
+        Err(_) => return SlotProbe::NoRoute,
+    };
+    let Some(items) = arr.as_array() else {
+        return SlotProbe::NoRoute;
+    };
     if items.is_empty() {
-        return None;
+        return SlotProbe::NoRoute;
     }
     let n_slots = items.len();
     // Prefer the explicit field when a build DOES expose it (cheap, no write);
@@ -279,7 +310,19 @@ pub async fn probe_slot_support(
     } else {
         probe_slot_save_action(client, &root).await.unwrap_or(false)
     };
-    Some((n_slots, has_save_path))
+    SlotProbe::Ready(n_slots, has_save_path)
+}
+
+/// Convenience wrapper used by the non-blocking paths: `Some((n_slots, save))`
+/// when `/slots` answers with slots, else None.
+pub async fn probe_slot_support_opt(
+    client: &reqwest::Client,
+    base_url: &str,
+) -> Option<(usize, bool)> {
+    match probe_slot_support(client, base_url).await {
+        SlotProbe::Ready(n, s) => Some((n, s)),
+        _ => None,
+    }
 }
 
 /// Authoritative slot-save capability probe: POST a restore of a deliberately
@@ -438,7 +481,7 @@ pub async fn bake_golden_slot(
         return json!({"ok": false, "error": "slot cache dir unavailable"});
     }
     let base = cfg.llama_base_url();
-    let Some((_, has_save_path)) = probe_slot_support(client, &base).await else {
+    let Some((_, has_save_path)) = probe_slot_support_opt(client, &base).await else {
         return json!({"ok": false, "skipped": true, "reason": "server /slots endpoint unavailable"});
     };
     if !has_save_path {
@@ -543,7 +586,7 @@ async fn ensure_golden_prefill_inner(
     }
     let dir = slot_cache_dir(cfg);
     let base = cfg.llama_base_url();
-    let (_, has_save_path) = probe_slot_support(client, &base).await?;
+    let (_, has_save_path) = probe_slot_support_opt(client, &base).await?;
     if !has_save_path {
         return None;
     }
@@ -638,9 +681,24 @@ async fn run_blocking_golden(
     let mut slots: Option<(usize, bool)> = None;
     let mut waited_ms = 0u64;
     while tokio::time::Instant::now() < deadline {
-        if let Some(probe) = probe_slot_support(client, root).await {
-            slots = Some(probe);
-            break;
+        match probe_slot_support(client, root).await {
+            SlotProbe::Ready(n, save) => {
+                slots = Some((n, save));
+                break;
+            }
+            SlotProbe::NoRoute => {
+                // The server answered /slots but the route is missing/empty —
+                // it will never appear (mock endpoint, slot-less llama build).
+                // Fail fast instead of polling for the full health-wait window;
+                // the turn proceeds with a normal prefill.
+                let err = "llama-server has no /slots endpoint; golden prefill unavailable";
+                set_phase(GoldenPhase::Failed);
+                write_progress(db, GoldenPhase::Failed, 0, "", err);
+                return json!({"ok": false, "error": err});
+            }
+            SlotProbe::Unreachable => {
+                // Server not up yet (still loading) — keep polling.
+            }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
         waited_ms += 500;
@@ -750,7 +808,7 @@ pub async fn save_conversation_slot(
         return json!({"ok": false, "error": "slot cache dir unavailable"});
     }
     let base = cfg.llama_base_url();
-    let Some((n_slots, has_save_path)) = probe_slot_support(client, &base).await else {
+    let Some((n_slots, has_save_path)) = probe_slot_support_opt(client, &base).await else {
         return json!({"ok": false, "skipped": true});
     };
     if !has_save_path {
@@ -952,7 +1010,7 @@ pub async fn slot_cache_status(db: &Database, client: &reqwest::Client, cfg: &Ap
     let mut server_save_path = false;
     let mut probe_error: Option<String> = None;
     if enabled {
-        match probe_slot_support(client, &base).await {
+        match probe_slot_support_opt(client, &base).await {
             Some((n, sp)) => {
                 server_slots = Some(n);
                 server_save_path = sp;
